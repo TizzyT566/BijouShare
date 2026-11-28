@@ -65,6 +65,9 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             get; set;
         }
         public bool Writer => !Directory && AccessMask.Writes(Access);
+        public bool ArchiveReadAhead { get; init; }
+        public bool TriedArchiveGuard;
+        public ArchiveReadGuard? ArchiveGuard;
         public object WriteGate { get; } = new();
     }
     private sealed record RangeLock(Guid Handle, string Physical, long Offset, long Length);
@@ -148,6 +151,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (request.Operation == "Close")
         {
             var h = GetHandle(session, request.Handle);
+            h.ArchiveGuard?.EndClientReads();
             try
             {
                 if (request.DeleteOnClose)
@@ -453,7 +457,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     private static Permission RequiredAccess(uint access, bool directory)
     {
         if ((access & (AccessMask.WriteDac | AccessMask.WriteOwner)) != 0)
-            throw new UnauthorizedAccessException("Use the administration UI for group permissions.");
+            throw new FileAccessDenial("The open requested a change to the Windows owner or ACL. BijouShare manages access through group permissions.");
         var permission = Permission.None;
         if (AccessMask.Reads(access))
             permission |= directory ? Permission.ListDirectory : Permission.ReadData;
@@ -521,6 +525,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             throw new UnauthorizedAccessException();
         CheckSharing(location.Physical, request.Access, request.Share, directory);
         FileStream? stream = null;
+        bool archiveRead = request.ArchiveReadAhead && !directory && existed && !write && AccessMask.Reads(request.Access)
+            && request.Mode == FileMode.Open && location.Physical.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
         try
         {
             if (directory)
@@ -546,7 +552,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 };
                 stream = new FileStream(location.Physical, mode, access,
                     write ? FileShare.Read | FileShare.Delete : FileShare.ReadWrite | FileShare.Delete, 4096,
-                    FileOptions.RandomAccess | (request.WriteThrough ? FileOptions.WriteThrough : FileOptions.None));
+                    FileOptions.RandomAccess | (archiveRead ? FileOptions.Asynchronous : FileOptions.None) |
+                    (request.WriteThrough ? FileOptions.WriteThrough : FileOptions.None));
             }
             if (!existed && (directory || write) && request.Attributes != 0)
             {
@@ -556,7 +563,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 ClearDirectoryCursors();
             var id = Guid.NewGuid();
             var handle = new OpenHandle(id, session, identity, location, request.Access, request.Share, stream, directory,
-                request.Mode == FileMode.Append || AccessMask.AppendOnly(request.Access)) { OpenOutcomeId = request.OutcomeId };
+                request.Mode == FileMode.Append || AccessMask.AppendOnly(request.Access))
+                { OpenOutcomeId = request.OutcomeId, ArchiveReadAhead = archiveRead };
             // Opening requires only requested rights; it must not silently require ReadAttributes as well.
             var attributes = ExportAttributes(location, File.GetAttributes(location.Physical));
             var info = new RemoteEntry(Path.GetFileName(location.Physical), attributes, stream?.Length ?? 0,
@@ -567,6 +575,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             return new()
             {
                 Handle = id,
+                ArchiveReadAhead = archiveRead,
                 Entry = info,
                 Existed = existed
             };
@@ -659,15 +668,40 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (request.Count is < 0 or > Wire.MaxChunk)
             throw new ArgumentException("Invalid read size.");
         CheckRanges(h, request.Offset, request.Count);
+        int size = request.Count;
+        bool readAhead = false;
+        if (h.ArchiveReadAhead && request.ArchiveReadAhead && !h.Cleaned && !request.PagingIo &&
+            size is > 0 and < Wire.ArchiveReadSize && request.Offset <= long.MaxValue - Wire.ArchiveReadSize &&
+            !ranges.Any(r => r.Handle != h.Id && r.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase) &&
+                request.Offset < r.Offset + r.Length && r.Offset < request.Offset + Wire.ArchiveReadSize))
+        {
+            lock (h.WriteGate)
+            {
+                if (!h.TriedArchiveGuard)
+                {
+                    h.TriedArchiveGuard = true;
+                    h.ArchiveGuard = ArchiveReadGuard.TryAcquire(h.Stream.SafeFileHandle);
+                }
+                readAhead = h.ArchiveGuard?.TryGrant(store) == true;
+            }
+            if (readAhead) size = Wire.ArchiveReadSize;
+        }
         var borrowed = request.BorrowReadBuffer && request.Count != 0;
-        var buffer = borrowed ? ArrayPool<byte>.Shared.Rent(request.Count) : new byte[request.Count];
+        var buffer = borrowed ? ArrayPool<byte>.Shared.Rent(size) : new byte[size];
         try
         {
-            var count = RandomAccess.Read(h.Stream.SafeFileHandle, buffer.AsSpan(0, request.Count), request.Offset);
+            int count;
+            try { count = RandomAccess.Read(h.Stream.SafeFileHandle, buffer.AsSpan(0, size), request.Offset); }
+            catch (IOException) when (readAhead)
+            {
+                readAhead = false;
+                count = RandomAccess.Read(h.Stream.SafeFileHandle, buffer.AsSpan(0, request.Count), request.Offset);
+            }
             if (borrowed)
                 return new()
                 {
                     Data = buffer,
+                    ArchiveReadAhead = readAhead,
                     BorrowedCount = count,
                     OwnsData = true
                 };
@@ -675,7 +709,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 Array.Resize(ref buffer, count);
             return new()
             {
-                Data = buffer
+                Data = buffer, ArchiveReadAhead = readAhead
             };
         }
         catch { if (borrowed) ArrayPool<byte>.Shared.Return(buffer, clearArray: true); throw; }
@@ -754,6 +788,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         finally
         {
             h.Cleaned = true;
+            h.ArchiveGuard?.EndClientReads();
             ranges.RemoveAll(range => range.Handle == h.Id);
         }
         return new();
@@ -774,9 +809,15 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     private const FileAttributes SettableAttributes = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System |
         FileAttributes.Archive | FileAttributes.Temporary | FileAttributes.NotContentIndexed;
 
+    // Explorer can copy these source-volume attributes along with ordinary file data.
+    // Only SettableAttributes are written. A reparse tag and its data cannot be set by an attribute bit.
+    private const FileAttributes SourceStorageAttributes = FileAttributes.ReparsePoint | FileAttributes.SparseFile |
+        FileAttributes.Compressed | FileAttributes.Offline |
+        (FileAttributes)(0x00040000 | 0x00080000 | 0x00100000 | 0x00400000); // Recall on open, pinned, unpinned, recall on data access.
+
     private static void ValidateAttributes(FileAttributes attributes)
     {
-        if ((attributes & ~(SettableAttributes | FileAttributes.Normal | FileAttributes.Directory)) != 0)
+        if ((attributes & ~(SettableAttributes | SourceStorageAttributes | FileAttributes.Normal | FileAttributes.Directory)) != 0)
             throw new RemoteException("Unsupported");
     }
     private static void ApplyAttributes(Location location, FileAttributes attributes)
@@ -876,6 +917,10 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 throw new RemoteException("IsDirectory");
             Demand(destination, principal, Permission.Delete | Permission.WriteData);
         }
+        foreach (var open in handles.Values)
+            if (open.ArchiveGuard is { } guard && (Within(open.Location.Physical, source.Physical) ||
+                open.Location.Physical.Equals(destination.Physical, StringComparison.OrdinalIgnoreCase)))
+                guard.Drain();
         try
         {
             if (directory)
@@ -978,6 +1023,9 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (ranges.Any(x => x.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase) &&
             r.Offset < x.Offset + x.Length && x.Offset < r.Offset + r.Length))
             throw new RemoteException("LockViolation");
+        foreach (var open in handles.Values)
+            if (open.Id != h.Id && open.Location.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase))
+                open.ArchiveGuard?.Drain();
         ranges.Add(new(h.Id, h.Location.Physical, r.Offset, r.Length));
         return new();
     }
@@ -1032,6 +1080,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     private static string Virtual(Location l) => l.Share.Name + (l.Relative.Length == 0 ? "" : "/" + l.Relative);
     private void Release(OpenHandle h)
     {
+        h.ArchiveGuard?.Dispose();
         h.Stream?.Dispose();
         handles.Remove(h.Id);
         ranges.RemoveAll(x => x.Handle == h.Id);

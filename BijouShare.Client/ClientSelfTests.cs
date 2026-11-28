@@ -237,6 +237,7 @@ internal static class ClientSelfTests
         var transferred = transfers.Totals();
         Check(transferred.ReadBytes == 2 && transferred.WriteBytes == largeWrite.Length + 3,
             "Client transfer totals count validated file payload once across short and chunked I/O, excluding failed requests");
+        CheckArchiveReads(Check);
         var secondRemote = new ScriptedConnection
         {
             Respond = request => request.Offset == 0
@@ -671,6 +672,57 @@ internal static class ClientSelfTests
         }
     }
 
+    private static void CheckArchiveReads(Action<bool, string> check)
+    {
+        const string path = @"\Team\extract.ZIP";
+        var remote = new ScriptedConnection();
+        var transfers = new TransferMeter();
+        var drive = new DriveOperations(remote, NullLogger<DriveOperations>.Instance, transfers: transfers);
+        var info = new MockDokanFileInfo { WhatGetRequestorShouldReturn = WindowsIdentity.GetCurrent() };
+        var bytes = RandomNumberGenerator.GetBytes(Wire.ArchiveReadSize * 2);
+        remote.Respond = r => r.Operation switch
+        {
+            "Open" => new() { Handle = Guid.NewGuid(), Entry = Entry(path), ArchiveReadAhead = r.ArchiveReadAhead },
+            "Read" => new() { ArchiveReadAhead = r.ArchiveReadAhead,
+                Data = bytes.AsSpan((int)r.Offset, r.ArchiveReadAhead ? Wire.ArchiveReadSize : r.Count).ToArray() },
+            _ => new()
+        };
+        check(drive.CreateFile(path, DokanNet.FileAccess.GenericRead, FileShare.Read, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, info) == NtStatus.Success && remote.Last!.ArchiveReadAhead,
+            "A read-only ZIP open negotiates read-ahead on the mounted drive");
+        bool ReadAt(int offset)
+        {
+            var data = new byte[64];
+            return drive.ReadFile(path, data, out var read, offset, info) == NtStatus.Success && read == data.Length &&
+                data.AsSpan().SequenceEqual(bytes.AsSpan(offset, data.Length));
+        }
+        check(ReadAt(0) && remote.Last is { Operation: "Read", ArchiveReadAhead: false } &&
+            ReadAt(64) && remote.Last!.ArchiveReadAhead, "Only nearby ZIP reads trigger a larger network request");
+        var calls = remote.Calls.Count;
+        check(ReadAt(4096) && ReadAt(256) && remote.Calls.Count == calls &&
+            transfers.Totals().ReadBytes == Wire.ArchiveReadSize + 64,
+            "Forward and backward reads inside the window return exact slices without charging more network bytes");
+        info.NoCache = true;
+        check(ReadAt(128) && remote.Calls.Count == ++calls && !remote.Last!.ArchiveReadAhead,
+            "Unbuffered I/O bypasses the archive window");
+        info.NoCache = false;
+        info.PagingIo = true;
+        check(ReadAt(128) && remote.Calls.Count == ++calls && !remote.Last!.ArchiveReadAhead,
+            "Paging I/O keeps its original server read semantics");
+        info.PagingIo = false;
+        remote.Current = false;
+        remote.Respond = _ => throw new RemoteException("AccessDenied");
+        check(drive.ReadFile(path, new byte[1], out _, 512, info) == NtStatus.AccessDenied && remote.Calls.Count == calls + 1,
+            "A retired connection cannot serve previously buffered bytes");
+        remote.Current = true;
+        Thread.Sleep(Wire.ArchiveReadMilliseconds + 50);
+        check(drive.ReadFile(path, new byte[1], out _, 512, info) == NtStatus.AccessDenied,
+            "An expired window cannot satisfy a read after permission is revoked");
+        remote.Respond = _ => new();
+        drive.Cleanup(path, info);
+        drive.CloseFile(path, info);
+    }
+
     private static RemoteEntry Entry(string name) => new(name, FileAttributes.Normal, 3,
         DateTime.UtcNow, DateTime.UtcNow, DateTime.UtcNow, Permission.FullControl);
 
@@ -680,6 +732,8 @@ internal static class ClientSelfTests
 
     private sealed class ScriptedConnection : IRemoteConnection
     {
+        public bool Current { get; set; } = true;
+        public bool IsHandleCurrent(Guid handle, long generation) => Current && generation == 1;
         public Func<RpcRequest, RpcResponse> Respond { get; set; } = _ => new();
         public RpcRequest? Last
         {

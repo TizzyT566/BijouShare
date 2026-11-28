@@ -167,6 +167,19 @@ public sealed partial class StateStore
         }
         finally { gate.ExitReadLock(); }
     }
+    // Readers register under the state read lock. The write lock excludes new grants
+    // while a policy change waits for previously authorized client buffers to expire.
+    private long archiveReadDeadline;
+    internal void RegisterArchiveRead(long deadline)
+    {
+        long previous;
+        do
+        {
+            previous = Volatile.Read(ref archiveReadDeadline);
+            if (previous >= deadline) return;
+        } while (Interlocked.CompareExchange(ref archiveReadDeadline, deadline, previous) != previous);
+    }
+
     public T Update<T>(Func<ServerState, T> update)
     {
         gate.EnterWriteLock();
@@ -176,6 +189,7 @@ public sealed partial class StateStore
             var copy = Wire.Decode<ServerState>(Wire.Encode(state));
             var result = update(copy);
             Validate(copy);
+            ArchiveReadGuard.WaitUntil(Volatile.Read(ref archiveReadDeadline));
             PrivateStorage.AtomicWrite(path, Wire.Encode(copy));
             state = copy;
             Interlocked.Increment(ref revision);

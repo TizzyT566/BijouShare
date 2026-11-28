@@ -10,6 +10,7 @@ public sealed record RemoteReply(RpcResponse Response, long Generation);
 public interface IRemoteConnection
 {
     int MaxTransferSize => Wire.LegacyMaxChunk;
+    bool IsHandleCurrent(Guid handle, long generation) => false;
     int MaxTransferSizeFor(string path) => MaxTransferSize;
     RemoteReply Call(RpcRequest request, long? expectedGeneration = null);
     Task<RemoteReply> CallAsync(RpcRequest request, long? expectedGeneration = null, CancellationToken token = default);
@@ -83,6 +84,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
     private int callers;
     private int disposed;
     public string DeviceName { get; private set; } = "";
+    public bool IsHandleCurrent(Guid handle, long expectedGeneration) =>
+        !settings.VerificationToken.IsCancellationRequested && Volatile.Read(ref connection)?.Generation == expectedGeneration;
     public int MaxTransferSize => Volatile.Read(ref connection)?.Session.BinaryPayloads == true ? Wire.MaxChunk : Wire.LegacyMaxChunk;
     public RemoteReply Call(RpcRequest request, long? expectedGeneration = null) =>
         CallAsync(request, expectedGeneration).GetAwaiter().GetResult();

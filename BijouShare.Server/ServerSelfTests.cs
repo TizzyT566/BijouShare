@@ -762,9 +762,74 @@ public static class ServerSelfTests
             Path = "/Team/unsupported.txt",
             Mode = FileMode.CreateNew,
             Access = full,
-            Attributes = FileAttributes.ReparsePoint
+            Attributes = FileAttributes.Encrypted
         }, "Unsupported create attributes fail before file creation");
         check(!File.Exists(Path.Combine(root, "share", "unsupported.txt")), "Rejected attributes leave no empty file behind");
+
+        var cloudCopy = new RpcRequest
+        {
+            Operation = "Open", Path = "/Team/cloud-copy.zip", Mode = FileMode.CreateNew,
+            Access = full, Share = sharing,
+            Attributes = FileAttributes.Archive | FileAttributes.ReparsePoint | FileAttributes.SparseFile
+        };
+        var copyHandle = Call(cloudCopy).Handle;
+        byte[] content = [0x50, 0x4b, 0x03, 0x04];
+        Call(new() { Operation = "Write", Handle = copyHandle, Data = content });
+        Call(new() { Operation = "Attributes", Handle = copyHandle, Attributes = FileAttributes.Archive |
+            FileAttributes.NotContentIndexed | FileAttributes.ReparsePoint | (FileAttributes)0x00100000 });
+        Call(new() { Operation = "Close", Handle = copyHandle });
+        var copyPath = Path.Combine(root, "share", "cloud-copy.zip");
+        check(File.ReadAllBytes(copyPath).SequenceEqual(content) &&
+            (File.GetAttributes(copyPath) & (FileAttributes.NotContentIndexed | FileAttributes.ReparsePoint |
+                (FileAttributes)0x00100000)) == FileAttributes.NotContentIndexed,
+            "Explorer can copy cloud-file contents and ordinary metadata to a regular file");
+
+        var archivePath = Path.Combine(root, "share", "archive-read.zip");
+        var archiveData = RandomNumberGenerator.GetBytes(Wire.ArchiveReadSize + 10);
+        File.WriteAllBytes(archivePath, archiveData);
+        var archiveHandle = Call(new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
+            Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
+        });
+        var readArchive = new RpcRequest { Operation = "Read", Handle = archiveHandle.Handle, Offset = 3, Count = 4, ArchiveReadAhead = true };
+        check(Call(readArchive with { ArchiveReadAhead = false }).Data!.Length == 4,
+            "An ordinary ZIP read returns only the requested bytes");
+        var requestedAt = Environment.TickCount64;
+        var window = Call(readArchive);
+        check(archiveHandle.ArchiveReadAhead && window.ArchiveReadAhead &&
+            window.Data!.AsSpan().SequenceEqual(archiveData.AsSpan(3, Wire.ArchiveReadSize)),
+            "An uncontended NTFS archive returns the exact authorized read-ahead window");
+        var backingWrite = Task.Run(() =>
+        {
+            using var external = File.Open(archivePath, FileMode.Open, FileAccess.Write, sharing);
+            external.Position = 3;
+            external.WriteByte((byte)~archiveData[3]);
+        });
+        check(backingWrite.Wait(TimeSpan.FromSeconds(5)) && Environment.TickCount64 - requestedAt >= Wire.ArchiveReadMilliseconds,
+            "A backing file writer waits for the outstanding archive window to expire");
+        var changedArchive = Call(readArchive);
+        check(!changedArchive.ArchiveReadAhead && changedArchive.Data!.Length == 4 &&
+            changedArchive.Data[0] == (byte)~archiveData[3], "After an oplock break, reads see the updated archive data");
+        Call(new() { Operation = "Close", Handle = archiveHandle.Handle });
+
+        var policyHandle = Call(new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
+            Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
+        }).Handle;
+        var policyRead = readArchive with { Handle = policyHandle };
+        var started = Environment.TickCount64;
+        check(Call(policyRead).ArchiveReadAhead, "A fresh archive open can negotiate a new window");
+        var beforeDeny = AddScope(store, device.GroupIds[0], share.Id,
+            new("archive-read.zip", Permission.None, Permission.ReadData, false));
+        try
+        {
+            check(Environment.TickCount64 - started >= Wire.ArchiveReadMilliseconds,
+                "A permission change waits until previously authorized archive bytes expire");
+            Reject("AccessDenied", policyRead, "Revoking read permission also denies archive read-ahead");
+        }
+        finally { store.Update(state => state.Rules[state.Rules.FindIndex(rule => rule.Id == beforeDeny.Id)] = beforeDeny); }
 
         var physical = Path.Combine(root, "share", "regression.txt");
         File.WriteAllText(physical, "abcde");

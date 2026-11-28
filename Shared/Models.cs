@@ -28,6 +28,8 @@ public static class Wire
     public const int MaxHandshakeFrame = 16 * 1024;
     public const int LegacyMaxChunk = 256 * 1024;
     public const int MaxChunk = 1024 * 1024;
+    public const int ArchiveReadSize = 256 * 1024;
+    public const int ArchiveReadMilliseconds = 400;
     public const int MaxFrame = 2 * 1024 * 1024;
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -133,6 +135,8 @@ public sealed record RpcRequest
     public string? SearchPattern { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool BasicDirectoryInfo { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ArchiveReadAhead { get; init; }
     public string Path { get; init; } = "\\";
     public string? Destination
     {
@@ -254,6 +258,8 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ArchiveReadAhead { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SupportsNetworkServices { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

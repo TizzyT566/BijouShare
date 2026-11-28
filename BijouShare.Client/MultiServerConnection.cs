@@ -181,6 +181,10 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         }
     }
     public int MaxTransferSize => Wire.MaxChunk;
+    public bool IsHandleCurrent(Guid handle, long generation) =>
+        handles.TryGetValue(handle, out var mapped) && mapped.Generation == generation &&
+        Volatile.Read(ref mapped.Server.Removed) == 0 && !mapped.Server.VerificationToken.IsCancellationRequested &&
+        mapped.Server.Identity == mapped.Identity && mapped.Server.Connection.IsHandleCurrent(mapped.RemoteHandle, generation);
     private RouteTable CurrentRoutes
     {
         get

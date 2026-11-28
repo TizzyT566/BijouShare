@@ -11,6 +11,16 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
     string initialVolumeName = ClientSettings.DefaultDriveName, TransferMeter? transfers = null) : IDokanOperations
 {
     private int labelRootOpen;
+    // A fixed number of slots bounds memory even when many archives are open.
+    private sealed record ReadWindow(Context Owner, long Offset, byte[] Data, long Expires);
+    private readonly ReadWindow?[] readWindows = new ReadWindow?[16];
+    private ref ReadWindow? WindowFor(Context c) => ref readWindows[(uint)c.Handle.GetHashCode() % (uint)readWindows.Length];
+    private void DropWindow(Context c)
+    {
+        ref var slot = ref WindowFor(c);
+        var window = Volatile.Read(ref slot);
+        if (window?.Owner == c) Interlocked.CompareExchange(ref slot, null, window);
+    }
     internal MountLogonAccess? LogonAccess { private get; init; }
 
     internal void ExpectLabelRootOpen() => Volatile.Write(ref labelRootOpen, 1);
@@ -22,6 +32,9 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
         public long Generation { get; } = generation;
         public int Cleaned;
         public int Closed;
+        public bool ArchiveReadAhead;
+        public long PreviousReadEnd = -1;
+        public long RetryReadAheadAt;
     }
     private static FileInformation Info(RemoteEntry entry) => new()
     {
@@ -100,9 +113,12 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             if (requestor?.User is not { } sid || !UserDriveSecurity.Owner.Equals(sid) ||
                 (LogonAccess is { } scope && !scope.Allows(requestor)))
                 return OpenDenied(access);
+            bool archiveRead = mode == FileMode.Open && !info.IsDirectory && AccessMask.Reads((uint)access) &&
+                !AccessMask.Writes((uint)access) && fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
             var reply = Send(new()
             {
                 Operation = "Open",
+                ArchiveReadAhead = archiveRead,
                 Path = fileName,
                 Access = (uint)access,
                 Share = share,
@@ -113,7 +129,8 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 WriteThrough = (options & FileOptions.WriteThrough) != 0
             }, useHandle: false);
             info.IsDirectory = (reply.Response.Entry ?? throw new InvalidDataException("Missing open-file metadata.")).IsDirectory;
-            info.Context = new Context(reply.Response.Handle, reply.Generation);
+            info.Context = new Context(reply.Response.Handle, reply.Generation)
+                { ArchiveReadAhead = archiveRead && reply.Response.ArchiveReadAhead };
             // Only the worker's synchronous, specially flagged volume-label open can bind its handle to this instance.
             if (Volatile.Read(ref labelRootOpen) == 1 && fileName == @"\" && info.IsDirectory &&
                 info.ProcessId == Environment.ProcessId && mode == FileMode.Open && (options & FileOptions.RandomAccess) != 0 &&
@@ -134,6 +151,7 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
         if (info.Context is not Context context || Interlocked.Exchange(ref context.Cleaned, 1) != 0 ||
             Volatile.Read(ref context.Closed) != 0 || context.Handle == Guid.Empty)
             return;
+        DropWindow(context);
         try
         {
             connection.Call(new()
@@ -163,6 +181,7 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
     {
         if (info.Context is not Context context || Interlocked.Exchange(ref context.Closed, 1) != 0 || context.Handle == Guid.Empty)
             return;
+        DropWindow(context);
         try
         {
             connection.Call(new()
@@ -188,19 +207,49 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             while (count < buffer.Length)
             {
                 var size = Math.Min(connection.MaxTransferSizeFor(fileName), buffer.Length - count);
-                var data = Send(new()
+                var position = offset + count;
+                var context = info.Context as Context;
+                bool ahead = context is { ArchiveReadAhead: true, Cleaned: 0, Closed: 0 } &&
+                    !info.PagingIo && !info.NoCache && size < Wire.ArchiveReadSize;
+                var previous = ahead ? Interlocked.Exchange(ref context!.PreviousReadEnd, position + size) : -1;
+                var start = Environment.TickCount64;
+                if (ahead && Volatile.Read(ref WindowFor(context!)) is { } cached && cached.Owner == context &&
+                    position >= cached.Offset && position - cached.Offset <= cached.Data.Length - size &&
+                    start < cached.Expires && connection.IsHandleCurrent(context!.Handle, context.Generation))
+                {
+                    cached.Data.AsSpan((int)(position - cached.Offset), size).CopyTo(buffer.AsSpan(count));
+                    count += size;
+                    continue;
+                }
+                ahead = previous >= 0 && position >= previous && position - previous <= Wire.ArchiveReadSize / 4 &&
+                    start >= Volatile.Read(ref context!.RetryReadAheadAt);
+                var response = Send(new()
                 {
                     Operation = "Read",
+                    ArchiveReadAhead = ahead,
                     Path = fileName,
-                    Offset = checked(offset + count),
+                    Offset = position,
                     Count = size,
                     PagingIo = info.PagingIo
-                }, info).Response.Data
-                    ?? throw new InvalidDataException("Missing read data.");
-                if (data.Length > size)
+                }, info).Response;
+                var data = response.Data ?? throw new InvalidDataException("Missing read data.");
+                if (data.Length > (ahead && response.ArchiveReadAhead ? Wire.ArchiveReadSize : size))
                     throw new InvalidDataException("Server returned more bytes than requested.");
-                data.CopyTo(buffer, count);
-                count += data.Length;
+                var received = Environment.TickCount64;
+                if (ahead && (!response.ArchiveReadAhead || received - start >= Wire.ArchiveReadMilliseconds))
+                {
+                    // Avoid repeatedly transferring speculative bytes on a slow link or a busy backing file.
+                    Volatile.Write(ref context!.RetryReadAheadAt, received + 5_000);
+                }
+                else if (ahead && data.Length > size)
+                {
+                    Volatile.Write(ref WindowFor(context!), new(context!, position, data, start + Wire.ArchiveReadMilliseconds));
+                    if (Volatile.Read(ref context!.Cleaned) != 0 || Volatile.Read(ref context.Closed) != 0)
+                        DropWindow(context);
+                }
+                int copied = Math.Min(size, data.Length);
+                data.AsSpan(0, copied).CopyTo(buffer.AsSpan(count));
+                count += copied;
                 transfers?.AddRead(data.Length);
                 if (data.Length < size)
                     break;

@@ -388,6 +388,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             var detail = ex switch
             {
                 FileAccessDenial or FileSharingConflict => ex.Message,
+                RemoteException { Code: "Unsupported" } when request.Operation is "Open" or "Attributes" =>
+                    $"Requested file attributes: {request.Attributes} (0x{(uint)request.Attributes:X8}).",
                 IOException when code == "SharingViolation" => "Windows reported a sharing or lock conflict on the backing storage.",
                 _ => null
             };
