@@ -17,10 +17,12 @@ public static class AdminApi
     public sealed record DeviceUpdate(bool Enabled, Guid[] GroupIds);
     public sealed record InviteCreation(string Name, Guid[] GroupIds, int? MaxUses, DateTimeOffset? ExpiresUtc);
     private sealed record ShareSummary(Guid Id, string Name, string? LocalPath, bool Enabled, bool IsAggregate,
-        string Kind = "filesystem", string? Host = null, int? Port = null, NetworkServiceProtocol? Protocol = null);
+        string Kind = "filesystem", string? Host = null, int? Port = null, NetworkServiceProtocol? Protocol = null,
+        string? QueueName = null);
     public sealed record PermissionRuleUpdate(Guid Id, Guid GroupId, Guid ShareId, string Path,
         Permission Allow, Permission Deny, bool Inherit, AccessScope[]? AdditionalScopes = null,
-        NetworkServiceAccess? NetworkAllow = null, NetworkServiceAccess? NetworkDeny = null);
+        NetworkServiceAccess? NetworkAllow = null, NetworkServiceAccess? NetworkDeny = null,
+        bool? PrintAllow = null, bool? PrintDeny = null);
     public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword);
     public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(System.Security.Cryptography.SHA3_256.HashData(admin.Hash));
     public static void MapAdminApi(this WebApplication app)
@@ -119,6 +121,8 @@ public static class AdminApi
             shares = s.Shares.Select(share => new ShareSummary(share.Id, share.Name, share.LocalPath, share.Enabled, false))
                 .Concat(s.NetworkServices.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
                     "network", share.Host, share.Port, share.Protocol)))
+                .Concat(s.Printers.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
+                    "printer", QueueName: share.QueueName)))
                 .Prepend(new(StateStore.AllSharesId, StateStore.AllSharesName, null, true, true, "all")),
             s.Rules,
             devices = s.Devices.Select(d => new
@@ -221,6 +225,28 @@ public static class AdminApi
                 Upsert(s.NetworkServices, service, x => x.Id == id);
                 return true;
             })));
+        api.MapGet("/printer-queues", () =>
+        {
+            try { return Results.Ok(InstalledPrinterQueues()); }
+            catch (ArgumentException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+        });
+        api.MapPut("/printers/{id:guid}", (Guid id, PrinterShare printer, StateStore store, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "PrinterShare", printer.Name, () =>
+            {
+                if (id != printer.Id) throw new ArgumentException("ID mismatch.");
+                // Disabling a saved printer still works when the spooler or queue is offline.
+                var disableExisting = !printer.Enabled && store.Read(s => s.Printers.Any(p => p.Id == id && p.QueueName == printer.QueueName));
+                var queue = disableExisting ? printer.QueueName :
+                    InstalledPrinterQueues().FirstOrDefault(q => q.Equals(printer.QueueName, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new ArgumentException("Choose a printer queue currently installed on this server.");
+                return store.Update(s =>
+                {
+                    if (disableExisting && !s.Printers.Any(p => p.Id == id && p.QueueName == queue))
+                        throw new ArgumentException("The shared printer changed. Refresh the page and try again.");
+                    Upsert(s.Printers, printer with { QueueName = queue }, p => p.Id == id);
+                    return true;
+                });
+            }));
         api.MapDelete("/shares/{id:guid}", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "DeleteShare", id.ToString(), () => store.Update(s =>
             {
@@ -228,6 +254,7 @@ public static class AdminApi
                     throw new ArgumentException("The built-in All share cannot be deleted.");
                 s.Shares.RemoveAll(x => x.Id == id);
                 s.NetworkServices.RemoveAll(x => x.Id == id);
+                s.Printers.RemoveAll(x => x.Id == id);
                 s.Rules.RemoveAll(x => x.ShareId == id);
                 return true;
             })));
@@ -246,6 +273,8 @@ public static class AdminApi
                 {
                     NetworkAllow = rule.NetworkAllow ?? (existing?.ShareId == rule.ShareId ? existing.NetworkAllow : NetworkServiceAccess.None),
                     NetworkDeny = rule.NetworkDeny ?? (existing?.ShareId == rule.ShareId ? existing.NetworkDeny : NetworkServiceAccess.None),
+                    PrintAllow = rule.PrintAllow ?? (existing?.ShareId == rule.ShareId && existing.PrintAllow),
+                    PrintDeny = rule.PrintDeny ?? (existing?.ShareId == rule.ShareId && existing.PrintDeny),
                     AdditionalScopes = scopes.Select(scope =>
                     {
                         ArgumentNullException.ThrowIfNull(scope);
@@ -318,6 +347,15 @@ public static class AdminApi
             throw new ArgumentException("BijouShare data, client profiles and executable directories cannot be exported.");
         return canonical;
     }
+    private static string[] InstalledPrinterQueues()
+    {
+        try { return WindowsPrinters.ListQueues(); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            throw new ArgumentException("Windows could not list printers. Check the server’s Print Spooler and service account.", ex);
+        }
+    }
+
     private static IResult Save<T>(HttpContext context, AuditLog audit, string action, string target, Func<T> save)
     {
         try

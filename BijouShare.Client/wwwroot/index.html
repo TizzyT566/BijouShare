@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/transfer-monitor.css">
   <script src="/transfer-monitor.js" defer></script>
   <script src="/network-services.js" defer></script>
+  <script src="/printers.js" defer></script>
   <script src="/client.js" defer></script>
 </head>
 <body>
@@ -52,6 +53,7 @@
         <button type="button" role="tab" id="tab-add" aria-controls="add" aria-selected="false" tabindex="-1"><span class="bi bi-plus" aria-hidden="true"></span>Add drive</button>
         <div class="rail-divider" role="presentation"></div>
         <button type="button" role="tab" id="tab-network-services" aria-controls="network-services" aria-selected="false" tabindex="-1"><span class="bi bi-network" aria-hidden="true"></span>Network services</button>
+        <button type="button" role="tab" id="tab-printers" aria-controls="printers" aria-selected="false" tabindex="-1"><span class="bi bi-printer" aria-hidden="true"></span>Printers</button>
         <button type="button" role="tab" id="tab-transfers" aria-controls="transfers" aria-selected="false" tabindex="-1"><span class="bi bi-activity" aria-hidden="true"></span>Transfers</button>
         <button type="button" role="tab" id="tab-settings" aria-controls="settings" aria-selected="false" tabindex="-1"><span class="bi bi-settings" aria-hidden="true"></span>Device settings</button>
       </div>
@@ -110,6 +112,21 @@
           <div id="network-service-list"></div>
         </section>
 
+        <section id="printers" role="tabpanel" aria-labelledby="tab-printers" hidden>
+          <div class="page-heading"><h1>Printers</h1><p class="muted">Add a shared printer to use it from the Print dialog in your Windows apps. Windows may ask for administrator approval.</p></div>
+          <details class="network-connect">
+            <summary>Connect a server</summary>
+            <form id="printer-connect-form">
+              <label>Connection or invite link<input name="uri" required placeholder="wad://server:7443/fingerprint#invite" autocomplete="off" spellcheck="false"></label>
+              <button type="submit" class="primary">Connect</button>
+              <p class="error" role="alert"></p>
+            </form>
+          </details>
+          <p id="printer-warning" class="notice" role="status" hidden></p>
+          <p id="printer-error" class="error" role="alert"></p>
+          <p id="printer-empty" class="muted">Checking for shared printers…</p>
+          <div id="printer-list"></div>
+        </section>
         <section id="transfers" role="tabpanel" aria-labelledby="tab-transfers" hidden>
           <div class="page-heading"><h1>Transfers</h1><p class="muted">File data read and written across all drives in your Windows profile.</p></div>
           <p id="transfers-status" class="notice" role="status" hidden></p>

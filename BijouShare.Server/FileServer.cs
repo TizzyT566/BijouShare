@@ -12,6 +12,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly ConcurrentDictionary<Guid, Task> connections = new();
     private readonly FileSessionLeases leases = new(store, files, TimeProvider.System);
     private readonly NetworkRelayServer networkRelays = new(store, audit, options);
+    private readonly PrinterJobServer printJobs = new(store, audit, WindowsPrinters.PrintPdfAsync);
     private readonly object listenerGate = new();
     private TcpListener? listener;
     private TaskCompletionSource portChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -376,7 +377,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         {
             request.Validate();
             if (request.Operation == "ListNetworkServices")
-                return new RpcResponse { NetworkServices = store.ListNetworkServices(device) };
+                return new RpcResponse { NetworkServices = store.ListNetworkServices(device), Printers = store.ListPrinters(device) };
             var response = files.Execute(session, device.Id, request, device, receipts, counters);
             if (request.Operation == "List" && request.BasicDirectoryInfo && response.Entries is { } entries)
                 return response with { Entries = null, Items = entries.ConvertAll(DirectoryItem.FromEntry) };
@@ -422,6 +423,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         throw new InvalidDataException("Invalid RPC request sequence.");
                     var first = previousId == 0;
                     previousId = request.RequestId;
+                    if (first && request.Operation == "OpenPrintJob")
+                    {
+                        await printJobs.ServeAsync(transport, request, device, lifetime.Token);
+                        request.ReleasePayload();
+                        return;
+                    }
                     if (first && request.Operation == "OpenNetworkService")
                     {
                         await networkRelays.ServeAsync(transport, request, device, lifetime.Token);

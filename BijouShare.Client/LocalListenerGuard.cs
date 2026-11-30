@@ -174,6 +174,9 @@ internal sealed class NetworkPortBroker(ILogger<NetworkPortBroker> logger) : Bac
                 }
                 catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
                 { logger.LogWarning(ex, "Windows could not clean up unused network listener rules."); }
+                try { WindowsPrinterQueue.MigrateQueueNames(logger); }
+                catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
+                { logger.LogWarning(ex, "Windows printer names could not be updated."); }
             } while (await timer.WaitForNextTickAsync(stop));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -198,7 +201,8 @@ internal sealed class NetworkPortBroker(ILogger<NetworkPortBroker> logger) : Bac
             port = BinaryPrimitives.ReadUInt16LittleEndian(request);
             bool releaseAfterRestart = (request[2] & 0x80) != 0;
             protocol = (NetworkServiceProtocol)(request[2] & 0x7f);
-            if (port == 0 || protocol is not (NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp or NetworkServiceProtocol.Both) ||
+            bool printer = request[2] == WindowsPrinterQueue.ListenerRequest;
+            if (port == 0 || !printer && protocol is not (NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp or NetworkServiceProtocol.Both) ||
                 !ElevatedDriveRestoreService.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int pid) || pid <= 0) return;
             using var worker = Process.GetProcessById(pid);
             if (!ElevatedDriveRestoreService.IsInstalledWorker(worker.SafeHandle)) return;
@@ -209,6 +213,11 @@ internal sealed class NetworkPortBroker(ILogger<NetworkPortBroker> logger) : Bac
                 if (caller is { IsSystem:false, ImpersonationLevel:TokenImpersonationLevel.Identification }) owner = caller.User;
             });
             if (owner == null) return;
+            if (printer)
+            {
+                await WindowsPrinterQueue.SendListenerAsync(pipe, port, owner, worker, startup.Token);
+                return;
+            }
             lock (gate)
             {
                 if (IsActive(port, protocol)) throw new SocketException((int)SocketError.AddressAlreadyInUse);

@@ -198,15 +198,15 @@ internal sealed class ElevatedDriveRestoreService(ILogger<ElevatedDriveRestoreSe
         catch (Exception error) when (error is IOException or ObjectDisposedException or UnauthorizedAccessException) { }
     }
 
-    private static int ServiceProcessId()
+    internal static int ServiceProcessId(string name = "BijouShare.Client")
     {
         using var manager = OpenSCManagerW(null, null, 1 /* SC_MANAGER_CONNECT */);
         if (manager.IsInvalid) throw ServiceError();
-        using var service = OpenServiceW(manager, "BijouShare.Client", 4 /* SERVICE_QUERY_STATUS */);
+        using var service = OpenServiceW(manager, name, 4 /* SERVICE_QUERY_STATUS */);
         if (service.IsInvalid || !QueryServiceStatusEx(service, 0, out var status, Marshal.SizeOf<ServiceStatus>(), out _))
             throw ServiceError();
         if (status.State != 4 /* SERVICE_RUNNING */ || status.ProcessId <= 0)
-            throw new IOException("The BijouShare Client service is not running.");
+            throw new IOException($"The {name} service is not running.");
         return status.ProcessId;
     }
 

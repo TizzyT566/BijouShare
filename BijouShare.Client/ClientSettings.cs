@@ -522,6 +522,7 @@ public sealed partial class ClientSettings
     public void Validate(bool requireEnrollment = false)
     {
         ValidateNetworkListeners();
+        ValidatePrinters();
         if (Servers is null || Servers.Count > 64 || Servers.Any(server => server is null))
             throw new InvalidDataException("Configure at most 64 non-null servers.");
         if (IdentityFormat != CurrentFormat)

@@ -32,7 +32,7 @@ const descriptions = {
 
 async function api(path, method = 'GET', body, signal) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
+  const timer = setTimeout(() => controller.abort(), path === '/printers' && method === 'POST' ? 180000 : 20000);
   try {
     const response = await fetch('/api' + path, {method, credentials:'same-origin', signal:signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers:{'Content-Type':'application/json','X-CSRF-TOKEN':csrf, Authorization:'Bearer ' + (sessionStorage.getItem(accessKey) || '')}, body:body === undefined ? undefined : JSON.stringify(body)});
@@ -130,6 +130,7 @@ function selectView(id, remember = true) {
   $('#refresh').hidden = !id.startsWith('drive-');
   monitorTransfers(id === 'transfers');
   networkServiceView.show(id === 'network-services');
+  printerView.show(id === 'printers');
   if (remember) history.replaceState(null, '', '#' + id);
 }
 
@@ -473,14 +474,14 @@ async function start() {
   catch (error) {$('#loading-message').textContent = error.message; $('#retry-load').hidden = false;}
 }
 $('#retry-load').addEventListener('click', start);
-$('#network-connect-form').addEventListener('submit', async event => {
+for (const connect of document.querySelectorAll('.network-connect form')) connect.addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.currentTarget;
-  await submit(form.querySelector('button'), $('#network-connect-error'), async () => {
+  await submit(form.querySelector('button'), form.querySelector('.error'), async () => {
     render(await api('/servers', 'POST', {uri:form.elements.uri.value.trim(), mountPoint:null}));
     form.reset();
     form.closest('details').open = false;
-    toast('Server saved. Checking for network services…');
+    toast(form.id === 'printer-connect-form' ? 'Server saved. Checking for printers…' : 'Server saved. Checking for network services…');
   });
 });
 async function pollState() {

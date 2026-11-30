@@ -36,4 +36,5 @@
   <g id="terminal" transform="translate(0 96)"><rect x="2.5" y="4.5" width="19" height="15" rx="2"/><path d="m6.5 9 3 3-3 3m6.2 0h4"/></g>
   <g id="fingerprint" transform="translate(24 96)"><path d="M3.3 11.1a8.8 8.8 0 0 1 17.5.8M5 16.3a13.4 13.4 0 0 0 1-4.3 6 6 0 0 1 12 .1 24 24 0 0 1-.8 6.2m-9.7.3A17.6 17.6 0 0 0 9 12a3 3 0 0 1 6 0 21 21 0 0 1-1.8 8.8M12 12a20 20 0 0 1-1.8 8.5"/></g>
   <g id="layers" transform="translate(48 96)"><path d="m2.7 8 9.3-4.7L21.3 8 12 12.8 2.7 8zm.7 4.4L12 17l8.6-4.6m-17.2 4.3L12 21l8.6-4.3"/></g>
+  <g id="printer" transform="translate(72 96)"><path d="M6.5 8V3h11v5M6.5 17H4a1.5 1.5 0 0 1-1.5-1.5V10A2 2 0 0 1 4.5 8h15a2 2 0 0 1 2 2v5.5a1.5 1.5 0 0 1-1.5 1.5h-2.5"/><path d="M6.5 14h11v7h-11zM17.5 11h1"/></g>
 </svg>

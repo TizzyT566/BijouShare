@@ -48,7 +48,7 @@ public sealed partial class StateStore
         throw new ArgumentException("Enter one destination hostname or unicast IP address, without a scheme, port, or path.");
     }
 
-    private static Device CurrentNetworkDevice(ServerState state, Device authenticated)
+    private static Device CurrentEnrolledDevice(ServerState state, Device authenticated)
     {
         var current = state.Devices.Find(d => d.Id == authenticated.Id);
         if (current is not { Enabled: true } || !current.HasSameIdentity(authenticated))
@@ -71,7 +71,7 @@ public sealed partial class StateStore
 
     internal NetworkServiceDescriptor[] ListNetworkServices(Device authenticated) => Read(state =>
     {
-        var current = CurrentNetworkDevice(state, authenticated);
+        var current = CurrentEnrolledDevice(state, authenticated);
         return state.NetworkServices.Where(service => service.Enabled)
             .Select(service => new NetworkServiceDescriptor(service.Id, service.Name, service.Protocol, service.Port, NetworkAccess(state, current, service.Id)))
             .Where(service => service.Access != NetworkServiceAccess.None).ToArray();
@@ -79,7 +79,7 @@ public sealed partial class StateStore
 
     internal NetworkServiceTarget AuthorizeNetworkService(Device authenticated, Guid shareId, NetworkServiceProtocol protocol) => Read(state =>
     {
-        var current = CurrentNetworkDevice(state, authenticated);
+        var current = CurrentEnrolledDevice(state, authenticated);
         var service = state.NetworkServices.Find(s => s.Id == shareId && s.Enabled);
         if (service is null || protocol is not (NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp) || (service.Protocol & protocol) == 0)
             throw new UnauthorizedAccessException();

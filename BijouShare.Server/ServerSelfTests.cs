@@ -46,6 +46,7 @@ public static class ServerSelfTests
             Console.WriteLine("PASS: " + label);
         }
         await TransferMeterSelfTests.RunAsync(root, Check);
+        await PrinterTransportSelfTests.RunAsync(store, audit, device, Check);
         AdministratorFileSelfTests.Run(root, store, files, Check);
         var session = Guid.NewGuid();
         var second = Guid.NewGuid();

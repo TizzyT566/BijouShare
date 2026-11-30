@@ -258,6 +258,8 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PrinterDescriptor[]? Printers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ArchiveReadAhead { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

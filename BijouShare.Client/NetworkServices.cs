@@ -5,7 +5,7 @@ using BijouShare.Shared;
 namespace BijouShare.Client;
 
 internal sealed class NetworkServices(ClientSettings settings, DriveConnections connections, ILoggerFactory loggers,
-    Func<int, NetworkServiceProtocol, IDisposable>? acquireGuard = null) : BackgroundService
+    Func<int, NetworkServiceProtocol, IDisposable>? acquireGuard = null, ClientPrinters? printers = null) : BackgroundService
 {
     private sealed record Catalog(ServerEndpoint Endpoint, string Name, NetworkServiceDescriptor[] Services, string? Error, bool Confirmed);
     internal sealed record ServiceRow(string ServerId, string ServerName, Guid ShareId, string Name, string Protocol,
@@ -22,7 +22,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
     private long watchUntil;
     private bool stopping;
 
-    internal object Snapshot()
+    internal void RequestCatalog()
     {
         var now = Environment.TickCount64;
         if (Interlocked.Exchange(ref watchUntil, now + 20_000) < now)
@@ -30,6 +30,11 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
             try { wake.Release(); }
             catch (SemaphoreFullException) { }
         }
+    }
+
+    internal object Snapshot()
+    {
+        RequestCatalog();
         lock (gate)
         {
             var rows = new List<ServiceRow>();
@@ -198,12 +203,14 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
     private async Task RefreshAsync(ServerEndpoint endpoint, IRemoteConnection connection, CancellationToken token)
     {
         NetworkServiceDescriptor[] services = [];
+        PrinterDescriptor[]? availablePrinters = null;
         string? error = null;
         bool transient = false;
         try
         {
             var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices" }, token: token);
             services = reply.Response.NetworkServices ?? throw new RemoteException("Unsupported");
+            availablePrinters = reply.Response.Printers;
             if (services.Any(s => s == null || s.Id == Guid.Empty || s.Port is < 1 or > 65535 ||
                 string.IsNullOrWhiteSpace(s.Name) || s.Name.Length > 100 || s.Name.Any(char.IsControl) ||
                 !Enum.IsDefined(s.Protocol) || s.Access == NetworkServiceAccess.None || !Enum.IsDefined(s.Access)) ||
@@ -222,6 +229,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
                 : "Network services unavailable. Check the server identity, enrollment and permissions.";
         }
         ApplyCatalog(endpoint, services, error, transient);
+        printers?.Update(endpoint, availablePrinters, error);
     }
 
     internal void ApplyCatalog(ServerEndpoint endpoint, NetworkServiceDescriptor[] services, string? error, bool transient = true)

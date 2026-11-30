@@ -108,6 +108,11 @@ code, .server-endpoint, .server-digest { font-family: var(--mono); }
 .network-service-info p, .network-service-state { font-size: 12px; }
 .network-service-info p { margin-block: 4px; }
 .network-service-row label { margin: 0; font-size: 12px; }
+#printer-list { display: grid; gap: 8px; }
+.printer-row { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.printer-row h2 { font-size: 16px; overflow-wrap: anywhere; }
+.printer-row p { margin-top: 4px; font-size: 13px; }
+.printer-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: end; }
 .network-service-row input { margin-top: 3px; font-family: var(--mono); }
 .network-service-row input:disabled { color: var(--muted); }
 @media (max-width: 580px) {

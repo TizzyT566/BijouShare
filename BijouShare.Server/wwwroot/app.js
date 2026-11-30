@@ -22,7 +22,10 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
 const nameOf = (list, id) => list.find(item => item.id === id)?.name ?? 'Unknown';
 const enabled = value => `<span class="pill ${value ? '' : 'off'}">${value ? 'Enabled' : 'Disabled'}</span>`;
 const protocolLabel = protocol => ({1: 'TCP', 2: 'UDP', 3: 'TCP + UDP'})[protocol];
+const shareKinds = {filesystem: 'File system', network: 'Network service', printer: 'Printer'};
+const shareIcon = kind => ({network: 'network', printer: 'printer'})[kind] ?? 'folder';
 function shareTarget(share) {
+  if (share.kind === 'printer') return share.queueName;
   if (share.kind !== 'network') return share.localPath;
   const host = share.host.includes(':') && !share.host.startsWith('[') ? '[' + share.host + ']' : share.host;
   return `${host}:${share.port} · ${protocolLabel(share.protocol)}`;
@@ -366,7 +369,7 @@ function renderOverview() {
       : ['devices', 'clock', 'Awaiting approval', pending]
   ];
   const listing = shares.slice(0, 4).map(share => `<li>
-    <span class="row-icon">${icon(share.kind === 'network' ? 'network' : 'folder')}</span><div class="row-copy"><strong>${escapeHtml(share.name)}</strong><small class="mono">${escapeHtml(shareTarget(share))}</small></div>${enabled(share.enabled)}</li>`).join('');
+    <span class="row-icon">${icon(shareIcon(share.kind))}</span><div class="row-copy"><strong>${escapeHtml(share.name)}</strong><small class="mono">${escapeHtml(shareTarget(share))}</small></div>${enabled(share.enabled)}</li>`).join('');
   const events = activity.slice(0, 3).map(event => {
     const action = event.action.replace(/([a-z])([A-Z])/g, '$1 $2');
     return `<li><span class="row-icon">${icon(event.result === 'OK' ? 'activity' : 'alert')}</span><div class="row-copy"><strong>${escapeHtml(action)}</strong><small>${escapeHtml(event.actor)}${event.result === 'OK' ? '' : ' · ' + escapeHtml(event.result)}</small></div><time datetime="${escapeHtml(event.time)}" title="${escapeHtml(new Date(event.time).toLocaleString())}">${escapeHtml(new Date(event.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</time></li>`;
@@ -380,7 +383,7 @@ function renderOverview() {
     <div class="stats" aria-label="Server totals">${metrics.map(([target, symbol, label, value]) => `<a class="stat" href="#${target}"><span class="stat-label">${label}</span><strong>${value.toLocaleString()}</strong><span class="stat-symbol">${icon(symbol)}</span></a>`).join('')}</div>
     ${pending && !state.inviteOnly ? `<div class="callout approval-notice">${icon('clock')}<div><strong>${pending} device ${pending === 1 ? 'request awaits' : 'requests await'} approval</strong><span>Review the identities and assign their access groups.</span></div><a class="text-link" href="#devices">Review requests${icon('arrow')}</a></div>` : ''}
     <div class="overview-grid">
-      <section class="panel summary-panel"><div class="panel-title"><h2>${icon('folder')}Shared locations</h2><a class="text-link" href="#shares">View shares${icon('arrow')}</a></div>${listing ? `<ul class="summary-list">${listing}</ul>` : empty('No shared locations', 'Add a file, folder, or drive to start sharing.')}</section>
+      <section class="panel summary-panel"><div class="panel-title"><h2>${icon('folder')}Shares</h2><a class="text-link" href="#shares">View shares${icon('arrow')}</a></div>${listing ? `<ul class="summary-list">${listing}</ul>` : empty('No shares', 'Create a share to make it available to a group.')}</section>
       <section class="panel summary-panel"><div class="panel-title"><h2>${icon('activity')}Recent activity</h2><a class="text-link" href="#activity">View log${icon('arrow')}</a></div>${events ? `<ul class="summary-list">${events}</ul>` : empty('No recent events', 'Connections and file operations will appear here.')}</section>
       ${renderConnectionLink()}${renderServerIdentity()}
     </div>`;
@@ -389,7 +392,7 @@ function renderOverview() {
 function renderSharesTable(title = '') {
   return table(['Share name', 'Type', 'Target', 'Status', ''], state.shares.map(share => share.isAggregate
     ? `<tr><td><strong>${escapeHtml(share.name)}</strong></td><td>All shares</td><td>All current and future shares</td><td><span class="pill">Built-in</span></td><td></td></tr>`
-    : `<tr><td><strong>${escapeHtml(share.name)}</strong></td><td>${share.kind === 'network' ? 'Network service' : 'File system'}</td><td class="mono">${escapeHtml(shareTarget(share))}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`), title, 'Add a file system share or network service to begin sharing.');
+    : `<tr><td><strong>${escapeHtml(share.name)}</strong></td><td>${shareKinds[share.kind]}</td><td class="mono">${escapeHtml(shareTarget(share))}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`), title, 'Add a share to get started.');
 }
 
 const formattedFingerprint = value => String(value ?? '').match(/.{1,8}/g)?.join(' ') ?? '';
@@ -481,7 +484,7 @@ function render() {
   $('#crumb').textContent = label; document.title = `${state.serverName} · ${label} · BijouShare`;
   const renderers = {
     overview: renderOverview, groups: renderGroupWorkspace,
-    shares: () => heading('Shares', 'Share files through a virtual drive or make a TCP or UDP service available on a client’s local port.', newButton('Add share', 'shares')) + renderSharesTable() +
+    shares: () => heading('Shares', 'Choose which files, network services, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
       (state.storageAccount ? `<p class="hint">Windows accesses these paths as <strong>${escapeHtml(state.storageAccount)}</strong>. This account needs NTFS write access on each folder where devices can create files or folders.</p>` : ''),
     devices: renderDeviceWorkspace, invites: renderInvites, activity: renderActivity, settings: renderSettings
   };
@@ -613,14 +616,17 @@ $('#invite-result').addEventListener('close', clearInviteDetails);
 function editShare(id) {
   const existing = state.shares.find(share => share.id === id);
   const share = existing ?? { id: crypto.randomUUID(), enabled: true, kind: 'filesystem' };
-  const network = share.kind === 'network';
-  const fields = (!existing ? `<label for="share-kind">Share type</label><select id="share-kind" name="kind"><option value="filesystem">File system</option><option value="network">Network service</option></select>` : '') +
+  const fields = (!existing ? `<label for="share-kind">Share type</label><select id="share-kind" name="kind">${Object.entries(shareKinds).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>` : '') +
     field('name', 'Share name', share.name) +
-    `<fieldset class="share-fields" id="file-share-fields"${network ? ' hidden disabled' : ''}><legend class="sr-only">File system target</legend>${field('localPath', 'Absolute server path', share.localPath, 'Examples: D:\\, D:\\Team, or D:\\Reports\\summary.pdf')}</fieldset>
-    <fieldset class="share-fields" id="network-share-fields"${network ? '' : ' hidden disabled'}><legend class="sr-only">Network service target</legend>
+    `<fieldset class="share-fields" data-share-kind="filesystem"><legend class="sr-only">File system target</legend>${field('localPath', 'Absolute server path', share.localPath, 'Examples: D:\\, D:\\Team, or D:\\Reports\\summary.pdf')}</fieldset>
+    <fieldset class="share-fields" data-share-kind="network"><legend class="sr-only">Network service target</legend>
       <label for="service-host">Destination host</label><input id="service-host" name="host" maxlength="254" placeholder="printer.lan" value="${escapeHtml(share.host)}" required>
       <label for="service-port">Destination port</label><input id="service-port" name="port" type="number" min="1" max="65535" step="1" value="${escapeHtml(share.port)}" required>
       <label for="service-protocol">Protocol</label><select id="service-protocol" name="protocol">${[1, 2, 3].map(value => `<option value="${value}"${value === share.protocol ? ' selected' : ''}>${protocolLabel(value)}</option>`).join('')}</select>
+    </fieldset>
+    <fieldset class="share-fields" data-share-kind="printer"><legend class="sr-only">Printer target</legend>
+      <label for="printer-queue">Server printer queue</label><select id="printer-queue" name="queueName" required aria-describedby="printer-status"></select>
+      <span id="printer-status" class="hint" role="status"></span>
     </fieldset>` +
     `<label class="check"><input type="checkbox" name="enabled" ${share.enabled ? 'checked' : ''}>Enabled</label>`;
   openEditor(`${existing ? 'Edit' : 'Add'} share`, fields, async form => {
@@ -628,19 +634,42 @@ function editShare(id) {
     const name = values.get('name').trim();
     if (!name) throw new Error('Enter a name with at least one non-space character.');
     const common = { id: share.id, name, enabled: values.has('enabled') };
-    if ((values.get('kind') ?? share.kind) === 'network') {
+    const kind = values.get('kind') ?? share.kind;
+    if (kind === 'printer') {
+      if (!values.get('queueName')) throw new Error('Select an installed printer queue.');
+      await api(`/printers/${share.id}`, 'PUT', {...common, queueName: values.get('queueName')});
+    } else if (kind === 'network') {
       await api(`/network-services/${share.id}`, 'PUT', {...common, host: values.get('host').trim(), port: Number(values.get('port')), protocol: Number(values.get('protocol'))});
     } else {
       await api(`/shares/${share.id}`, 'PUT', {...common, localPath: values.get('localPath').trim()});
     }
     return 'Changes saved.';
   });
-  $('#share-kind')?.addEventListener('change', event => {
-    const network = event.target.value === 'network';
-    const fileFields = $('#file-share-fields'), networkFields = $('#network-share-fields');
-    fileFields.hidden = fileFields.disabled = network;
-    networkFields.hidden = networkFields.disabled = !network;
-  });
+  const queue = $('#printer-queue'), status = $('#printer-status');
+  let loading = false;
+  async function loadQueues() {
+    if (loading) return;
+    loading = true;
+    const selected = queue.value || share.queueName;
+    queue.replaceChildren(new Option('Choose a printer', ''));
+    if (selected) queue.add(new Option(selected, selected, true, true));
+    status.textContent = 'Checking installed printers…';
+    try {
+      const names = await api('/printer-queues');
+      queue.replaceChildren(new Option('Choose a printer', ''));
+      for (const name of names) queue.add(new Option(name, name, false, name === selected));
+      if (selected && !names.includes(selected)) queue.add(new Option(`${selected} (unavailable)`, selected, true, true));
+      status.textContent = names.length ? '' : 'Windows reports no available printers for the server service account.';
+    } catch (error) { status.textContent = error.message; }
+    finally { loading = false; }
+  }
+  function showKind(kind) {
+    for (const fields of $('#editor-fields').querySelectorAll('[data-share-kind]'))
+      fields.hidden = fields.disabled = fields.dataset.shareKind !== kind;
+    if (kind === 'printer') void loadQueues();
+  }
+  showKind(share.kind);
+  $('#share-kind')?.addEventListener('change', event => showKind(event.target.value));
 }
 
 function confirmDeletion(entity, id, removeRecord = false) {
@@ -648,7 +677,7 @@ function confirmDeletion(entity, id, removeRecord = false) {
   if (!item) return;
   const name = item.name;
   let title = `Delete ${entityNames[entity]}?`, detail = '', button = 'Delete';
-  if (entity === 'shares') { title = 'Remove share?'; button = 'Remove share'; detail = (item.kind === 'network' ? 'Clients will lose access to this service. ' : 'Clients will lose this shared location. The server’s files remain in place. ') + `Removing the share also removes ${state.rules.filter(rule => rule.shareId === id).length} permission rule(s).`; }
+  if (entity === 'shares') { title = 'Remove share?'; button = 'Remove share'; detail = `Clients will lose access to this share. Removing it also removes ${state.rules.filter(rule => rule.shareId === id).length} permission rule(s).`; }
   if (entity === 'devices') { title = 'Block device?'; button = 'Block device'; detail = 'This device loses access immediately. Its identity and groups are retained. Expand its name and select Enabled to allow it to reconnect.'; }
   if (entity === 'pendingDevices') { title = 'Block device?'; button = 'Block device'; detail = 'Blocked devices cannot enroll, even with a valid invite link.'; }
   if (entity === 'invites') { title = 'Revoke invite?'; button = 'Revoke invite'; detail = 'This code will no longer enroll devices. Devices already enrolled keep their current groups and permissions.'; }

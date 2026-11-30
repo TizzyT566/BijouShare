@@ -8,6 +8,8 @@ using BijouShare.Shared;
 var startupStage = "opening the Windows user session";
 try
 {
+    if (args.Length > 0 && args[0] == "--printer-queue")
+        return WindowsPrinterQueue.RunHelper(args);
     if (args.Length > 0 && args[0] == "--elevated-drive")
         return await ElevatedDriveHelper.RunAsync(args);
 
@@ -15,6 +17,7 @@ try
     {
         using var caller = System.Security.Principal.WindowsIdentity.GetCurrent();
         if (!caller.IsSystem || !MountAliasPipe.IsInstalledClient) return 1;
+        WindowsPrinterQueue.Purge();
         NetworkPortFilters.Purge();
         return 0;
     }

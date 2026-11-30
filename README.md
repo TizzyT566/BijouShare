@@ -2,7 +2,7 @@
 
 # BijouShare
 
-BijouShare shares files, folders, entire Windows drives, and TCP or UDP services across a LAN. File shares open in Explorer under a drive letter you choose. Network services are available to local apps through a port you choose. Each Windows user has their own connections and device identity. Administrators manage access through groups in the server console.
+BijouShare shares files, folders, entire Windows drives, printers, and TCP or UDP services across a LAN. File shares open in Explorer, shared printers appear in the Windows Print dialog, and network services listen on a local port you choose. Each Windows user has their own connections and device identity. Administrators manage access through groups in the server console.
 
 ## Screenshots
 
@@ -33,6 +33,16 @@ The BijouShare **2.0.14** consoles are shown below with sample devices and share
 - **Choose a local port per service.** In the client console, open **Network services**, enter an unused local port, and select **Start listener**. Point your app at `127.0.0.1` on that port. For example, a TCP service exported on port 8080 can listen locally on 18080. With **Both**, the same local port must be available for both protocols. Choose **Stop listener** to release the port or change it.
 - **Keep listeners private across sign-ins.** Enabled services and port choices are saved in your Windows profile. Before opening a port, the installed client service uses Windows Filtering Platform rules to restrict that port to your account’s security identifier (SID). Apps running as your account can use the listener. Windows blocks other accounts’ TCP connections and UDP traffic, including replies. If Windows cannot apply the rules, the port stays closed.
 - **Use UDP with local apps.** Each UDP app registers its local endpoint by sending a datagram to the listener. For receive-only access, its registration datagram stays on the client.
+
+### Shared printers
+
+1. On the server, open **Shares → Add share → Printer**, choose an installed printer, and name the share. The Windows account running BijouShare Server needs permission to print to that queue. The picker lists device queues that can print unattended.
+2. In **Groups**, grant **Print** on that printer or the built-in **All** share. A matching explicit deny takes precedence. File and network-service permissions are independent of printing.
+3. On the client, open **Printers → Add printer** and approve Windows setup. Select the new queue in any application's **Print** dialog. It stays configured across sign-ins. The client requires the installed BijouShare service, the Windows Print Spooler, and the **Microsoft Print to PDF** driver.
+
+Windows renders each job on the client. BijouShare sends it through an encrypted connection, and the server prints the pages using its installed driver and queue defaults. Jobs are limited to 32 MiB and 100 pages. If delivery is interrupted before submission, the client retries from its private queue. If the final confirmation is lost, check the physical printer before requesting another copy. The **Printers** tab shows jobs needing attention.
+
+An **OK** print entry in server **Activity** means the Windows spooler accepted the job. If the page does not come out, check that printer's queue on the server for driver, paper, or device errors.
 
 ### Device enrollment and invites
 
@@ -90,9 +100,11 @@ flowchart LR
     E["File Explorer"] <--> D["Dokan drive"]
     D <--> C["Client for this Windows user"]
     A["Local app"] <-->|Loopback TCP or UDP| C
+    P["Windows Print dialog"] -->|Private print queue| C
     C <-->|Encrypted LAN connection| S["BijouShare Server"]
     S <-->|Group permissions and NTFS access| F["Shared files and folders"]
     S <-->|Send and receive permissions| N["Configured network service"]
+    S -->|Print permission| Q["Server printer and driver"]
 ```
 
 **Identity and encryption.** Each server and each Windows user's client profile keeps an ECDH P-256 key pair and an ML-KEM-768 key pair. Their full SHA3-256 public-key fingerprint stays the same across display-name changes. The client checks the server against the full fingerprint in its connection link, and both peers prove possession of their private keys. Each connection combines fresh ECDH and ML-KEM contributions to derive separate AES-256-GCM keys for sending and receiving file traffic.
@@ -115,10 +127,10 @@ This option requires a Windows administrator account with UAC's paired normal an
 
 ## Setup
 
-1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-2.1.2-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Administrator** as the Windows service account. For Administrator, enter the password for the local Windows account shown. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
+1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-2.2.1-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Administrator** as the Windows service account. For Administrator, enter the password for the local Windows account shown. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
 2. **Publish a share.** Choose **Shares → Add share**, name the share, and enter its local path. Give the server's Windows account (by default, **LOCAL SERVICE**) the NTFS access it needs there. Under **Groups**, add a group and set its permissions for that share. [Changing the server service account](#changing-the-server-service-account)
 3. **Invite the client.** On **Overview**, enter a LAN hostname or IP address the client can reach. Under **Invites → Create invite**, select the group and set the use limit and expiration. Send the complete invite link through a trusted channel. It contains the server fingerprint and a code that approves the device.
-4. **Install the client.** After installing Dokan, run `BijouShare.Client-2.1.2-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
+4. **Install the client.** After installing Dokan, run `BijouShare.Client-2.2.1-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
 5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and browse to the server folder and share.
 
 For manual approval, open **Settings → Device enrollment**, turn off **Invite only**, and save. In step 3, send the connection link from **Overview → Connect a client → Copy link**. After the client connects, open **Devices**, choose its groups, and approve it. Turning **Invite only** back on pauses manual approval, including requests already waiting. Upgrades preserve your existing enrollment setting.
@@ -134,7 +146,7 @@ For unattended installation, run either installer from an elevated terminal with
 To switch an **already installed** server to the built-in local Windows Administrator account, finish any active transfers and run this from the folder containing Server Setup:
 
 ```powershell
-.\BijouShare.Server-2.1.2-win-x64-Setup.exe /serviceaccount
+.\BijouShare.Server-2.2.1-win-x64-Setup.exe /serviceaccount
 ```
 
 Approve elevation and enter the displayed account’s Windows password. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The built-in Administrator must be enabled and have a password. Setup recognizes a renamed account by its Windows identity. The web console has its own administrator login.

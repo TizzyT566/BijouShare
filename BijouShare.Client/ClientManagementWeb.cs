@@ -15,11 +15,14 @@ public static class ClientManagementWeb
     public sealed record ServerRequest(string Uri, string? MountPoint = null);
     public sealed record ServerRemoval(string Host, int Port, string? MountPoint = null);
     public sealed record NetworkServiceUpdate(string ServerId, Guid ShareId, bool? Enabled, int? LocalPort);
+    public sealed record PrinterUpdate(string ServerId, Guid ShareId, string Action);
 
     public static void AddServices(IServiceCollection services)
     {
         services.AddSingleton<ClientDriveState>();
         services.AddSingleton<ClientManagement>();
+        services.AddSingleton<ClientPrinters>();
+        services.AddHostedService(provider => provider.GetRequiredService<ClientPrinters>());
         services.AddSingleton<NetworkServices>();
         services.AddHostedService(provider => provider.GetRequiredService<NetworkServices>());
         services.AddHostedService<ClientActivation>();
@@ -85,6 +88,22 @@ public static class ClientManagementWeb
         }));
         app.MapGet("/api/state", (ClientManagement management) => Results.Ok(management.Snapshot()));
         app.MapGet("/api/transfers", (TransferMeter transfers) => Results.Ok(transfers.Snapshot()));
+        app.MapGet("/api/printers", (NetworkServices discovery, ClientPrinters printers) =>
+        {
+            discovery.RequestCatalog();
+            return Results.Ok(printers.Snapshot());
+        });
+        app.MapPost("/api/printers", async (PrinterUpdate update, ClientPrinters printers, IHostApplicationLifetime appLifetime) =>
+        {
+            try
+            {
+                await printers.ChangeAsync(update.ServerId, update.ShareId, update.Action, appLifetime.ApplicationStopping);
+                return Results.Ok(printers.Snapshot());
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or
+                InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
+            { return Results.BadRequest(new { error = ex.Message }); }
+        });
         app.MapGet("/api/network-services", (NetworkServices services) => Results.Ok(services.Snapshot()));
         app.MapPost("/api/network-services", async (NetworkServiceUpdate request, NetworkServices services) =>
         {

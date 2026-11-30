@@ -63,6 +63,7 @@
 .bi-terminal    { --bi-x:   0%; --bi-y: 100%; }
 .bi-fingerprint { --bi-x:  20%; --bi-y: 100%; }
 .bi-layers      { --bi-x:  40%; --bi-y: 100%; }
+.bi-printer     { --bi-x:  60%; --bi-y: 100%; }
 
 @media (forced-colors: active) {
   .bi { forced-color-adjust: none; color: CanvasText; }
