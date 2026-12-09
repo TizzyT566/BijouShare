@@ -452,6 +452,14 @@ internal static class ClientSelfTests
             var next = await connection.CallAsync(new(), token: deadline.Token);
             check(replies.All(x => x.Generation == established.Generation) && next.Generation == established.Generation,
                 "Canceling an unsent queued request preserves all in-flight IO and the authenticated generation");
+            // The first transport has received 20 frames including Ready and Resume.
+            // Cross the soft frame budget without a socket failure, then issue another RPC.
+            for (var i = 0; i < 29; i++)
+            {
+                var probe = await connection.CallAsync(new() { Operation = "Ping" }, established.Generation, deadline.Token);
+                if (probe.Generation != established.Generation) throw new InvalidOperationException("Renewal broke the logical lease.");
+            }
+            check(true, "The client proactively renews a live transport and retains its logical handle generation");
             var append = await connection.CallAsync(new() { Operation = "Write", Handle = fileHandle, Append = true, Data = [1, 2, 3] },
                 established.Generation, deadline.Token);
             check(append.Generation == established.Generation && append.Response.Length == 3,
@@ -513,6 +521,7 @@ internal static class ClientSelfTests
             {
                 var challenge = new ServerHello(RandomNumberGenerator.GetBytes(32), ephemeral.ExportSubjectPublicKeyInfo())
                 {
+                    Generation = GenerationOffer.Create(offered == Guid.Empty ? new() { MaxFrames = 64 } : new()),
                     Version = Wire.Version, CryptoSuite = Wire.CryptoSuite, ServerName = "TestServer", ServerId = fingerprint,
                     GlobalIdentityPublicKey = identityPublic, ServerMlKemPublicKey = kemPublic,
                     MlKemCiphertext = ciphertext, IdentityMlKemCiphertext = identityCiphertext
@@ -588,7 +597,18 @@ internal static class ClientSelfTests
                     await secure.SendAsync(new RpcResponse { RequestId = last.RequestId }, deadline.Token);
                 }
                 finally { last.ReleasePayload(); }
-                var append = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                for (var i = 0; i < 28; i++)
+                {
+                    var probe = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                    if (probe.Operation != "Ping") throw new InvalidOperationException("Expected budget probe.");
+                    await secure.SendAsync(new RpcResponse { RequestId = probe.RequestId }, deadline.Token);
+                }
+                using var fresh = await listener.AcceptTcpClientAsync(deadline.Token);
+                using var renewed = await AcceptSessionAsync(fresh, sessionTicket, sessionTicket);
+                var next = await renewed.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (next.Operation != "Ping") throw new InvalidOperationException("Missing post-renewal probe.");
+                await renewed.SendAsync(new RpcResponse { RequestId = next.RequestId }, deadline.Token);
+                var append = await renewed.ReceiveAsync<RpcRequest>(deadline.Token);
                 try
                 {
                     if (append.Operation != "Write" || !append.Append || append.Handle != fileHandle ||

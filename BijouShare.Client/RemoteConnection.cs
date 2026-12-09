@@ -21,6 +21,36 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
     private sealed record Connection(TcpClient Socket, RpcClientSession Session, string ServerId, long Generation, Guid Ticket,
         UnclaimedOpens? Unclaimed) : IDisposable
     {
+        private readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int users;
+        private bool draining;
+
+        internal bool TryEnter()
+        {
+            lock (drained)
+            {
+                if (draining) return false;
+                users++;
+                return true;
+            }
+        }
+
+        internal void Leave()
+        {
+            lock (drained)
+                if (--users == 0 && draining) drained.TrySetResult();
+        }
+
+        internal Task DrainAsync(CancellationToken token)
+        {
+            lock (drained)
+            {
+                draining = true;
+                if (users == 0) drained.TrySetResult();
+            }
+            return drained.Task.WaitAsync(token);
+        }
+
         public void Dispose()
         {
             Session.Dispose();
@@ -137,7 +167,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                 response = await DispatchAsync(active, request, budget - elapsed, timeout.Token);
             }
             catch (Exception ex) when (!timeout.IsCancellationRequested && ex is not RemoteException &&
-                (IsTransportLoss(ex) || active.Session.Failure is { } failure && (IsTransportLoss(failure) || failure is OperationCanceledException)))
+                (IsTransportLoss(ex) || active.Session.Expired || active.Session.IsClosed && ex is ObjectDisposedException or OperationCanceledException || active.Session.Failure is { } failure && (IsTransportLoss(failure) || failure is OperationCanceledException)))
             {
                 recovering = true;
                 // Acknowledgements can be lost after a write commits. Resolve tracked operations
@@ -146,10 +176,11 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     request.OutcomeId != 0 || request.Operation == "List" && request.Offset != 0;
                 if (sameLease && active.Ticket == Guid.Empty)
                     throw;
-                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete"))
+                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices"))
                     throw;
 
                 var requiredGeneration = sameLease ? active.Generation : (long?)null;
+                active.Leave();
                 Disconnect(active);
                 active = null;
                 try { active = await GetConnectionAsync(requiredGeneration, routeIdentity, timeout.Token); }
@@ -197,6 +228,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         finally
         {
             // Only the callback which will never hand its result to Dokan can release the Open.
+            active?.Leave();
             openReservation?.Finish(request.OutcomeId, abandon);
             lock (activityGate) callers--;
         }
@@ -232,7 +264,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         }
     }
 
-    private static bool IsTransportLoss(Exception error) => error.GetBaseException() is SocketException or EndOfStreamException;
+    private static bool IsTransportLoss(Exception error) => error.GetBaseException() is SocketException or EndOfStreamException or SessionExpiredException;
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -242,8 +274,9 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
     {
         token.ThrowIfCancellationRequested();
         var active = Volatile.Read(ref connection);
-        if (active is not null && !active.Session.IsClosed)
-            return CheckIdentityAndGeneration(active);
+        if (active is not null && !active.Session.IsClosed && !active.Session.RenewalDue &&
+            CheckIdentityAndGeneration(active).TryEnter())
+            return active;
         await connectGate.WaitAsync(token);
         try
         {
@@ -254,14 +287,21 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                 Disconnect(active);
                 active = null;
             }
-            if (active is null)
+            if (active is null || active.Session.RenewalDue)
             {
                 if (expectedGeneration.HasValue && (expectedGeneration != generation || ticket == Guid.Empty))
                     throw new RemoteException("InvalidHandle");
+                // A fresh handshake must succeed before we publish a new owner. The server
+                // drains the old owner on ResumeSession, preserving its mutation receipts.
+                var previous = active;
+                if (previous is not null) await previous.DrainAsync(token);
                 active = generation == 0 ? await ConnectAsync(token) : await ReconnectAsync(token);
                 Volatile.Write(ref connection, active);
+                previous?.Dispose();
+                _ = RenewWhenIdleAsync(active);
             }
-            return CheckIdentityAndGeneration(active);
+            if (!CheckIdentityAndGeneration(active).TryEnter()) throw new SessionExpiredException();
+            return active;
         }
         finally { connectGate.Release(); }
 
@@ -271,6 +311,24 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                 expectedGeneration.HasValue && expectedGeneration != established.Generation)
                 throw new RemoteException("InvalidHandle");
             return established;
+        }
+    }
+
+    private async Task RenewWhenIdleAsync(Connection current)
+    {
+        try
+        {
+            await current.Session.WaitForRenewalAsync();
+            if (!ReferenceEquals(current, Volatile.Read(ref connection)) || current.Session.IsClosed) return;
+            // Use the same single-flight, timeout, pin verification and lease path as active I/O.
+            await CallAsync(new() { Operation = "Ping" }, current.Generation);
+        }
+        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { }
+        catch (Exception e) when (e is IOException or SocketException or CryptographicException or InvalidDataException or
+            ArgumentException or InvalidOperationException or PlatformNotSupportedException or System.Text.Json.JsonException)
+        {
+            // No grace extension. The next application call or heartbeat can try again.
+            logger.LogDebug("CryptoRenewalFailed: {Reason}", e.GetType().Name);
         }
     }
 
@@ -303,11 +361,11 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         {
             using var identityKem = settings.OpenIdentityKem();
             var inviteCode = settings.GetInviteCode();
-            var socket = new TcpClient();
+            var (socket, transport) = await AuthenticatedClient.OpenAsync(s =>
+                AuthenticatedClient.ConnectDeviceAsync(s, settings.Host, settings.Port, settings.DeviceId,
+                    settings.DeviceName, privateKey, identityKem, token, expectedId, inviteCode), token);
             try
             {
-                var transport = await AuthenticatedClient.ConnectDeviceAsync(socket, settings.Host, settings.Port, settings.DeviceId,
-                    settings.DeviceName, privateKey, identityKem, token, expectedId, inviteCode);
                 try
                 {
                     settings.RememberServerIdentity(transport.RemoteServerId, transport.RemoteServerName,
@@ -341,7 +399,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                         await unclaimed.DrainAsync(session, token);
                 }
                 catch { session.Dispose(); throw; }
-                logger.LogInformation("Authenticated device {Device} and server {Server} using P-256 ECDH and ML-KEM-768 ({Provider}). Transfer mode {Mode}",
+                logger.LogDebug("Authenticated device {Device} and server {Server} using P-256 ECDH and ML-KEM-768 ({Provider}). Transfer mode {Mode}",
                     DeviceName, transport.RemoteServerName, HybridKem.ProviderName, session.BinaryPayloads ? "pipelined AES-GCM binary" : "AES-GCM JSON");
                 return new(socket, session, transport.RemoteServerId!, generation, confirmed, unclaimed);
             }

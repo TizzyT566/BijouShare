@@ -163,7 +163,13 @@ internal sealed class NetworkServiceListener
                 using (local)
                 {
                     local.NoDelay = true;
-                    await WithRelayAsync(NetworkServiceProtocol.Tcp, (remote, access, stop) => TcpAsync(local, remote, access, stop), token);
+                    try { await WithRelayAsync(NetworkServiceProtocol.Tcp, (remote, access, stop) => TcpAsync(local, remote, access, stop), token); }
+                    catch
+                    {
+                        // A truncated stream must not look like an authenticated EOF.
+                        local.LingerState = new LingerOption(true, 0);
+                        throw;
+                    }
                 }
             });
         }
@@ -189,10 +195,11 @@ internal sealed class NetworkServiceListener
     private async Task WithRelayAsync(NetworkServiceProtocol protocol, Func<SecureTransport, NetworkServiceAccess, CancellationToken, Task> pump,
         CancellationToken stop)
     {
-        using var socket = new TcpClient();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.RequestTimeoutSeconds));
-        using var remote = await ConnectAsync(socket, timeout.Token);
+        var connected = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, timeout.Token), timeout.Token);
+        using var socket = connected.Socket;
+        using var remote = connected.Transport;
         if (!remote.SupportsNetworkServices) throw new RemoteException("Unsupported");
         await remote.SendAsync(new RpcRequest { Operation = "OpenNetworkService", RequestId = 1, Handle = service.Id, NetworkProtocol = protocol }, timeout.Token);
         var reply = await remote.ReceiveAsync<RpcResponse>(timeout.Token);
@@ -202,7 +209,8 @@ internal sealed class NetworkServiceListener
         // An old discovery response can only narrow the server's latest grant.
         var access = reply.NetworkAccess & Grant;
         if (access == NetworkServiceAccess.None) throw new UnauthorizedAccessException();
-        await pump(remote, access, stop);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop, remote.Retired);
+        await pump(remote, access, lifetime.Token);
     }
 
     private async Task<SecureTransport> ConnectAsync(TcpClient socket, CancellationToken stop)

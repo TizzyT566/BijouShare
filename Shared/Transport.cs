@@ -11,11 +11,78 @@ public sealed class SecureTransport : IDisposable
     private readonly AesGcm receiver;
     private readonly byte[] sendPrefix;
     private readonly byte[] receivePrefix;
-    private ulong sendSequence;
-    private ulong receiveSequence;
+    private long sendSequence, receiveSequence, sent, received;
+    private readonly TimeProvider clock;
+    private readonly long started;
+    private readonly TimeSpan duration;
+    private readonly ITimer timer;
+    private readonly CancellationTokenSource retirement = new();
+    private GenerationFence? fence;
+    private string? reason;
+    internal CancellationToken Retired => retirement.Token;
+    internal GenerationOffer Offer { get; }
+    internal string Fingerprint { get; }
+    internal string DeviceIdentity { get; }
+    internal string Kind { get; set; } = "File";
+    internal TimeSpan Age => clock.GetElapsedTime(started);
+    internal TimeSpan Remaining => duration - Age;
+    internal long BytesEncrypted => Interlocked.Read(ref sent);
+    internal long BytesDecrypted => Interlocked.Read(ref received);
+    internal long FramesEncrypted => Interlocked.Read(ref sendSequence);
+    internal long FramesDecrypted => Interlocked.Read(ref receiveSequence);
+    internal string? RetirementReason => Volatile.Read(ref reason);
+    internal bool RenewalDue => Remaining.TotalMilliseconds <= Offer.Policy.RenewalWindowMs ||
+        Math.Max(BytesEncrypted, BytesDecrypted) >= Math.Min(Offer.Policy.MaxBytes * 4 / 5, Offer.Policy.MaxBytes - Wire.MaxFrame) ||
+        Math.Max(FramesEncrypted, FramesDecrypted) >= Math.Min(Offer.Policy.MaxFrames * 4 / 5, Offer.Policy.MaxFrames - 16);
+
+    internal void Bind(GenerationFence generation)
+    {
+        if (generation.Id != Offer.Id || Interlocked.CompareExchange(ref fence, generation, null) is not null)
+            throw new InvalidOperationException("Generation mismatch.");
+        ScheduleExpiry();
+        DemandActive();
+    }
+
+    private TimeSpan TimeLeft()
+    {
+        var remaining = Remaining;
+        if (fence is null) return remaining;
+        var limit = fence.Remaining;
+        return limit < remaining ? limit : remaining;
+    }
+
+    private void ScheduleExpiry()
+    {
+        var left = TimeLeft();
+        if (left <= TimeSpan.Zero)
+            Revoke("Expired");
+        else if (RetirementReason is null)
+            timer.Change(TimeSpan.FromMilliseconds(Math.Ceiling(left.TotalMilliseconds)), Timeout.InfiniteTimeSpan);
+    }
+
+    // Admission requires all monotonic checks to pass. Socket cancellation only wakes waiters.
+    internal void DemandActive()
+    {
+        if (TimeLeft() <= TimeSpan.Zero || RetirementReason is not null || Volatile.Read(ref exhausted) != 0 || fence?.Revoked == true)
+            throw new SessionExpiredException();
+    }
+
+    private void CheckBudget(long sequence, long bytes, int length)
+    {
+        DemandActive();
+        if (sequence >= Offer.Policy.MaxFrames || length > Offer.Policy.MaxBytes - bytes)
+            throw new SessionExpiredException();
+    }
+
+    private void SealIfFinal(long sequence, long bytes)
+    {
+        if (sequence == Offer.Policy.MaxFrames || bytes == Offer.Policy.MaxBytes)
+            Volatile.Write(ref exhausted, 1);
+    }
+
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly SemaphoreSlim receiveGate = new(1, 1);
-    private int disposed;
+    private int disposed, exhausted;
     public bool BinaryPayloads
     {
         get;
@@ -47,51 +114,73 @@ public sealed class SecureTransport : IDisposable
         get; internal set;
     }
     public byte[]? RemoteServerMlKemPublicKey { get; internal set; }
-    public SecureTransport(Stream stream, byte[] material, bool server, bool binaryPayloads = false)
+    public SecureTransport(Stream stream, byte[] material, bool server, bool binaryPayloads = false,
+        GenerationOffer? offer = null, string fingerprint = "", string deviceIdentity = "", TimeProvider? timeProvider = null, long? startTimestamp = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(material);
         if (material.Length != 72)
             throw new ArgumentException("Expected 72 bytes of session material.", nameof(material));
+        Offer = offer ?? GenerationOffer.Create(new());
+        Offer.Validate(true);
+        Fingerprint = fingerprint;
+        DeviceIdentity = deviceIdentity;
+        clock = timeProvider ?? TimeProvider.System;
+        started = startTimestamp ?? clock.GetTimestamp();
+        duration = TimeSpan.FromMilliseconds(Offer.RemainingMs);
         this.stream = stream;
         BinaryPayloads = binaryPayloads;
         sender = new AesGcm(material.AsSpan(server ? 32 : 0, 32), 16);
-        receiver = new AesGcm(material.AsSpan(server ? 0 : 32, 32), 16);
+        try
+        {
+            receiver = new AesGcm(material.AsSpan(server ? 0 : 32, 32), 16);
+            timer = clock.CreateTimer(static state => ((SecureTransport)state!).ScheduleExpiry(), this,
+                Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        catch { sender.Dispose(); receiver?.Dispose(); throw; }
         sendPrefix = material.AsSpan(server ? 68 : 64, 4).ToArray();
         receivePrefix = material.AsSpan(server ? 64 : 68, 4).ToArray();
+        ScheduleExpiry();
     }
     public async Task SendAsync<T>(T message, CancellationToken token)
     {
         await sendGate.WaitAsync(token);
-        byte[]? clear = null;
         byte[]? output = null;
+        byte[]? plaintext = null;
+        int clearLength = 0;
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-            if (sendSequence == ulong.MaxValue)
-                throw new CryptographicException("Session exhausted.");
-            var encoded = RpcEncoding.Encode(message, BinaryPayloads);
-            clear = encoded.Buffer;
-            var clearLength = encoded.Length;
+            DemandActive();
+            (plaintext, clearLength) = RpcEncoding.Encode(message, BinaryPayloads, reserveFrame: BinaryPayloads);
+            if (BinaryPayloads) output = plaintext;
             if (clearLength > Wire.MaxFrame - 16)
                 throw new InvalidDataException("Message too large.");
             var frameLength = clearLength + 16;
-            output = ArrayPool<byte>.Shared.Rent(frameLength + 4);
+            output ??= ArrayPool<byte>.Shared.Rent(frameLength + 4);
             BinaryPrimitives.WriteInt32BigEndian(output, frameLength);
-            var nonce = Nonce(sendPrefix, sendSequence++);
-            sender.Encrypt(nonce, clear.AsSpan(0, clearLength), output.AsSpan(4, clearLength), output.AsSpan(4 + clearLength, 16), nonce);
+            lock (sender)
+            {
+                CheckBudget(sendSequence, sent, clearLength);
+                Span<byte> nonce = stackalloc byte[12];
+                Nonce(sendPrefix, (ulong)sendSequence++, nonce);
+                sent += clearLength;
+                SealIfFinal(sendSequence, sent);
+                // On Windows AES-GCM permits identical input/output spans. Only the
+                // private encoding buffer is overwritten, never caller-owned file data.
+                sender.Encrypt(nonce, plaintext.AsSpan(BinaryPayloads ? 4 : 0, clearLength),
+                    output.AsSpan(4, clearLength), output.AsSpan(4 + clearLength, 16), nonce);
+                if (BinaryPayloads) plaintext = null; // Completely replaced by ciphertext.
+            }
             await stream.WriteAsync(output.AsMemory(0, frameLength + 4), token);
+            if (Volatile.Read(ref exhausted) != 0) Retire("Expired");
         }
+        catch (SessionExpiredException) { Retire("Expired"); throw; }
         catch { Dispose(); throw; }
         finally
         {
-            if (clear is not null)
-            {
-                if (BinaryPayloads)
-                    ArrayPool<byte>.Shared.Return(clear, clearArray: true);
-                else
-                    CryptographicOperations.ZeroMemory(clear);
-            }
+            if (plaintext is not null)
+                CryptographicOperations.ZeroMemory(plaintext.AsSpan(BinaryPayloads ? 4 : 0, clearLength));
             if (output is not null)
                 ArrayPool<byte>.Shared.Return(output);
             sendGate.Release();
@@ -101,45 +190,55 @@ public sealed class SecureTransport : IDisposable
     {
         await receiveGate.WaitAsync(token);
         byte[]? clear = null;
-        byte[]? encrypted = null;
+        int clearLength = 0;
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-            if (receiveSequence == ulong.MaxValue)
-                throw new CryptographicException("Session exhausted.");
+            DemandActive();
             var header = new byte[4];
             await stream.ReadExactlyAsync(header, token);
             var frameLength = BinaryPrimitives.ReadInt32BigEndian(header);
             var maximum = typeof(T) == typeof(RelayFrame) ? RelayFrame.MaxStreamPayload + 2 + 16 : Wire.MaxFrame;
             if (frameLength < 16 || frameLength > maximum)
                 throw new InvalidDataException("Invalid frame.");
-            encrypted = ArrayPool<byte>.Shared.Rent(frameLength);
-            await stream.ReadExactlyAsync(encrypted.AsMemory(0, frameLength), token);
-            var clearLength = frameLength - 16;
-            clear = ArrayPool<byte>.Shared.Rent(clearLength);
-            var nonce = Nonce(receivePrefix, receiveSequence++);
-            receiver.Decrypt(nonce, encrypted.AsSpan(0, clearLength), encrypted.AsSpan(clearLength, 16), clear.AsSpan(0, clearLength), nonce);
+            CheckBudget(receiveSequence, received, frameLength - 16);
+            clearLength = frameLength - 16;
+            clear = ArrayPool<byte>.Shared.Rent(frameLength);
+            await stream.ReadExactlyAsync(clear.AsMemory(0, frameLength), token);
+            lock (receiver)
+            {
+                CheckBudget(receiveSequence, received, clearLength);
+                Span<byte> nonce = stackalloc byte[12];
+                Nonce(receivePrefix, (ulong)receiveSequence++, nonce);
+                received += clearLength;
+                var body = clear.AsSpan(0, clearLength);
+                receiver.Decrypt(nonce, body, clear.AsSpan(clearLength, 16), body, nonce);
+            }
+            DemandActive();
+            SealIfFinal(receiveSequence, received);
+            if (Volatile.Read(ref exhausted) != 0) Retire("Expired");
             var result = RpcEncoding.Decode<T>(clear, clearLength, BinaryPayloads);
             if (result is RpcRequest { OwnsFrame: true })
                 clear = null; // The request releases its authenticated payload after execution.
             return result;
         }
+        catch (SessionExpiredException) { Retire("Expired"); throw; }
         catch { Dispose(); throw; }
         finally
         {
             if (clear is not null)
-                ArrayPool<byte>.Shared.Return(clear, clearArray: true);
-            if (encrypted is not null)
-                ArrayPool<byte>.Shared.Return(encrypted);
+            {
+                CryptographicOperations.ZeroMemory(clear.AsSpan(0, clearLength));
+                ArrayPool<byte>.Shared.Return(clear);
+            }
             receiveGate.Release();
         }
     }
-    private static byte[] Nonce(byte[] prefix, ulong sequence)
+
+    private static void Nonce(byte[] prefix, ulong sequence, Span<byte> nonce)
     {
-        var nonce = new byte[12];
-        prefix.CopyTo(nonce, 0);
-        BinaryPrimitives.WriteUInt64BigEndian(nonce.AsSpan(4), sequence);
-        return nonce;
+        prefix.CopyTo(nonce);
+        BinaryPrimitives.WriteUInt64BigEndian(nonce[4..], sequence);
     }
     public static async Task WritePlainAsync<T>(Stream stream, T value, CancellationToken token)
     {
@@ -169,12 +268,27 @@ public sealed class SecureTransport : IDisposable
         await stream.ReadExactlyAsync(bytes, token);
         return bytes;
     }
-    public void Dispose()
+    internal void Revoke(string cause)
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0)
-            return;
-        sender.Dispose();
-        receiver.Dispose();
+        if (Interlocked.CompareExchange(ref reason, cause, null) is null)
+            ThreadPool.QueueUserWorkItem(_ => Close());
+    }
+
+    public void Dispose() => Retire("Closed");
+
+    internal void Retire(string cause)
+    {
+        Interlocked.CompareExchange(ref reason, cause, null);
+        Close();
+    }
+
+    private void Close()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        timer.Dispose();
+        _ = retirement.CancelAsync();
+        lock (sender) sender.Dispose();
+        lock (receiver) receiver.Dispose();
         stream.Dispose();
     }
 }

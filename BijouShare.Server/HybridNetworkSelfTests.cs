@@ -48,8 +48,8 @@ internal static class HybridNetworkSelfTests
                 await SecureTransport.WritePlainAsync(socket.GetStream(), invalid, token);
                 Check(await Closed(socket.GetStream()) && store.Revision == rev, label);
             }
-            await RejectHello(hello with { Version = 5 }, "Signed v5 cannot downgrade a v6 session");
-            await RejectHello(hello with { CryptoSuite = null }, "A missing v6 suite cannot start a session");
+            await RejectHello(hello with { Version = 6 }, "v6 cannot downgrade a v7 session");
+            await RejectHello(hello with { CryptoSuite = null }, "A missing v7 suite cannot start a session");
             await RejectHello(hello with { MlKemPublicKey = null }, "Classical-only agreement is rejected");
             await RejectHello(hello with { IdentityMlKemPublicKey = null }, "The persistent client ML-KEM public key is mandatory");
             await RejectHello(hello with { IdentityMlKemPublicKey = ephemeralKem.ExportPublicKey() }, "Substituting the static client ML-KEM key invalidates the fingerprint");
@@ -97,6 +97,7 @@ internal static class HybridNetworkSelfTests
                     secrets.Keep(toEphemeral.Secret);
                     var original = new ServerHello(RandomNumberGenerator.GetBytes(32), dh.ExportSubjectPublicKeyInfo())
                     {
+                        Generation = GenerationOffer.Create(new()),
                         Version = Wire.Version, CryptoSuite = Wire.CryptoSuite, ServerName = store.ServerName, ServerId = store.ServerId,
                         GlobalIdentityPublicKey = Convert.FromBase64String(store.ServerPublicKey),
                         ServerMlKemPublicKey = Convert.FromBase64String(store.ServerMlKemPublicKey),
@@ -130,7 +131,9 @@ internal static class HybridNetworkSelfTests
                 }
                 Check(await response && rejected, label);
             }
-            await RejectPeer(s => s with { Version = 5 }, false, "No exchange or invite is sent to a downgraded peer");
+            await RejectPeer(s => s with { Generation = null }, false, "No generation-free fallback is permitted");
+            await RejectPeer(s => s with { Generation = GenerationOffer.Create(new()) }, true, "Changing a generation invalidates the server proof before invite release");
+            await RejectPeer(s => s with { Version = 6 }, false, "No exchange or invite is sent to a downgraded peer");
             await RejectPeer(s => s with { ServerId = new string('0',64) }, false, "A changed full server fingerprint prevents any key exchange or invite");
             await RejectPeer(s => s with { ServerMlKemPublicKey = ephemeralKem.ExportPublicKey() }, false, "Substituting the server ML-KEM public key invalidates the link");
             await RejectPeer(s => s with { MlKemCiphertext = null }, false, "A stripped ephemeral KEM challenge is rejected");

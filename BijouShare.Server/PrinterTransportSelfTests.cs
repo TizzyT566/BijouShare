@@ -23,14 +23,14 @@ internal static class PrinterTransportSelfTests
             using var copy = new MemoryStream();
             await document.CopyToAsync(copy, cancellation);
             check(queue == printer.QueueName && copy.ToArray().SequenceEqual(pdf), "Print submission uses the selected server queue and the complete document");
-            if (++submitted == 2)
+            if (++submitted >= 2)
             {
                 started.SetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
             }
         });
         void Enable(bool enabled) => store.Update(s => s.Printers[s.Printers.FindIndex(p => p.Id == printer.Id)] = printer with { Enabled = enabled });
-        async Task Session(Func<SecureTransport, Task> exchange)
+        async Task Session(Func<SecureTransport, Task> exchange, bool expireAfterExchange = false)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -40,9 +40,14 @@ internal static class PrinterTransportSelfTests
             var material = RandomNumberGenerator.GetBytes(72);
             using var remote = new SecureTransport(inbound.GetStream(), material, true, true);
             using var client = new SecureTransport(outbound.GetStream(), material, false, true);
-            var serving = server.ServeAsync(remote, request, device, token);
+            CryptographicOperations.ZeroMemory(material);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, remote.Retired);
+            var serving = server.ServeAsync(remote, request, device, lifetime.Token);
             await exchange(client);
-            await serving.WaitAsync(token);
+            if (expireAfterExchange) remote.Retire("Expired");
+            try { await serving.WaitAsync(token); }
+            catch (Exception e) when (expireAfterExchange && !token.IsCancellationRequested &&
+                e is IOException or OperationCanceledException or ObjectDisposedException) { }
         }
         async Task Upload(SecureTransport client)
         {
@@ -54,6 +59,8 @@ internal static class PrinterTransportSelfTests
         }
         try
         {
+            await Session(Upload, expireAfterExchange: true);
+            check(submitted == 0, "Expiration after upload but before commitment never reaches the spooler");
             await Session(async client =>
             {
                 await Upload(client);
@@ -80,6 +87,15 @@ internal static class PrinterTransportSelfTests
                 check((await client.ReceiveAsync<RpcResponse>(token)).Error == "AccessDenied" && submitted == 2,
                     "Revoking access during rendering cancels the driver operation");
             });
+            Enable(true);
+            started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            await Session(async client =>
+            {
+                await Upload(client);
+                await client.SendAsync(new RelayFrame([], true), token);
+                await started.Task.WaitAsync(token);
+            }, expireAfterExchange: true);
+            check(submitted == 3, "Expiration during a committed print cancels rendering without a second submission");
         }
         finally
         {

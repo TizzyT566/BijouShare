@@ -27,6 +27,7 @@ public static class ServerSelfTests
         await ProtocolSelfTests.RunAsync();
         await HybridSelfTests.RunAsync();
         await HybridNetworkSelfTests.RunAsync();
+        await CryptoSessionSelfTests.RunAsync();
         BackendSelfTests.Run();
         await ServerSetupSelfTests.RunAsync();
         await DeviceApprovalSelfTests.RunAsync();
@@ -1187,12 +1188,12 @@ public static class ServerSelfTests
     private static extern bool SetJunction(SafeFileHandle directory, uint code, byte[] data, int dataSize,
         IntPtr output, int outputSize, out int returned, IntPtr overlapped);
 
-    public static (StateStore Store, ServerOptions Options, Device Device, byte[] Key, byte[] ServerPublicKey) CreateFixture(string root, HybridKem? identityKem = null)
+    public static (StateStore Store, ServerOptions Options, Device Device, byte[] Key, byte[] ServerPublicKey) CreateFixture(string root, HybridKem? identityKem = null, TimeProvider? cryptoClock = null)
     {
         Directory.CreateDirectory(Path.Combine(root, "share", "restricted"));
         File.WriteAllText(Path.Combine(root, "share", "example.txt"), "example data");
         File.WriteAllText(Path.Combine(root, "share", "restricted", "secret.txt"), "restricted data");
-        var options = new ServerOptions { DataDirectory = Path.Combine(root, "state"), ListenAddress = "127.0.0.1", Port = FreePort() };
+        var options = new ServerOptions { DataDirectory = Path.Combine(root, "state"), ListenAddress = "127.0.0.1", Port = FreePort(), CryptoClock = cryptoClock ?? TimeProvider.System };
         var store = new StateStore(options);
         store.InitializeAdmin("admin", "Test-only-password-42!");
         var group = Guid.NewGuid();
@@ -1459,8 +1460,12 @@ public static class ServerSelfTests
             await ServerTransferSelfTests.CheckDeviceAccountingAsync(options, store, device, transfers, ledger, totalsPath, check, deadline.Token);
             await NetworkRelaySelfTests.RunAsync(options, store, device, privateKey, identityKem, check, deadline.Token);
             store.Update(s => { var d = s.Devices.Single(x => x.Id == device.Id); s.Devices[s.Devices.IndexOf(d)] = d with { Enabled = false }; return true; });
-            await transport.SendAsync(new RpcRequest(), deadline.Token);
-            check((await transport.ReceiveAsync<RpcResponse>(deadline.Token)).Error == "AccessDenied", "Revocation affects an already authenticated connection");
+            try
+            {
+                await transport.ReceiveAsync<RpcResponse>(deadline.Token);
+                throw new InvalidOperationException("A blocked device retained a live transport.");
+            }
+            catch (IOException) { check(true, "Revocation closes an idle authenticated connection without another request"); }
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }

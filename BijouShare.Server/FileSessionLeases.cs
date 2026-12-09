@@ -1,3 +1,5 @@
+using BijouShare.Shared;
+
 namespace BijouShare.Server;
 
 // Only fresh, authenticated transports may attach. A ticket identifies one mounted connection,
@@ -9,9 +11,14 @@ internal sealed class FileSessionLeases(StateStore store, FileService files, Tim
     private readonly object gate = new();
     private readonly Dictionary<Guid, Lease> entries = [];
 
-    internal sealed class Owner(CancellationTokenSource lifetime)
+    internal sealed class Owner(CancellationTokenSource lifetime, SecureTransport? transport = null)
     {
-        internal void Fence() => _ = lifetime.CancelAsync();
+        internal void Validate() => transport?.DemandActive();
+        internal void Fence()
+        {
+            transport?.Revoke("Lease replaced");
+            _ = lifetime.CancelAsync();
+        }
         internal readonly TaskCompletionSource Drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -36,6 +43,7 @@ internal sealed class FileSessionLeases(StateStore store, FileService files, Tim
                 token.ThrowIfCancellationRequested();
                 if (!IsCurrent(device))
                     throw new UnauthorizedAccessException();
+                next.Validate();
                 if (!entries.TryGetValue(ticket, out var lease) || !lease.Device.HasSameIdentity(device) || lease.Discard)
                     return NewLease(device, next);
                 if (lease.Owner is not { } previous)

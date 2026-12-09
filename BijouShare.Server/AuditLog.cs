@@ -48,12 +48,12 @@ public sealed class AuditLog : IDisposable
             Persist(entry, flush: true);
         }
     }
-    public void WriteFrequent(string actor, string action, string target, string result = "OK")
+    public void WriteFrequent(string actor, string action, string target, string result = "OK", string? detail = null)
     {
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed != 0, this);
-            var entry = Record(actor, action, target, result);
+            var entry = Record(actor, action, target, result, detail);
             if (!pending.Writer.TryWrite(entry))
                 Persist(entry, flush: true); // Bounded backpressure; never drop audit evidence.
         }

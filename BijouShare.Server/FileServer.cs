@@ -21,6 +21,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private int suppressedFailures;
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
+        options.Crypto.Validate();
         if (options.Port is < 1 or > 65535 || options.MaxConnections is < 1 or > 4096 ||
             !IPAddress.TryParse(options.ListenAddress, out _))
             throw new ArgumentException("Invalid file server configuration.");
@@ -156,6 +157,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 listener?.Stop();
                 listener = null;
             }
+            store.Sessions.Shutdown();
             await sessions.CancelAsync();
             try { await Task.WhenAll(connections.Values.Append(sweep)); }
             finally { leases.Sweep(shutdown: true); }
@@ -168,6 +170,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             var remoteEndpoint = client.Client.RemoteEndPoint;
             string actor = "unenrolled";
             var authenticated = false;
+            SecureTransport? observed = null;
             var pipelineOwnsSession = false;
             try
             {
@@ -199,6 +202,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 if ((!registration && pending) || (registered is not null &&
                     (registered.ClientPublicKey != hello.ClientPublicKey || registered.ClientMlKemPublicKey != kemPublicText)))
                     throw new UnauthorizedAccessException();
+                var offer = store.Sessions.Propose(registered, registration && hello.AllowGenerationRenewal, options.Crypto);
+                string fingerprint;
                 byte[] material;
                 using (var ephemeral = KeyAgreement.NewKey())
                 using (var secrets = new HandshakeSecrets())
@@ -212,6 +217,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     secrets.Keep(clientChallenge.Secret);
                     var response = new ServerHello(RandomNumberGenerator.GetBytes(32), ephemeral.ExportSubjectPublicKeyInfo())
                     {
+                        Generation = offer,
                         Version = Wire.Version,
                         CryptoSuite = Wire.CryptoSuite,
                         ServerId = metadata.ServerId,
@@ -249,15 +255,16 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     var proof = await SecureTransport.ReadPlainAsync<ClientProof>(stream, timeout.Token);
                     if (!KeyAgreement.Equals(KeyAgreement.Proof(secret, transcript, "client"), proof.Proof))
                         throw new UnauthorizedAccessException();
+                    fingerprint = KeyAgreement.SessionFingerprint(secret, transcript);
                     material = KeyAgreement.SessionMaterial(secret, transcript);
                 }
                 SecureTransport secure;
                 try
                 {
-                    secure = new SecureTransport(stream, material, true, hello.BinaryPayloads);
+                    secure = new SecureTransport(stream, material, true, hello.BinaryPayloads, offer, fingerprint, publicIdentity, options.CryptoClock);
                 }
                 finally { CryptographicOperations.ZeroMemory(material); }
-                using var transport = secure;
+                using var transport = observed = secure;
                 if (hello.InviteEnrollment)
                 {
                     // The bearer code is sent only inside the mutually authenticated AES session.
@@ -310,16 +317,30 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     await transport.SendAsync(RpcResponse.Fail("DeviceBlocked"), timeout.Token);
                     return;
                 }
-                if (registration)
+                if (registration && device.Name != hello.DeviceName)
                     store.UpdateAuthenticatedDeviceName(device, hello.DeviceName!);
                 // Attach counters under the enrollment lock so a concurrent forget cannot recreate an old record.
-                var (readyIdentity, counters) = store.Read(_ =>
+                Device readyIdentity;
+                ServerTransfers.Counters? counters;
+                IDisposable membership;
+                try
                 {
-                    var current = store.Identity(deviceId);
-                    if (!current.HasSameIdentity(device))
-                        throw new UnauthorizedAccessException();
-                    return (current, transfers?.ForDevice(current));
-                });
+                    (readyIdentity, counters, membership) = store.Read(_ =>
+                    {
+                        var current = store.Identity(deviceId);
+                        if (!current.HasSameIdentity(device))
+                            throw new UnauthorizedAccessException();
+                        timeout.Token.ThrowIfCancellationRequested();
+                        return (current, transfers?.ForDevice(current), store.Sessions.Commit(current, transport));
+                    });
+                }
+                catch (RemoteException ex) when (ex.Code == "GenerationChanged")
+                {
+                    await transport.SendAsync(RpcResponse.Fail(ex.Code), timeout.Token);
+                    return;
+                }
+                using var authorized = membership;
+                transport.DemandActive();
                 if (readyIdentity.Name != device.Name)
                     audit.Write(readyIdentity.Name, "DeviceRenamed", publicIdentity);
                 await transport.SendAsync(new RpcResponse
@@ -331,7 +352,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 }, timeout.Token);
                 actor = readyIdentity.Name;
                 authenticated = true;
-                audit.Write(actor, "Connect", publicIdentity);
+                audit.WriteFrequent(actor, offer.Intent switch
+                {
+                    GenerationIntent.Create => "CryptoGenerationCreated",
+                    GenerationIntent.Replace => "CryptoGenerationReplaced",
+                    _ => "CryptoTransportAttached"
+                }, $"{offer.Id:N}/{fingerprint[..16]}", detail: offer.Intent == GenerationIntent.Replace ? "CryptoRenewalSucceeded" : null);
                 if (hello.BinaryPayloads)
                 {
                     pipelineOwnsSession = true;
@@ -342,7 +368,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 {
                     timeout.CancelAfter(TimeSpan.FromSeconds(90));
                     var request = await transport.ReceiveAsync<RpcRequest>(timeout.Token);
-                    var result = ExecuteFileRequest(session, device, actor, request, counters);
+                    var result = ExecuteFileRequest(transport, session, device, actor, request, counters);
                     await transport.SendAsync(result, timeout.Token);
                     counters?.ReadSent(result);
                     try
@@ -354,7 +380,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     catch (UnauthorizedAccessException) { break; }
                 }
             }
-            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException or
                 CryptographicException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException or FormatException)
             {
                 logger.LogDebug("File session ended: {Reason}", ex.GetType().Name);
@@ -366,19 +392,31 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             finally
             {
                 if (!pipelineOwnsSession) files.ReleaseSession(session);
-                if (authenticated) audit.Write(actor, "Disconnect", session.ToString());
+                if (authenticated && observed is not null)
+                {
+                    var cause = observed.RetirementReason;
+                    audit.WriteFrequent(actor, cause switch
+                    {
+                        "Expired" => "CryptoTransportExpired",
+                        "Closed" => "Disconnect",
+                        _ => "CryptoTransportRevoked"
+                    }, $"{observed.Offer.Id:N}/{observed.Fingerprint[..16]}", detail: cause);
+                }
+                else if (observed?.Offer.Intent == GenerationIntent.Replace)
+                    audit.Write(actor, "CryptoRenewalFailed", observed.Offer.Id.ToString("N"), "Failed");
             }
         }
     }
-    private RpcResponse ExecuteFileRequest(Guid session, Device device, string actor, RpcRequest request,
+    private RpcResponse ExecuteFileRequest(SecureTransport transport, Guid session, Device device, string actor, RpcRequest request,
         ServerTransfers.Counters? counters, OperationReceipts? receipts = null)
     {
         try
         {
+            transport.DemandActive();
             request.Validate();
             if (request.Operation == "ListNetworkServices")
                 return new RpcResponse { NetworkServices = store.ListNetworkServices(device), Printers = store.ListPrinters(device) };
-            var response = files.Execute(session, device.Id, request, device, receipts, counters);
+            var response = files.Execute(session, device.Id, request, device, receipts, counters, transport);
             if (request.Operation == "List" && request.BasicDirectoryInfo && response.Entries is { } entries)
                 return response with { Entries = null, Items = entries.ConvertAll(DirectoryItem.FromEntry) };
             return response;
@@ -402,8 +440,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private async Task ServePipelinedAsync(SecureTransport transport, Guid session, Guid deviceId, Device device,
         string actor, ServerTransfers.Counters? counters, CancellationToken stoppingToken)
     {
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var owner = new FileSessionLeases.Owner(lifetime);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, transport.Retired);
+        var owner = new FileSessionLeases.Owner(lifetime, transport);
         FileSessionLeases.Lease? lease = null;
         using var window = new SemaphoreSlim(16, 16);
         var work = new List<Task>();
@@ -419,18 +457,21 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 var request = await transport.ReceiveAsync<RpcRequest>(idle.Token);
                 try
                 {
+                    transport.DemandActive();
                     if (request.RequestId <= previousId)
                         throw new InvalidDataException("Invalid RPC request sequence.");
                     var first = previousId == 0;
                     previousId = request.RequestId;
                     if (first && request.Operation == "OpenPrintJob")
                     {
+                        transport.Kind = "Printer";
                         await printJobs.ServeAsync(transport, request, device, lifetime.Token);
                         request.ReleasePayload();
                         return;
                     }
                     if (first && request.Operation == "OpenNetworkService")
                     {
+                        transport.Kind = "Relay";
                         await networkRelays.ServeAsync(transport, request, device, lifetime.Token);
                         request.ReleasePayload();
                         return;
@@ -451,6 +492,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                             request.Handle != Guid.Empty && request.Handle != lease.Ticket)
                             throw new InvalidDataException("Invalid session close.");
                         await Task.WhenAll(work).WaitAsync(idle.Token);
+                        transport.DemandActive();
                         leases.Detach(lease, owner, end: true);
                         await transport.SendAsync(new RpcResponse { RequestId = request.RequestId }, idle.Token);
                         request.ReleasePayload();
@@ -459,8 +501,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     await window.WaitAsync(lifetime.Token);
                 }
                 catch { request.ReleasePayload(); throw; }
-                var dependencies = request.Operation is "Read" or "Stat" or "Security" or "Space" or "Ping"
-                    ? barrier : Task.WhenAll(reads.Append(barrier));
+                var parallel = request.Operation is "Read" or "Stat" or "Security" or "Space" or "Ping";
+                var dependencies = parallel || reads.Count == 0 ? barrier : Task.WhenAll(reads.Append(barrier));
                 var task = Task.Run(async () =>
                 {
                     RpcResponse? response = null;
@@ -468,10 +510,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     {
                         await dependencies;
                         lifetime.Token.ThrowIfCancellationRequested();
-                        response = ExecuteFileRequest(session, device, actor, request with
-                        {
-                            BorrowReadBuffer = true
-                        }, counters, lease?.Receipts);
+                        var operation = request.Operation == "Read" ? request with { BorrowReadBuffer = true } : request;
+                        response = ExecuteFileRequest(transport, session, device, actor, operation, counters, lease?.Receipts);
                         await transport.SendAsync(response with
                         {
                             RequestId = request.RequestId
@@ -486,7 +526,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 });
                 work.RemoveAll(item => item.IsCompletedSuccessfully);
                 work.Add(task);
-                if (request.Operation is "Read" or "Stat" or "Security" or "Space" or "Ping")
+                if (parallel)
                 {
                     reads.RemoveAll(item => item.IsCompletedSuccessfully);
                     reads.Add(task);

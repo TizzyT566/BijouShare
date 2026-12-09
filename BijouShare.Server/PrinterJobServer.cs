@@ -36,6 +36,7 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
                 targetName = target.Name;
                 void Demand()
                 {
+                    transport.DemandActive();
                     var current = store.Revision;
                     if (current == Interlocked.Read(ref revision)) return;
                     var authorized = store.AuthorizePrinter(device, request.Handle);

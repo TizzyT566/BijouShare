@@ -111,14 +111,16 @@ internal sealed class PrinterListener(PrinterSetting setting, Socket listener, C
                 File.Delete(committing);
                 Volatile.Write(ref error, null);
             }
-            catch (RemoteException ex) when (ex.Code is "AccessDenied" or "Unsupported" or "InvalidPrintDocument" or "InvalidParameter" or "PrintFailed" or "DeviceBlocked" or "DeviceRejected")
+            catch (RemoteException ex) when (ex.Code is "PrintBudgetExceeded" or "AccessDenied" or "Unsupported" or "InvalidPrintDocument" or "InvalidParameter" or "PrintFailed" or "DeviceBlocked" or "DeviceRejected")
             {
                 // A final server-side driver error may follow partial output. Never resubmit it automatically.
                 var source = File.Exists(committing) ? committing : path;
                 File.Move(source, Path.ChangeExtension(path, ".failed"));
-                Volatile.Write(ref error, $"The server could not print this job ({ex.Code}). Check server activity before printing again.");
+                Volatile.Write(ref error, ex.Code == "PrintBudgetExceeded"
+                    ? "This job exceeds the server’s per-session transfer limit. Reduce its size before retrying."
+                    : $"The server could not print this job ({ex.Code}). Check server activity before printing again.");
             }
-            catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or SocketException or CryptographicException or
+            catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or SocketException or CryptographicException or ObjectDisposedException or
                 OperationCanceledException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
             {
                 Volatile.Write(ref error, File.Exists(committing)
@@ -145,16 +147,17 @@ internal sealed class PrinterListener(PrinterSetting setting, Socket listener, C
 
     internal static async Task SendAsync(ClientSettings view, Guid shareId, Stream file, Action beginCommit, CancellationToken token)
     {
-        using var socket = new TcpClient();
         var key = UserSecrets.Unprotect(view.ProtectedPrivateKey);
-        SecureTransport remote;
+        (TcpClient Socket, SecureTransport Transport) connected;
         try
         {
             using var kem = view.OpenIdentityKem();
-            remote = await AuthenticatedClient.ConnectAsync(socket, view.Host, view.Port, view.DeviceId, key, kem, view.TrustedServerId!, token);
+            connected = await AuthenticatedClient.OpenAsync(s =>
+                AuthenticatedClient.ConnectAsync(s, view.Host, view.Port, view.DeviceId, key, kem, view.TrustedServerId!, token), token);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
-        using (remote)
+        using var socket = connected.Socket;
+        using (var remote = connected.Transport)
         {
             async Task Expect(long stage)
             {
@@ -164,12 +167,18 @@ internal sealed class PrinterListener(PrinterSetting setting, Socket listener, C
             }
             await remote.SendAsync(new RpcRequest { Operation = "OpenPrintJob", RequestId = 1, Handle = shareId, Length = file.Length }, token);
             await Expect(1);
+            // Each binary chunk and the commit marker have two framing bytes.
+            var frames = (file.Length + PrinterProtocol.ChunkSize - 1) / PrinterProtocol.ChunkSize + 1;
+            if (remote.FramesEncrypted + frames >= remote.Offer.Policy.MaxFrames ||
+                remote.BytesEncrypted + file.Length + frames * 2 >= remote.Offer.Policy.MaxBytes)
+                throw new RemoteException("PrintBudgetExceeded");
             var buffer = new byte[PrinterProtocol.ChunkSize];
             int count;
             while ((count = await file.ReadAsync(buffer, token)) != 0)
                 await remote.SendAsync(new RelayFrame(count == buffer.Length ? buffer : buffer[..count]), token);
             await Expect(2);
             // Persist this transition before sending the frame that can produce paper.
+            remote.DemandActive();
             beginCommit();
             await remote.SendAsync(new RelayFrame([], true), token);
             await Expect(3);

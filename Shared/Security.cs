@@ -169,16 +169,27 @@ public static class KeyAgreement
             _ => throw new ArgumentException("Unknown key confirmation role.", nameof(role))
         };
 
+    public static string SessionFingerprint(byte[] secret, byte[] transcript)
+    {
+        Span<byte> fingerprint = stackalloc byte[32];
+        Derive(secret, transcript, "session fingerprint"u8, fingerprint);
+        return Convert.ToHexStringLower(fingerprint);
+    }
+
     public static byte[] SessionMaterial(byte[] secret, byte[] transcript)
     {
         var result = new byte[72];
         Span<byte> nonces = stackalloc byte[32];
-        Derive(secret, transcript, "client traffic key"u8, result.AsSpan(0, 32));
-        Derive(secret, transcript, "server traffic key"u8, result.AsSpan(32, 32));
-        Derive(secret, transcript, "nonce prefixes"u8, nonces);
-        nonces[..8].CopyTo(result.AsSpan(64));
-        CryptographicOperations.ZeroMemory(nonces);
-        return result;
+        try
+        {
+            Derive(secret, transcript, "client traffic key"u8, result.AsSpan(0, 32));
+            Derive(secret, transcript, "server traffic key"u8, result.AsSpan(32, 32));
+            Derive(secret, transcript, "nonce prefixes"u8, nonces);
+            nonces[..8].CopyTo(result.AsSpan(64));
+            return result;
+        }
+        catch { CryptographicOperations.ZeroMemory(result); throw; }
+        finally { CryptographicOperations.ZeroMemory(nonces); }
     }
 
     private static byte[] Derive(byte[] secret, byte[] transcript, ReadOnlySpan<byte> purpose)
@@ -191,9 +202,9 @@ public static class KeyAgreement
     private static void Derive(byte[] secret, byte[] transcript, ReadOnlySpan<byte> purpose, Span<byte> output)
     {
         if (secret is not { Length: 32 } || transcript is not { Length: 32 })
-            throw new CryptographicException("Invalid v6 hybrid secret or transcript.");
+            throw new CryptographicException("Invalid v7 hybrid secret or transcript.");
         // SP 800-56C Rev. 2 one-step KDF, hash option, one 256-bit output block.
-        ReadOnlySpan<byte> domain = "BijouShare-v6/key-schedule/"u8;
+        ReadOnlySpan<byte> domain = "BijouShare-v7/key-schedule/"u8;
         Span<byte> input = stackalloc byte[4 + 32 + domain.Length + purpose.Length + 32];
         try
         {

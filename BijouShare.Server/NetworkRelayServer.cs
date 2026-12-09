@@ -33,6 +33,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
             var target = store.AuthorizeNetworkService(device, id, protocol);
             void CheckPolicy()
             {
+                transport.DemandActive();
                 var revision = store.Revision;
                 if (Interlocked.Read(ref checkedRevision) == revision) return;
                 var current = store.AuthorizeNetworkService(device, id, protocol);
@@ -148,6 +149,11 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
             }
             else if (first == outbound && !access.HasFlag(NetworkServiceAccess.Receive))
                 await Task.WhenAny(inbound, watcher).Unwrap();
+        }
+        catch
+        {
+            if (tcp) remote.LingerState = new LingerOption(true, 0);
+            throw;
         }
         finally
         {

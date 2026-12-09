@@ -22,8 +22,8 @@ public enum Permission
 
 public static class Wire
 {
-    public const int Version = 6;
-    public const string ProtocolName = "BijouShare-v6";
+    public const int Version = 7;
+    public const string ProtocolName = "BijouShare-v7";
     public const string CryptoSuite = "P256-MLKEM768-SHA3-256-AES256GCM";
     public const int MaxHandshakeFrame = 16 * 1024;
     public const int LegacyMaxChunk = 256 * 1024;
@@ -47,6 +47,7 @@ public static class Wire
 public sealed record EnrollmentRequest(string DeviceId, string DeviceName, string ClientPublicKey, string ClientMlKemPublicKey);
 public sealed record ClientHello(int Version, string DeviceId, byte[] Nonce, byte[] EphemeralPublicKey)
 {
+    public bool AllowGenerationRenewal { get; init; }
     public string? CryptoSuite { get; init; }
     public byte[]? MlKemPublicKey { get; init; }
     public byte[]? IdentityMlKemPublicKey { get; init; }
@@ -67,6 +68,7 @@ public sealed record ServerHello(byte[] Nonce, byte[] EphemeralPublicKey)
     public byte[]? MlKemCiphertext { get; init; }
     public byte[]? IdentityMlKemCiphertext { get; init; }
     public bool InviteEnrollment { get; init; }
+    public GenerationOffer? Generation { get; init; }
     public bool PendingApproval { get; init; }
 }
 
@@ -113,7 +115,11 @@ public sealed record RpcRequest
     internal void ReleasePayload()
     {
         if (OwnsFrame && Data is not null)
-            System.Buffers.ArrayPool<byte>.Shared.Return(Data, clearArray: true);
+        {
+            // The authenticated body includes metadata before the borrowed payload.
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(Data.AsSpan(0, DataOffset + DataCount));
+            System.Buffers.ArrayPool<byte>.Shared.Return(Data);
+        }
     }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long RequestId

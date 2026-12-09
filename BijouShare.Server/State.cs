@@ -10,6 +10,8 @@ public sealed class ServerOptions
     public string DataDirectory { get; set; } = PrivateStorage.DefaultDirectory("Server");
     public string ListenAddress { get; set; } = "0.0.0.0";
     public int Port { get; set; } = 7443;
+    public CryptoSessionPolicy Crypto { get; set; } = new();
+    internal TimeProvider CryptoClock { get; set; } = TimeProvider.System;
     public int MaxConnections { get; set; } = 128;
 }
 
@@ -111,8 +113,11 @@ public sealed partial class StateStore
     {
         get;
     }
+    internal CryptoSessionRegistry Sessions { get; }
+
     public StateStore(ServerOptions options)
     {
+        Sessions = new(options.CryptoClock);
         if (string.IsNullOrWhiteSpace(options.DataDirectory) || !System.IO.Path.IsPathFullyQualified(options.DataDirectory))
             throw new ArgumentException("The server data directory must be an absolute path.");
         DataDirectory = System.IO.Path.GetFullPath(options.DataDirectory);
@@ -201,6 +206,7 @@ public sealed partial class StateStore
             Validate(copy);
             ArchiveReadGuard.WaitUntil(Volatile.Read(ref archiveReadDeadline));
             PrivateStorage.AtomicWrite(path, Wire.Encode(copy));
+            Sessions.Reconcile(copy.Devices);
             state = copy;
             Interlocked.Increment(ref revision);
             return result;

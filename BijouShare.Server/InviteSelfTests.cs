@@ -349,7 +349,8 @@ internal static class InviteSelfTests
                     await oldSession.CallAsync(new() { Operation = "Read", Handle = oldHandle.Handle, Count = 1 }, deadline.Token);
                     throw new InvalidOperationException("A prior session read an old handle after the same fingerprint re-enrolled.");
                 }
-                catch (RemoteException ex) when (ex.Code == "AccessDenied")
+                catch (Exception ex) when (!deadline.IsCancellationRequested && oldSession.IsClosed &&
+                    ex is IOException or OperationCanceledException or ObjectDisposedException)
                 {
                     Check(true, "An authenticated session and open handle from a removed enrollment stay revoked after re-enrollment");
                 }

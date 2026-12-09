@@ -15,6 +15,7 @@ public static class ProtocolSelfTests
             count++;
             Console.WriteLine("PASS: " + label);
         }
+        await TransportLimitSelfTests.RunAsync(Check);
         using var client = KeyAgreement.NewKey();
         using var server = KeyAgreement.NewKey();
         var a = KeyAgreement.Agree(client, server.ExportSubjectPublicKeyInfo());
@@ -155,8 +156,26 @@ public static class ProtocolSelfTests
             var payload = RandomNumberGenerator.GetBytes(size);
             using var output = new MemoryStream();
             using var binarySender = new SecureTransport(output, material, false, true);
-            await binarySender.SendAsync(new RpcRequest { Operation = "Write", RequestId = 19, Data = payload }, CancellationToken.None);
+            var write = new RpcRequest { Operation = "Write", RequestId = 19, Data = payload };
+            var expected = RpcEncoding.Encode(write, true);
+            await binarySender.SendAsync(write, CancellationToken.None);
             var encrypted = output.ToArray();
+            try
+            {
+                // Decode with separate input/output arrays to verify wire compatibility
+                // independently of the in-place receiver and exact length accounting.
+                var plaintext = new byte[expected.Length];
+                using var reference = new AesGcm(material.AsSpan(0, 32), 16);
+                var nonce = new byte[12];
+                material.AsSpan(64, 4).CopyTo(nonce);
+                reference.Decrypt(nonce, encrypted.AsSpan(4, expected.Length), encrypted.AsSpan(4 + expected.Length), plaintext, nonce);
+                Check(BinaryPrimitives.ReadInt32BigEndian(encrypted) == expected.Length + 16 &&
+                    binarySender.BytesEncrypted == expected.Length &&
+                    plaintext.AsSpan().SequenceEqual(expected.Buffer.AsSpan(0, expected.Length)) &&
+                    plaintext.AsSpan(expected.Length - size).SequenceEqual(payload),
+                    $"In-place encryption preserves the caller's {size} bytes and the existing frame format");
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(expected.Buffer, clearArray: true); }
             using var input = new MemoryStream(encrypted);
             using var binaryReceiver = new SecureTransport(input, material, true, true);
             var decoded = await binaryReceiver.ReceiveAsync<RpcRequest>(CancellationToken.None);

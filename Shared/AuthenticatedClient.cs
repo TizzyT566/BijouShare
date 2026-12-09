@@ -8,6 +8,24 @@ public sealed class ServerIdentityMismatchException() : CryptographicException(
 
 public static class AuthenticatedClient
 {
+    // A losing proposal is never rebound. Retry only the authenticated pre-Ready
+    // conflict on a fresh socket, before any application request has been sent.
+    internal static async Task<(TcpClient Socket, SecureTransport Transport)> OpenAsync(
+        Func<TcpClient, Task<SecureTransport>> handshake, CancellationToken token)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var socket = new TcpClient();
+            try { return (socket, await handshake(socket)); }
+            catch (RemoteException e) when (e.Code == "GenerationChanged" && attempt < 2)
+            {
+                socket.Dispose();
+                await Task.Delay(Random.Shared.Next(25, 100) * (attempt + 1), token);
+            }
+            catch { socket.Dispose(); throw; }
+        }
+    }
+
     public static Task<SecureTransport> ConnectAsync(TcpClient socket, string host, int port, string deviceId,
         byte[] privateKey, HybridKem identityKem, string expectedServerId, CancellationToken token, bool binaryPayloads = true) =>
         ConnectCoreAsync(socket, host, port, deviceId, null, privateKey, identityKem, token, expectedServerId, null, binaryPayloads);
@@ -31,8 +49,10 @@ public static class AuthenticatedClient
         socket.NoDelay = true;
         await socket.ConnectAsync(host, port, token);
         var stream = socket.GetStream();
+        var negotiationStart = TimeProvider.System.GetTimestamp();
         ServerHello server;
         byte[] material;
+        string fingerprint;
         using (var ephemeral = KeyAgreement.NewKey())
         using (var kem = HybridKem.Generate())
         using (var secrets = new HandshakeSecrets())
@@ -44,12 +64,13 @@ public static class AuthenticatedClient
                 IdentityMlKemPublicKey = kemPublic,
                 MlKemPublicKey = kem.ExportPublicKey(),
                 DeviceName = deviceName,
+                AllowGenerationRenewal = deviceName is not null,
                 BinaryPayloads = binaryPayloads,
                 InviteEnrollment = inviteCode is not null
             };
             await SecureTransport.WritePlainAsync(stream, hello, token);
             server = await SecureTransport.ReadPlainAsync<ServerHello>(stream, token);
-            if (server.Version != Wire.Version || server.CryptoSuite != Wire.CryptoSuite ||
+            if (server.Generation is null || server.Version != Wire.Version || server.CryptoSuite != Wire.CryptoSuite ||
                 server.Nonce is not { Length: 32 } || server.GlobalIdentityPublicKey is not { Length: >= 64 and <= 160 } ||
                 server.EphemeralPublicKey is not { Length: >= 64 and <= 160 } ||
                 server.EphemeralPublicKey.AsSpan().SequenceEqual(server.GlobalIdentityPublicKey) ||
@@ -57,7 +78,8 @@ public static class AuthenticatedClient
                 server.IdentityMlKemCiphertext is not { Length: HybridKem.CiphertextSize } ||
                 server.MlKemCiphertext is not { Length: HybridKem.CiphertextSize } ||
                 server.InviteEnrollment != hello.InviteEnrollment || (server.PendingApproval && deviceName is null))
-                throw new CryptographicException("Invalid v6 hybrid server hello.");
+                throw new CryptographicException("Invalid v7 hybrid server hello.");
+            server.Generation.Validate(hello.AllowGenerationRenewal);
             ServerIdentityNaming.ValidateName(server.ServerName);
             if (server.ServerId != expectedServerId || ServerIdentityNaming.Id(server.GlobalIdentityPublicKey, server.ServerMlKemPublicKey) != expectedServerId)
                 throw new ServerIdentityMismatchException();
@@ -76,11 +98,12 @@ public static class AuthenticatedClient
             if (!KeyAgreement.Equals(KeyAgreement.Proof(secret, transcript, "server"), confirmation.Proof))
                 throw new CryptographicException("Server hybrid key confirmation failed.");
             await SecureTransport.WritePlainAsync(stream, new ClientProof(KeyAgreement.Proof(secret, transcript, "client")), token);
+            fingerprint = KeyAgreement.SessionFingerprint(secret, transcript);
             material = KeyAgreement.SessionMaterial(secret, transcript);
         }
 
         SecureTransport transport;
-        try { transport = new SecureTransport(stream, material, false, binaryPayloads); }
+        try { transport = new SecureTransport(stream, material, false, binaryPayloads, server.Generation, fingerprint, deviceId, startTimestamp: negotiationStart); }
         finally { CryptographicOperations.ZeroMemory(material); }
         try
         {

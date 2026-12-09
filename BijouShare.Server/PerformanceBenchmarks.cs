@@ -14,7 +14,8 @@ public static class PerformanceBenchmarks
         const int directoryFiles = 2048;
         var root = Path.GetFullPath(Path.Combine("artifacts", "benchmarks", Guid.NewGuid().ToString("N")));
         using var identityKem = HybridKem.Generate();
-        var fixture = ServerSelfTests.CreateFixture(root, identityKem);
+        var clock = new CryptoTestClock();
+        var fixture = ServerSelfTests.CreateFixture(root, identityKem, clock);
         var (store, options, device, privateKey, publicKey) = fixture;
         var export = Path.Combine(root, "share");
         var directory = Path.Combine(export, "many-files");
@@ -44,7 +45,10 @@ public static class PerformanceBenchmarks
         }
         try
         {
+            using var process = Process.GetCurrentProcess();
+            var first = Stopwatch.StartNew();
             var (socket, session) = await Connect();
+            results.Add(new { name = "first-handshake", milliseconds = first.Elapsed.TotalMilliseconds });
             using (socket)
             using (session)
             {
@@ -55,6 +59,7 @@ public static class PerformanceBenchmarks
                 });
                 async Task Measure(string name, long bytes, int operations, Func<Task> operation)
                 {
+                    var cpu = process.TotalProcessorTime;
                     var allocated = GC.GetTotalAllocatedBytes(false);
                     var stopwatch = Stopwatch.StartNew();
                     await operation();
@@ -65,6 +70,8 @@ public static class PerformanceBenchmarks
                         milliseconds = stopwatch.Elapsed.TotalMilliseconds,
                         mibPerSecond = bytes == 0 ? (double?)null : bytes / 1048576d / stopwatch.Elapsed.TotalSeconds,
                         operationsPerSecond = operations / stopwatch.Elapsed.TotalSeconds,
+                        cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds,
+                        workingSetMiB = Environment.WorkingSet / 1048576d,
                         allocatedMiB = (GC.GetTotalAllocatedBytes(false) - allocated) / 1048576d
                     };
                     results.Add(result);
@@ -196,6 +203,67 @@ public static class PerformanceBenchmarks
                     Operation = "Close",
                     Handle = readHandle
                 });
+                // Keep this separate from the first-write timing. Use a real lease,
+                // unique mutation IDs and verified overwrites on one open handle.
+                var (writeSocket, writer) = await Connect();
+                using (writeSocket)
+                using (writer)
+                {
+                    var lease = await writer.CallAsync(new() { Operation = "ResumeSession" }, timeout.Token);
+                    if (lease.Handle == Guid.Empty) throw new IOException("Missing write benchmark lease.");
+                    long outcome = 0;
+                    var opened = await writer.CallAsync(new()
+                    {
+                        Operation = "Open", Path = "/Team/repeated.bin", Mode = FileMode.CreateNew,
+                        Access = AccessMask.GenericRead | AccessMask.GenericWrite, Share = FileShare.ReadWrite | FileShare.Delete,
+                        OutcomeId = ++outcome
+                    }, timeout.Token);
+                    for (int round = 0; round < 10; round++)
+                    {
+                        int chunk = round == 9 ? 65536 : Wire.MaxChunk;
+                        string label = round switch
+                        {
+                            0 => "write-warmup",
+                            9 => "write-64KiB-chunks",
+                            _ => $"write-steady-{round}"
+                        };
+                        for (int offset = 0; offset < totalBytes; offset += chunk) payload[offset] ^= (byte)(round + 1);
+                        await Measure(label, totalBytes, totalBytes / chunk, async () =>
+                        {
+                            for (int offset = 0; offset < totalBytes; offset += chunk)
+                            {
+                                var ack = await writer.CallAsync(new()
+                                {
+                                    Operation = "Write", Path = "/Team/repeated.bin", Handle = opened.Handle, Offset = offset,
+                                    Data = payload, DataOffset = offset, BorrowedCount = chunk, OutcomeId = ++outcome
+                                }, timeout.Token);
+                                if (ack.Length != chunk) throw new IOException("Short benchmark write.");
+                            }
+                        });
+                        using var verify = new FileStream(Path.Combine(export, "repeated.bin"), FileMode.Open,
+                            FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        verify.ReadExactly(received);
+                        if (!received.AsSpan().SequenceEqual(payload) || verify.Length != totalBytes)
+                            throw new IOException("Benchmark overwrite corruption.");
+                        // The source file is also used by the later renewal test.
+                        for (int offset = 0; offset < totalBytes; offset += chunk) payload[offset] ^= (byte)(round + 1);
+                    }
+                    await writer.CallAsync(new() { Operation = "Close", Handle = opened.Handle, OutcomeId = ++outcome }, timeout.Token);
+                    await writer.CallAsync(new() { Operation = "EndSession" }, timeout.Token);
+                }
+                await Measure("parallel-8-handshakes-and-pings", 0, 8, () => Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+                {
+                    var (client, rpc) = await Connect();
+                    using (client)
+                    using (rpc)
+                        await rpc.CallAsync(new() { Operation = "Ping" }, timeout.Token);
+                })));
+                await Measure("relay-tcp-128MiB", 128L << 20, 2048, () =>
+                    RelayAsync(store, options, device, privateKey, identityKem, timeout.Token));
+                await RenewalAsync(store, options, device, privateKey, identityKem, clock, results, timeout.Token);
+                options.Crypto = new() { MaxBytes = 16 << 20 };
+                await Measure("continuous-read-256MiB-16MiB-budget", 4L * totalBytes, 256, () =>
+                    ReadAcrossRenewalsAsync(store, options, device, privateKey, identityKem, payload, timeout.Token));
             }
         }
         finally { await server.StopAsync(CancellationToken.None); CryptographicOperations.ZeroMemory(privateKey); }
@@ -210,5 +278,139 @@ public static class PerformanceBenchmarks
         }));
         Console.WriteLine($"Benchmark report: {destination}");
         return 0;
+    }
+
+    private static async Task RelayAsync(StateStore store, ServerOptions options, Device device, byte[] key, HybridKem kem, CancellationToken token)
+    {
+        using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var share = new NetworkServiceShare(Guid.NewGuid(), "Benchmark", "127.0.0.1",
+            ((System.Net.IPEndPoint)listener.LocalEndpoint).Port, NetworkServiceProtocol.Tcp, true);
+        store.Update(s =>
+        {
+            s.NetworkServices.Add(share);
+            s.Rules.Add(new(Guid.NewGuid(), device.GroupIds[0], share.Id, "", 0, 0, false) { NetworkAllow = NetworkServiceAccess.Both });
+            return true;
+        });
+        using var socket = new TcpClient();
+        using var transport = await AuthenticatedClient.ConnectAsync(socket, "127.0.0.1", options.Port,
+            device.PublicIdentity, key, kem, store.ServerId, token);
+        await transport.SendAsync(new RpcRequest { Operation = "OpenNetworkService", RequestId = 1,
+            Handle = share.Id, NetworkProtocol = NetworkServiceProtocol.Tcp }, token);
+        if ((await transport.ReceiveAsync<RpcResponse>(token)).Error is not null) throw new IOException("Relay rejected.");
+        using var target = await listener.AcceptTcpClientAsync(token);
+        var data = RandomNumberGenerator.GetBytes(65536);
+        async Task Drain()
+        {
+            var buffer = new byte[data.Length];
+            for (int i = 0; i < 2048; i++)
+            {
+                await target.GetStream().ReadExactlyAsync(buffer, token);
+                if (!data.AsSpan().SequenceEqual(buffer)) throw new IOException("Relay corruption.");
+            }
+            if (await target.GetStream().ReadAsync(buffer, token) != 0) throw new IOException("Unexpected relay tail.");
+            target.Client.Shutdown(SocketShutdown.Send);
+        }
+        var draining = Drain();
+        for (int i = 0; i < 2048; i++)
+        {
+            await transport.SendAsync(new RelayFrame(data), token);
+            if (draining.IsFaulted) await draining;
+        }
+        await transport.SendAsync(new RelayFrame([], true), token);
+        await draining;
+        if (!(await transport.ReceiveAsync<RelayFrame>(token)).End) throw new IOException("Missing relay EOF.");
+    }
+
+    private static async Task ReadAcrossRenewalsAsync(StateStore store, ServerOptions options, Device device, byte[] key,
+        HybridKem kem, byte[] expected, CancellationToken token)
+    {
+        Guid ticket = default, handle = default;
+        int offset = 0, transports = 0;
+        while (offset < expected.Length * 4)
+        {
+            using var socket = new TcpClient();
+            using var transport = await AuthenticatedClient.ConnectDeviceAsync(socket, "127.0.0.1", options.Port,
+                device.PublicIdentity, device.Name, key, kem, token, store.ServerId);
+            using var rpc = new RpcClientSession(transport);
+            var resumed = await rpc.CallAsync(new() { Operation = "ResumeSession", Handle = ticket }, token);
+            if (resumed.Handle == Guid.Empty || ticket != Guid.Empty && ticket != resumed.Handle) throw new IOException("Lease lost.");
+            ticket = resumed.Handle;
+            if (handle == Guid.Empty)
+                handle = (await rpc.CallAsync(new() { Operation = "Open", Path = "/Team/source.bin", Mode = FileMode.Open,
+                    Access = AccessMask.GenericRead, Share = FileShare.Read }, token)).Handle;
+            var start = offset;
+            while (offset < expected.Length * 4 && !transport.RenewalDue)
+            {
+                var position = offset % expected.Length;
+                var reply = await rpc.CallAsync(new() { Operation = "Read", Handle = handle,
+                    Offset = position, Count = Wire.MaxChunk }, token);
+                if (!expected.AsSpan(position, Wire.MaxChunk).SequenceEqual(reply.Data)) throw new IOException("Renewal read corruption.");
+                offset += Wire.MaxChunk;
+            }
+            if (start == offset) throw new IOException("Renewal did not make progress.");
+            transports++;
+        }
+        if (transports < 2) throw new IOException("Budget did not force renewal.");
+        Console.WriteLine($"Verified {offset >> 20} MiB on one handle across {transports} authenticated transports.");
+    }
+
+    private static async Task RenewalAsync(StateStore store, ServerOptions options, Device device, byte[] key, HybridKem kem,
+        CryptoTestClock clock, List<object> results, CancellationToken token)
+    {
+        Guid ticket = default;
+        RpcClientSession? previous = null;
+        TcpClient? oldSocket = null;
+        try
+        {
+            // Advance only the isolated server clock. All handshakes, sockets, proofs and RPCs are real.
+            foreach (int percent in new[] { 50, 70, 90 })
+            {
+                options.Crypto = options.Crypto with { RenewalPercent = percent };
+                double handshake = 0, interruption = 0;
+                const int samples = 12;
+                for (int i = 0; i < samples; i++)
+                {
+                    clock.Advance(60 * percent / 100);
+                    var timer = Stopwatch.StartNew();
+                    var socket = new TcpClient();
+                    SecureTransport transport;
+                    try
+                    {
+                        transport = await AuthenticatedClient.ConnectDeviceAsync(socket, "127.0.0.1", options.Port,
+                            device.PublicIdentity, device.Name, key, kem, token, store.ServerId);
+                    }
+                    catch { socket.Dispose(); throw; }
+                    handshake += timer.Elapsed.TotalMilliseconds;
+                    previous?.Dispose();
+                    oldSocket?.Dispose();
+                    oldSocket = socket;
+                    previous = new RpcClientSession(transport);
+                    if (transport.Offer.Intent != GenerationIntent.Replace) throw new IOException("Expected replacement.");
+                    var resumed = await previous.CallAsync(new() { Operation = "ResumeSession", Handle = ticket }, token);
+                    if (resumed.Handle == Guid.Empty || ticket != Guid.Empty && ticket != resumed.Handle) throw new IOException("Lease lost.");
+                    ticket = resumed.Handle;
+                    await previous.CallAsync(new() { Operation = "Ping" }, token);
+                    interruption += timer.Elapsed.TotalMilliseconds;
+                    if (i == samples - 1)
+                    {
+                        // Isolate server-side admission with a real bound fence, outside the RPC timer.
+                        var registry = new CryptoSessionRegistry(clock);
+                        using var scratch = new HandshakeSecrets();
+                        using var bound = new SecureTransport(Stream.Null, scratch.Keep(RandomNumberGenerator.GetBytes(72)), true,
+                            offer: registry.Propose(device, true, options.Crypto), deviceIdentity: device.PublicIdentity, timeProvider: clock);
+                        using var registration = registry.Commit(device, bound);
+                        var admission = Stopwatch.StartNew();
+                        for (int n = 0; n < 1000000; n++) bound.DemandActive();
+                        results.Add(new { name = "bound-admission", percent, nsPerCall = admission.Elapsed.TotalNanoseconds / 1000000 });
+                        admission.Restart();
+                        for (int n = 0; n < 100000; n++) registry.Propose(device, false, options.Crypto);
+                        results.Add(new { name = "registry-offer", percent, nsPerCall = admission.Elapsed.TotalNanoseconds / 100000 });
+                    }
+                }
+                results.Add(new { name = "renewal", percent, samples, handshakeMs = handshake / samples, throughPingMs = interruption / samples });
+            }
+        }
+        finally { previous?.Dispose(); oldSocket?.Dispose(); }
     }
 }

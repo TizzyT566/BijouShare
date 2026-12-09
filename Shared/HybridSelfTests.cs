@@ -98,10 +98,12 @@ public static class HybridSelfTests
             var vectorSecret = Keep(KeyAgreement.SessionSecret(vector[..32], vector[32..64], vector[64..96], vector[96..128], vector[128..160]));
             Check(Convert.ToHexStringLower(vectorSecret) == "872c95f69e4e254ee0d0580c20693063903f42e0c9cd3d14f8e397a937b28757" &&
                 Convert.ToHexStringLower(KeyAgreement.Proof(vectorSecret, vector[160..], "server")) ==
-                    "0993040f7200b8ae44a71e6265ed72fcf616cdff4ded701813191e1f14f534ab" &&
+                    "b0fc73835f741f0a27e8a8f819e10057e8d328e65d4929d2a74e64e9a099d6e3" &&
                 Convert.ToHexStringLower(Keep(KeyAgreement.SessionMaterial(vectorSecret, vector[160..]))) ==
-                    "fb8a1d3710bed58b8fd982120ed763d0ba8a90f9be47f6bbbf811a2b6e1785d7cc819250ed70ae8e324ae792a260f1a5d7fa4253cf6834f91bbd2d60cb38c61be6903e2b87ee4169",
+                    "9ea12841d0cc6bd462d3324c899cef6f6c61a87dd6949ea0a45b1ad444ddc062e3a1d1ae0ff8aa36f5bf8e3fd0f56ba424ded8b5942ed347b060028f6b53a769d74bb5d76c2c3bd0",
                 "Independent SHA3 vectors match the hybrid combiner, server proof and directional traffic material");
+            Check(KeyAgreement.SessionFingerprint(vectorSecret, vector[160..]) ==
+                "7d0427529054e53bed4a708d08766474b6f98aad859267cba4dca932352264c5", "Independent v7 session fingerprint vector");
             var canonicalPublic = clientIdentity.ExportSubjectPublicKeyInfo();
             var id = DeviceIdentity.Id(canonicalPublic, persistentPublic);
             Check(id == Convert.ToHexStringLower(SHA3_256.HashData([.. canonicalPublic, .. persistentPublic])) &&
@@ -154,13 +156,28 @@ public static class HybridSelfTests
             Check(traffic.Length == 72 && !traffic.AsSpan(0,32).SequenceEqual(traffic.AsSpan(32,32)) &&
                 !traffic.AsSpan(0,32).SequenceEqual(clientProof) && !traffic.AsSpan(32,32).SequenceEqual(serverProof),
                 "Directional AES-256 keys and nonce prefixes are separate from confirmation proofs");
+            var fingerprint = KeyAgreement.SessionFingerprint(secret, transcript);
+            var stolenKey = Keep(traffic[..32]);
+            var nextTranscript = Keep(SHA3_256.HashData(transcript));
+            Check(!KeyAgreement.Equals(KeyAgreement.Proof(stolenKey, nextTranscript, "client"),
+                    KeyAgreement.Proof(secret, nextTranscript, "client")) &&
+                !KeyAgreement.Equals(KeyAgreement.Proof(Convert.FromHexString(fingerprint), nextTranscript, "client"),
+                    KeyAgreement.Proof(secret, nextTranscript, "client")),
+                "Neither a compromised traffic key nor a session identifier substitutes for the hybrid authentication secret");
+            Check(fingerprint == KeyAgreement.SessionFingerprint(serverSecret, transcript) &&
+                !Convert.ToHexStringLower(traffic).Contains(fingerprint) &&
+                fingerprint != Convert.ToHexStringLower(serverProof) && fingerprint != Convert.ToHexStringLower(clientProof),
+                "Both peers independently derive the same distinct session fingerprint");
             void Bound(ClientHello h, ServerHello r, ClientKeyExchange x, string field)
             {
                 var other = KeyAgreement.Transcript(h, r, x);
-                Check(!KeyAgreement.Equals(serverProof, KeyAgreement.Proof(secret, other, "server")) &&
+                Check(fingerprint != KeyAgreement.SessionFingerprint(secret, other) &&
+                    !KeyAgreement.Equals(serverProof, KeyAgreement.Proof(secret, other, "server")) &&
                     !KeyAgreement.Equals(traffic, Keep(KeyAgreement.SessionMaterial(secret, other))),
                     $"{field} is bound to key confirmation and traffic keys");
             }
+            Bound(hello with { AllowGenerationRenewal = true }, response, exchange, "Renewal capability");
+            Bound(hello, response with { Generation = GenerationOffer.Create(new()) }, exchange, "Generation offer");
             Bound(hello with { Nonce = Flip(hello.Nonce) }, response, exchange, "Client freshness");
             Bound(hello,response with { Nonce = Flip(response.Nonce) },exchange,"Server freshness");
             Bound(hello with { Version = 5 }, response, exchange, "Client protocol version");

@@ -97,6 +97,7 @@ public static class AdminApi
                 return settings;
             }));
         api.MapPost("/logout", async (HttpContext context) => { await context.SignOutAsync(); return Results.Ok(); });
+        api.MapGet("/crypto-sessions", (StateStore store) => Results.Ok(store.Sessions.Snapshot()));
         api.MapGet("/transfers", (StateStore store, ServerTransfers transfers) => Results.Ok(transfers.Snapshot(store)));
         api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context) => store.Read(s => Results.Ok(new
         {

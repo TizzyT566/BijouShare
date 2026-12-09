@@ -80,10 +80,11 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         Execute(session, deviceId, request, authenticatedDevice, null);
 
     internal RpcResponse Execute(Guid session, Guid deviceId, RpcRequest request, Device? authenticatedDevice,
-        OperationReceipts? receipts, ServerTransfers.Counters? transfers = null)
+        OperationReceipts? receipts, ServerTransfers.Counters? transfers = null, SecureTransport? transport = null)
     {
         RpcResponse Run()
         {
+            transport?.DemandActive();
             var device = store.Identity(deviceId);
             if (authenticatedDevice is not null && !device.HasSameIdentity(authenticatedDevice))
                 throw new UnauthorizedAccessException("The device binding changed. Authenticate again.");

@@ -5,16 +5,20 @@ namespace BijouShare.Shared;
 
 internal static class RpcEncoding
 {
-    public static (byte[] Buffer, int Length) Encode<T>(T message, bool binary)
+    // Binary traffic reserves a length prefix and authentication tag so the
+    // private staging buffer can become the wire frame without a second rental.
+    public static (byte[] Buffer, int Length) Encode<T>(T message, bool binary, bool reserveFrame = false)
     {
+        var start = reserveFrame ? 4 : 0;
+        var overhead = reserveFrame ? 4 + 16 : 0;
         if (message is RelayFrame frame)
         {
             if (!binary || frame.Data == null || frame.Data.Length > RelayFrame.MaxStreamPayload || frame.End && frame.Data.Length != 0)
                 throw new InvalidDataException("Invalid network service frame.");
-            var buffer = ArrayPool<byte>.Shared.Rent(2 + frame.Data.Length);
-            buffer[0] = 3;
-            buffer[1] = frame.End ? (byte)1 : (byte)0;
-            frame.Data.CopyTo(buffer, 2);
+            var buffer = ArrayPool<byte>.Shared.Rent(overhead + 2 + frame.Data.Length);
+            buffer[start] = 3;
+            buffer[start + 1] = frame.End ? (byte)1 : (byte)0;
+            frame.Data.CopyTo(buffer, start + 2);
             return (buffer, 2 + frame.Data.Length);
         }
         if (!binary)
@@ -62,13 +66,14 @@ internal static class RpcEncoding
         var size = checked(9 + json.Length + count);
         if (size > Wire.MaxFrame - 16)
             throw new InvalidDataException("Message too large.");
-        var result = ArrayPool<byte>.Shared.Rent(size);
-        result[0] = kind;
-        BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(1), json.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(5), data is null ? -1 : count);
-        json.CopyTo(result, 9);
+        var result = ArrayPool<byte>.Shared.Rent(overhead + size);
+        var body = result.AsSpan(start, size);
+        body[0] = kind;
+        BinaryPrimitives.WriteInt32LittleEndian(body[1..], json.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(body[5..], data is null ? -1 : count);
+        json.CopyTo(body[9..]);
         if (data is not null)
-            data.AsSpan(offset, count).CopyTo(result.AsSpan(9 + json.Length));
+            data.AsSpan(offset, count).CopyTo(body[(9 + json.Length)..]);
         return (result, size);
     }
 

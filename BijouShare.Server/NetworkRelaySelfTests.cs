@@ -92,8 +92,12 @@ internal static class NetworkRelaySelfTests
             await peer.GetStream().WriteAsync(new byte[] { 7 }, token);
             check((await encrypted.ReceiveAsync<RelayFrame>(token)).Data is [7], "Receive-only access forwards service responses");
             await encrypted.SendAsync(new RelayFrame([99]), token);
-            check(await Closed(encrypted) && await peer.GetStream().ReadAsync(new byte[1], token) == 0,
-                "A receive-only device cannot send a payload even if it bypasses the client listener");
+            var closed = await Closed(encrypted);
+            bool noData;
+            try { noData = await peer.GetStream().ReadAsync(new byte[1], token) == 0; }
+            catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset })
+            { noData = true; }
+            check(closed && noData, "A receive-only device cannot send a payload even if it bypasses the client listener");
         }
         ChangeAccess(NetworkServiceAccess.Send);
         using (var encrypted = await Connect())

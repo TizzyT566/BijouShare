@@ -18,6 +18,18 @@ public sealed class RpcClientSession : IDisposable
     internal Exception? Failure => Volatile.Read(ref failure);
     public bool BinaryPayloads => transport.BinaryPayloads;
     public bool SupportsNetworkServices => transport.SupportsNetworkServices;
+    internal bool RenewalDue => transport.RenewalDue;
+    internal async Task WaitForRenewalAsync()
+    {
+        // A short minimum delay also bounds retries if an attachment was negotiated
+        // just before the server's renewal window opened.
+        do
+        {
+            var ms = transport.Remaining.TotalMilliseconds - transport.Offer.Policy.RenewalWindowMs;
+            await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(100, Math.Ceiling(ms))), transport.Retired);
+        } while (!RenewalDue);
+    }
+    internal bool Expired => transport.RetirementReason == "Expired";
     public bool IsClosed => Volatile.Read(ref disposed) != 0;
     public string? UserName => transport.RemoteUserName;
     public string? DeviceName => transport.RemoteDeviceName;
@@ -114,6 +126,6 @@ public sealed class RpcClientSession : IDisposable
         shutdown.Cancel();
         transport.Dispose();
         foreach (var item in pending.Values)
-            item.TrySetException(new IOException("File connection closed."));
+            item.TrySetException(new EndOfStreamException("File connection closed."));
     }
 }
