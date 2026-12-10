@@ -90,6 +90,18 @@ public sealed record RelayFrame(byte[] Data, bool End = false)
 // The server derives group permissions from the authenticated device. RPCs cannot select an identity.
 public sealed record RpcRequest
 {
+    // Local to a single client call. Never advertise a destination buffer on the wire.
+    [JsonIgnore] internal Memory<byte> ReadDestination { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RelayVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid RelayTicket { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long RelayReceived { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcceptVpnEcho { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int VpnVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int RasterPrintVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -222,6 +234,10 @@ public sealed record RpcRequest
 
     public void Validate()
     {
+        if (RelayVersion != 0 || RelayTicket != Guid.Empty || RelayReceived != 0)
+            throw new ArgumentException("Unexpected relay negotiation.");
+        if (AcceptVpnEcho || VpnVersion != 0 && Operation != "ListNetworkServices")
+            throw new ArgumentException("Unexpected VPN negotiation.");
         if (SearchPattern is not null && (Operation != "List" || SearchPattern.Length > 255))
             throw new ArgumentException("Invalid directory search pattern.");
         if (InviteCode is not null)
@@ -266,6 +282,26 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore] internal ArraySegment<byte> ReceivedPayload { get; init; }
+    internal void ReleaseReceivedPayload()
+    {
+        if (ReceivedPayload.Array is not { } frame) return;
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(frame.AsSpan(0, ReceivedPayload.Offset + ReceivedPayload.Count));
+        System.Buffers.ArrayPool<byte>.Shared.Return(frame);
+    }
+    [JsonIgnore] internal int DirectReadCount { get; init; } = -1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsRelayResume { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RelayVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid RelayTicket { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long RelayReceived { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int VpnVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VpnDescriptor[]? Vpns { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int RasterPrintVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

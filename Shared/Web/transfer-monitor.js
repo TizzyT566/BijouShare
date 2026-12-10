@@ -42,24 +42,57 @@ class TransferChart {
   }
 
   update({readBytes, writeBytes, samples}) {
-    const peak = samples.reduce((max, sample) => Math.max(max, sample.readBytes + sample.writeBytes), 0);
-    if (peak === 0 && this.idle && this.readBytes === readBytes && this.writeBytes === writeBytes) return;
-    this.idle = peak === 0;
-    this.readBytes = readBytes;
-    this.writeBytes = writeBytes;
     const last = samples.at(-1);
     const readRate = last?.readBytes ?? 0, writeRate = last?.writeBytes ?? 0;
-    const current = [readRate, writeRate, readRate + writeRate];
-    const readTotal = BigInt(readBytes), writeTotal = BigInt(writeBytes);
-    const totals = [readTotal, writeTotal, readTotal + writeTotal];
-    this.rows.forEach((row, index) => {
-      row.cells[1].textContent = formatTransferSize(current[index]) + '/s';
-      row.cells[2].textContent = transferBytes.format(totals[index]);
-      row.cells[2].title = formatTransferSize(Number(totals[index]));
-    });
+    if (this.readRate !== readRate || this.writeRate !== writeRate) {
+      this.readRate = readRate;
+      this.writeRate = writeRate;
+      const current = [readRate, writeRate, readRate + writeRate];
+      this.rows.forEach((row, index) => {
+        const value = formatTransferSize(current[index]) + '/s';
+        if (row.cells[1].textContent !== value) row.cells[1].textContent = value;
+      });
+    }
+    if (this.readBytes !== readBytes || this.writeBytes !== writeBytes) {
+      this.readBytes = readBytes;
+      this.writeBytes = writeBytes;
+      const readTotal = BigInt(readBytes), writeTotal = BigInt(writeBytes);
+      const totals = [readTotal, writeTotal, readTotal + writeTotal];
+      this.rows.forEach((row, index) => {
+        const cell = row.cells[2], value = transferBytes.format(totals[index]);
+        if (cell.textContent === value) return;
+        cell.textContent = value;
+        cell.title = formatTransferSize(Number(totals[index]));
+      });
+    }
 
+    // Keep the accessible table current even when its graph is far offscreen.
+    if (this.historyHidden) this.pendingHistory = samples;
+    else this.drawHistory(samples);
+  }
+
+  setHistoryVisible(visible) {
+    this.historyHidden = !visible;
+    if (visible && this.pendingHistory) {
+      this.drawHistory(this.pendingHistory);
+      this.pendingHistory = null;
+    }
+  }
+
+  drawHistory(samples) {
+    const peak = samples.reduce((max, sample) => Math.max(max, sample.readBytes + sample.writeBytes), 0);
+    if (!peak && this.idle) return;
+    this.idle = !peak;
     const scale = peak > 0 ? 2 ** Math.ceil(Math.log2(peak)) : 1024;
-    this.ceiling.textContent = formatTransferSize(scale) + '/s';
+    if (this.scale !== scale) {
+      this.scale = scale;
+      this.ceiling.textContent = formatTransferSize(scale) + '/s';
+    }
+    if (!peak) {
+      for (const line of this.lines) line.setAttribute('points', '0,99 590,99');
+      this.area.setAttribute('points', '');
+      return;
+    }
     const paths = [[], [], []];
     for (const [i, sample] of samples.entries()) {
       const x = 10 * (60 - samples.length + i);
@@ -68,8 +101,9 @@ class TransferChart {
       paths[1].push(point(sample.writeBytes));
       paths[2].push(point(sample.readBytes + sample.writeBytes));
     }
-    this.lines.forEach((line, i) => line.setAttribute('points', paths[i].join(' ')));
-    this.area.setAttribute('points', paths[2].length ? paths[2].join(' ') + ' 590,100 ' + (60 - samples.length) * 10 + ',100' : '');
+    const points = paths.map(path => path.join(' '));
+    this.lines.forEach((line, i) => line.setAttribute('points', points[i]));
+    this.area.setAttribute('points', points[2] + ' 590,100 ' + (60 - samples.length) * 10 + ',100');
   }
 }
 

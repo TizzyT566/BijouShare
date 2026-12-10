@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/transfer-monitor.css">
   <script src="/transfer-monitor.js" defer></script>
   <script src="/network-services.js" defer></script>
+  <script src="/vpns.js" defer></script>
   <script src="/printers.js" defer></script>
   <script src="/client.js" defer></script>
 </head>
@@ -54,6 +55,7 @@
         <button type="button" role="tab" id="tab-add" aria-controls="add" aria-selected="false" tabindex="-1"><span class="bi bi-plus" aria-hidden="true"></span>Add drive</button>
         <div class="rail-divider" role="presentation"></div>
         <button type="button" role="tab" id="tab-network-services" aria-controls="network-services" aria-selected="false" tabindex="-1"><span class="bi bi-network" aria-hidden="true"></span>Network services</button>
+        <button type="button" role="tab" id="tab-vpns" aria-controls="vpns" aria-selected="false" tabindex="-1"><span class="bi bi-shield" aria-hidden="true"></span>VPNs</button>
         <button type="button" role="tab" id="tab-printers" aria-controls="printers" aria-selected="false" tabindex="-1"><span class="bi bi-printer" aria-hidden="true"></span>Printers</button>
         <button type="button" role="tab" id="tab-transfers" aria-controls="transfers" aria-selected="false" tabindex="-1"><span class="bi bi-activity" aria-hidden="true"></span>Transfers</button>
         <button type="button" role="tab" id="tab-settings" aria-controls="settings" aria-selected="false" tabindex="-1"><span class="bi bi-settings" aria-hidden="true"></span>Device settings</button>
@@ -112,9 +114,34 @@
               <p id="network-connect-error" class="error" role="alert"></p>
             </form>
           </details>
+          <details class="network-connect">
+            <summary>Connecting an RTSP camera or NVR</summary>
+            <p class="muted">Choose RTSP over TCP in your player. Keep the camera's stream path and use 127.0.0.1 with your local port. The share needs TCP with Send and Receive access. A single listener cannot forward separate video ports negotiated over UDP.</p>
+          </details>
           <p id="network-catalog-status" role="status" class="notice" hidden></p>
           <p id="network-empty" class="muted">Loading shared services…</p>
           <div id="network-service-list"></div>
+        </section>
+
+        <section id="vpns" role="tabpanel" aria-labelledby="tab-vpns" hidden>
+          <div class="page-heading"><h1>VPNs</h1>
+            <p class="muted">The installed client reconnects joined VPNs when you sign in or the client restarts. Choose Leave to stop reconnecting. Open VPN status to see members and your active rules.</p>
+          </div>
+          <div class="notice vpn-notice"><strong>Applies to this PC</strong>
+            <p>Join connects this PC immediately. All Windows accounts can use the VPN. Other members can see your device name, fingerprint and VPN IP, and may reach services allowed by your firewall and the server’s port rules.</p>
+          </div>
+          <details class="network-connect">
+            <summary>Connect a server</summary>
+            <form id="vpn-connect-form">
+              <label>Connection or invite link<input name="uri" required placeholder="wad://server:7443/fingerprint#invite" autocomplete="off" spellcheck="false"></label>
+              <button type="submit" class="primary">Connect</button>
+              <p class="error" role="alert"></p>
+            </form>
+          </details>
+          <p id="vpn-error" class="error" role="alert"></p>
+          <p id="vpn-warning" role="status" class="notice" hidden></p>
+          <p id="vpn-empty" class="muted">Checking for VPNs…</p>
+          <div id="vpn-list"></div>
         </section>
 
         <section id="printers" role="tabpanel" aria-labelledby="tab-printers" hidden>

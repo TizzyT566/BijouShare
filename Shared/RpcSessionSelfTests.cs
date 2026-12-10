@@ -103,9 +103,26 @@ internal static class RpcSessionSelfTests
             check(replies.Select((reply, index) => reply.Length == index).All(x => x),
                 "Reversed responses correlate correctly across four full request windows");
 
-            var denied = session.CallAsync(new(), deadline.Token);
+            byte[] destination = [77, 77, 77, 77, 77, 77];
+            var read = new RpcRequest { Operation = "Read", Count = 4, ReadDestination = destination.AsMemory(1, 4) };
+            var direct = session.CallAsync(read, deadline.Token);
+            var other = session.CallAsync(new() { Operation = "Read", Count = 2 }, deadline.Token);
+            var firstRead = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+            var secondRead = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+            check(firstRead.ReadDestination.IsEmpty && firstRead.Data == null, "Client read buffers stay local");
+            await server.SendAsync(new RpcResponse { RequestId = secondRead.RequestId, Data = [9, 8] }, deadline.Token);
+            await server.SendAsync(new RpcResponse { RequestId = firstRead.RequestId, Data = [1, 2, 3] }, deadline.Token);
+            check(await direct is { Data: null, DirectReadCount: 3, ReceivedPayload.Array: null } &&
+                destination is [77, 1, 2, 3, 77, 77] && await other is { Data: [9, 8], ReceivedPayload.Array: null },
+                "Out-of-order replies preserve short-read tails and never expose pooled response frames");
+            var eof = session.CallAsync(read, deadline.Token);
+            var eofRequest = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+            await server.SendAsync(new RpcResponse { RequestId = eofRequest.RequestId, Data = [] }, deadline.Token);
+            check((await eof).DirectReadCount == 0 && destination is [77, 1, 2, 3, 77, 77], "EOF leaves the entire destination intact");
+
+            var denied = session.CallAsync(read, deadline.Token);
             var deniedRequest = await server.ReceiveAsync<RpcRequest>(deadline.Token);
-            await server.SendAsync(new RpcResponse { RequestId = deniedRequest.RequestId, Error = "AccessDenied" }, deadline.Token);
+            await server.SendAsync(new RpcResponse { RequestId = deniedRequest.RequestId, Error = "AccessDenied", Data = [42] }, deadline.Token);
             deniedRequest.ReleasePayload();
             try
             {
@@ -114,7 +131,17 @@ internal static class RpcSessionSelfTests
             }
             catch (RemoteException ex) when (ex.Code == "AccessDenied")
             {
-                check(!session.IsClosed, "An ordinary remote permission error does not close the RPC session");
+                check(!session.IsClosed && destination is [77, 1, 2, 3, 77, 77],
+                    "A permission error leaves the destination untouched and the RPC session usable");
+            }
+            var invalid = session.CallAsync(read, deadline.Token);
+            var invalidRequest = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+            await server.SendAsync(new RpcResponse { RequestId = invalidRequest.RequestId, Data = [7, 7, 7, 7, 7] }, deadline.Token);
+            try { await invalid; throw new InvalidOperationException("An oversized reply was accepted."); }
+            catch (InvalidDataException)
+            {
+                check(session.Failure is InvalidDataException && destination is [77, 1, 2, 3, 77, 77],
+                    "Oversized authenticated reads fail before changing any destination byte");
             }
         }
 

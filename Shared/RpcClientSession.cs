@@ -58,6 +58,9 @@ public sealed class RpcClientSession : IDisposable
             catch (Exception ex) { Fail(ex); throw; }
             finally { legacyGate.Release(); }
         }
+        var target = request is { Operation: "Read", ArchiveReadAhead: false } ? request.ReadDestination : default;
+        if (!target.IsEmpty && target.Length != request.Count)
+            throw new ArgumentException("Read destination must match the requested length.", nameof(request));
         await window.WaitAsync(linked.Token);
         long id = 0;
         var completion = new TaskCompletionSource<RpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -78,7 +81,15 @@ public sealed class RpcClientSession : IDisposable
             var response = await completion.Task.WaitAsync(linked.Token);
             if (response.Error is not null)
                 throw new RemoteException(response.Error);
-            return response;
+            // Each caller copies and clears its own frame while the receive loop
+            // continues decrypting other replies. Never expose pooled memory.
+            var payload = response.ReceivedPayload;
+            if (payload.Array is null) return response;
+            if (target.IsEmpty)
+                return response with { Data = payload.AsSpan().ToArray(), ReceivedPayload = default };
+            if (payload.Count > target.Length) throw new InvalidDataException("Server returned more bytes than requested.");
+            payload.AsSpan().CopyTo(target.Span);
+            return response with { DirectReadCount = payload.Count, ReceivedPayload = default };
         }
         catch (RemoteException) { throw; }
         catch (Exception ex)
@@ -89,7 +100,15 @@ public sealed class RpcClientSession : IDisposable
                 Fail(ex);
             throw;
         }
-        finally { pending.TryRemove(id, out _); window.Release(); }
+        finally
+        {
+            pending.TryRemove(id, out _);
+            // A cancellation can race delivery. Seal the completion first. A
+            // rejected reply stays with the receiver, an accepted one is ours.
+            if (!completion.Task.IsCompleted) completion.TrySetCanceled();
+            if (completion.Task.IsCompletedSuccessfully) completion.Task.Result.ReleaseReceivedPayload();
+            window.Release();
+        }
     }
 
     private async Task ReceiveRepliesAsync()
@@ -98,10 +117,13 @@ public sealed class RpcClientSession : IDisposable
         {
             while (!shutdown.IsCancellationRequested)
             {
-                var response = await transport.ReceiveAsync<RpcResponse>(shutdown.Token);
+                var response = await transport.ReceiveAsync<RpcResponse>(shutdown.Token, borrowResponse: true);
                 if (response.RequestId <= 0 || !pending.TryGetValue(response.RequestId, out var completion) ||
                     !completion.TrySetResult(response))
+                {
+                    response.ReleaseReceivedPayload();
                     throw new InvalidDataException("Unexpected or duplicate RPC response.");
+                }
             }
         }
         catch (Exception ex)

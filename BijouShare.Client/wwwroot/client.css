@@ -98,10 +98,24 @@ code, .server-endpoint, .server-digest { font-family: var(--mono); }
 #network-catalog-status { white-space: pre-line; }
 .network-connect { margin: 0 0 18px; }
 .network-connect summary { cursor: pointer; font-weight: 600; }
-#network-connect-form { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-#network-connect-form label { flex: 1 1 235px; max-width: 650px; margin: 0; }
-#network-connect-form input { display: block; margin-top: 4px; }
+:is(#network-connect-form, #vpn-connect-form) { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+:is(#network-connect-form, #vpn-connect-form) label { flex: 1 1 235px; max-width: 650px; margin: 0; }
+:is(#network-connect-form, #vpn-connect-form) input { display: block; margin-top: 4px; }
+.vpn-notice { margin-block: 0 20px; }
+.vpn-notice p { margin: 4px 0 0; }
+#vpn-list { display: grid; gap: 10px; padding-bottom: 24px; }
+#vpn-list article { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+#vpn-list button { min-width: 80px; }
+#vpn-list a { color: var(--ink); font-size: 13px; text-underline-offset: 3px; text-decoration-color: var(--muted); }
+#vpn-list a:hover { text-decoration-color: currentColor; }
+#vpn-list code { color: var(--text); font: 13px var(--mono); overflow-wrap: anywhere; }
+#vpn-warning { white-space: pre-line; }
 #network-service-list { display: grid; gap: 10px; padding-bottom: 24px; }
+#network-service-list .network-service-state { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+#network-service-list .listener-address { padding: 2px 6px; min-height: 0; border: 1px solid var(--line); border-radius: 5px; font: 12px var(--mono); user-select: text; }
+#network-service-list .listener-address::after { content: 'Copy'; margin-left: 8px; font: 11px system-ui; color: var(--muted); }
+#network-service-list .listener-stats { font-variant-numeric: tabular-nums; margin-bottom: 0; }
+#network-service-list .listener-issue { margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--muted); }
 .network-service-row { display: grid; grid-template-columns: minmax(0, 1fr) 92px auto; gap: 14px; align-items: end; padding: 16px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .network-service-info { align-self: center; overflow-wrap: anywhere; }
 .network-service-info h2 { font-size: 16px; }

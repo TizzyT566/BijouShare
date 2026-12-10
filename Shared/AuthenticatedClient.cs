@@ -120,6 +120,7 @@ public static class AuthenticatedClient
             transport.RemoteDeviceName = name;
             transport.SupportsSessionResume = binaryPayloads && ready.SupportsSessionResume;
             transport.SupportsNetworkServices = binaryPayloads && ready.SupportsNetworkServices;
+            transport.SupportsRelayResume = transport.SupportsNetworkServices && ready.SupportsRelayResume;
             transport.RemoteUserName = ready.UserName ?? name;
             transport.RemoteIdentityPublicKey = server.GlobalIdentityPublicKey;
             transport.RemoteServerId = expectedServerId;

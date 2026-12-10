@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace BijouShare.Client;
@@ -8,6 +9,17 @@ namespace BijouShare.Client;
 // Session zero has no user drive namespace. Only the signed-in user process handles keys and file I/O.
 internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, bool headless) : BackgroundService
 {
+    // Only the service can register a worker. Keep its process handle pinned until
+    // removal so a later process cannot reuse the PID to request a VPN adapter.
+    private static readonly Dictionary<int, (int Pid, SecurityIdentifier Owner)> Workers = [];
+    private static readonly Lock WorkerGate = new();
+
+    internal static bool IsLaunchedWorker(int session, int pid, SecurityIdentifier owner)
+    {
+        lock (WorkerGate)
+            return Workers.TryGetValue(session, out var worker) && worker.Pid == pid && worker.Owner == owner;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var children = new Dictionary<int, SafeProcessHandle>();
@@ -26,6 +38,7 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
                         if (WaitForSingleObject(process, 0) != 0)
                             continue;
                         children.Remove(session);
+                        lock (WorkerGate) Workers.Remove(session);
                         using var exited = process;
                         if (!sessions.Contains(session))
                             continue;
@@ -63,6 +76,7 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
         }
         finally
         {
+            lock (WorkerGate) Workers.Clear();
             foreach (var process in children.Values)
             {
                 using (process)
@@ -105,6 +119,8 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
             throw new Win32Exception();
         using (token)
         {
+            using var identity = new WindowsIdentity(token.DangerousGetHandle());
+            var owner = identity.User ?? throw new Win32Exception(1332); // ERROR_NONE_MAPPED
             if (!CreateEnvironmentBlock(out var environment, token, false))
                 throw new Win32Exception();
             try
@@ -112,12 +128,16 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
                 var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = @"winsta0\default" };
                 // Specify the application path explicitly and use only the user's environment.
                 var arguments = headless ? "--session-worker --no-browser" : "--session-worker";
-                if (!CreateProcessAsUser(token, executable, new System.Text.StringBuilder($"\"{executable}\" {arguments}"),
-                    0, 0, false, 0x08000400 /* CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT */, environment,
-                    AppContext.BaseDirectory, ref startup, out var result))
-                    throw new Win32Exception();
-                CloseHandle(result.Thread);
-                return new SafeProcessHandle(result.Process, ownsHandle: true);
+                lock (WorkerGate)
+                {
+                    if (!CreateProcessAsUser(token, executable, new System.Text.StringBuilder($"\"{executable}\" {arguments}"),
+                        0, 0, false, 0x08000400 /* CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT */, environment,
+                        AppContext.BaseDirectory, ref startup, out var result))
+                        throw new Win32Exception();
+                    CloseHandle(result.Thread);
+                    Workers[session] = (result.ProcessId, owner);
+                    return new SafeProcessHandle(result.Process, ownsHandle: true);
+                }
             }
             finally { DestroyEnvironmentBlock(environment); }
         }

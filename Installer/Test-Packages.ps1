@@ -156,6 +156,11 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
     $files = @(Read-MsiTable $Database File @('File','Component_','FileName','FileSize'))
     foreach ($media in Read-MsiTable $Database Media @('Cabinet')) { Expand-MsiCabinet $Database $media.Cabinet $Scratch }
     $published = Join-Path $PublishDirectory $Role
+    if ($Role -eq 'Client') {
+        Confirm-Check ((Get-FileHash -LiteralPath (Join-Path $published 'wintun.dll')).Hash -eq
+            'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE' -and
+            (Test-Path -LiteralPath (Join-Path $published 'Wintun-LICENSE.txt') -PathType Leaf)) 'Pinned AMD64 Wintun and license'
+    }
     $expected = @{}
     foreach ($file in Get-ChildItem -LiteralPath $published -File -Recurse) {
         if ($file.Extension -ne '.pdb' -and $file.Name -ne 'Install-Service.ps1') {

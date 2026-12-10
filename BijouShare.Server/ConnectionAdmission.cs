@@ -11,7 +11,7 @@ internal sealed class ConnectionAdmission
     private readonly Dictionary<Guid, int> relays = [];
     private readonly int pendingLimit, addressLimit, establishedLimit, deviceLimit;
     private readonly SemaphoreSlim crypto;
-    private int pending, established;
+    private int pending, established, relayCount;
 
     internal ConnectionAdmission(ServerOptions options)
     {
@@ -57,11 +57,28 @@ internal sealed class ConnectionAdmission
         public void Dispose() => Interlocked.Exchange(ref held, null)?.Release();
     }
 
+    // A resumable relay retains its slot while detached. Its new transport
+    // still needs normal authenticated connection admission, but no second slot.
+    private sealed class RelaySlot(ConnectionAdmission owner, Guid device) : IDisposable
+    {
+        private bool released;
+        public void Dispose()
+        {
+            lock (owner.gate)
+            {
+                if (released) return;
+                released = true;
+                if (--owner.relays[device] == 0) owner.relays.Remove(device);
+                owner.relayCount--;
+            }
+        }
+    }
+
     internal sealed class Ticket(ConnectionAdmission owner, string source) : IDisposable
     {
         private readonly long accepted = Stopwatch.GetTimestamp();
         private bool authorized, disposed;
-        private Guid? relay;
+        private RelaySlot? relay;
 
         internal string Source => source;
 
@@ -92,18 +109,30 @@ internal sealed class ConnectionAdmission
         }
 
         // Relay and printer transports share a budget across all generations.
-        // Keep it until the socket closes, even while a revoked job winds down.
+        // Detached target sockets count toward both the global and device limits.
         internal bool TryStartRelay(Guid device)
         {
             lock (owner.gate)
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
-                if (!authorized || relay.HasValue) throw new InvalidOperationException("Invalid relay admission.");
+                if (!authorized || relay != null) throw new InvalidOperationException("Invalid relay admission.");
                 var count = owner.relays.GetValueOrDefault(device);
-                if (count >= owner.deviceLimit) return false;
+                if (count >= owner.deviceLimit || owner.relayCount >= owner.establishedLimit) return false;
                 owner.relays[device] = count + 1;
-                relay = device;
+                owner.relayCount++;
+                relay = new(owner, device);
                 return true;
+            }
+        }
+
+        internal IDisposable TransferRelaySlot()
+        {
+            lock (owner.gate)
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                var slot = relay ?? throw new InvalidOperationException("No relay slot to transfer.");
+                relay = null;
+                return slot;
             }
         }
 
@@ -121,8 +150,7 @@ internal sealed class ConnectionAdmission
                 disposed = true;
                 if (authorized) owner.established--;
                 else ReleasePending();
-                if (relay is { } device && --owner.relays[device] == 0)
-                    owner.relays.Remove(device);
+                relay?.Dispose();
             }
         }
     }

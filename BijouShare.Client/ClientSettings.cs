@@ -410,18 +410,25 @@ public sealed partial class ClientSettings
                 return false;
             var removed = Servers[index];
             Servers.RemoveAt(index);
+            var previous = JoinedVpns;
+            if (!Servers.Any(s => s.TrustedServerId == removed.TrustedServerId))
+                JoinedVpns = previous.Where(v => v.ServerId != removed.TrustedServerId).ToList();
             try
             {
                 if (SettingsPath is not null)
                     Save(SettingsPath);
-                removed.InvalidateSessions();
-                return true;
             }
             catch
             {
+                JoinedVpns = previous;
                 Servers.Insert(index, removed);
                 throw;
             }
+            removed.InvalidateSessions();
+            if (previous != JoinedVpns)
+                foreach (var join in previous.Where(v => v.ServerId == removed.TrustedServerId))
+                    _ = join.RevokeAsync();
+            return true;
         }
     }
 
@@ -525,6 +532,7 @@ public sealed partial class ClientSettings
         ValidatePrinters();
         if (Servers is null || Servers.Count > 64 || Servers.Any(server => server is null))
             throw new InvalidDataException("Configure at most 64 non-null servers.");
+        ValidateVpnJoins();
         if (IdentityFormat != CurrentFormat)
             throw new InvalidDataException("Unsupported client identity format.");
         ValidateName(DeviceName, "device name");

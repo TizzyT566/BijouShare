@@ -125,9 +125,10 @@ public static class PerformanceBenchmarks
                             Operation = "Read",
                             Handle = readHandle,
                             Offset = offset,
-                            Count = Math.Min(Wire.MaxChunk, totalBytes - offset)
+                            Count = Wire.MaxChunk,
+                            ReadDestination = received.AsMemory(offset, Wire.MaxChunk)
                         });
-                        response.Data!.CopyTo(received, offset);
+                        if (response.DirectReadCount != Wire.MaxChunk) throw new IOException("Short benchmark read.");
                     }
                 });
                 if (!KeyAgreement.Equals(expectedHash, SHA3_256.HashData(received)))
@@ -144,9 +145,10 @@ public static class PerformanceBenchmarks
                                 Operation = "Read",
                                 Handle = readHandle,
                                 Offset = offset,
-                                Count = Wire.MaxChunk
+                                Count = Wire.MaxChunk,
+                                ReadDestination = received.AsMemory(offset, Wire.MaxChunk)
                             });
-                            response.Data!.CopyTo(received, offset);
+                            if (response.DirectReadCount != Wire.MaxChunk) throw new IOException("Short parallel read.");
                         });
                 });
                 if (!KeyAgreement.Equals(expectedHash, SHA3_256.HashData(received)))
@@ -154,13 +156,18 @@ public static class PerformanceBenchmarks
                 await Measure("random-read-4KiB", 1000L * 4096, 1000, async () =>
                 {
                     for (var index = 0; index < 1000; index++)
-                        await Call(new()
+                    {
+                        var offset = (index * 7919L % (totalBytes / 4096)) * 4096;
+                        var reply = await Call(new()
                         {
                             Operation = "Read",
                             Handle = readHandle,
-                            Offset = (index * 7919L % (totalBytes / 4096)) * 4096,
-                            Count = 4096
+                            Offset = offset,
+                            Count = 4096, ReadDestination = received.AsMemory(0, 4096)
                         });
+                        if (reply.DirectReadCount != 4096 || !received.AsSpan(0, 4096).SequenceEqual(payload.AsSpan((int)offset, 4096)))
+                            throw new IOException("Random benchmark read corruption.");
+                    }
                 });
                 async Task MeasureListing(string label, int pageCount, string? pattern, int addedLatencyMs, int expected)
                 {
@@ -329,6 +336,7 @@ public static class PerformanceBenchmarks
     private static async Task ReadAcrossRenewalsAsync(StateStore store, ServerOptions options, Device device, byte[] key,
         HybridKem kem, byte[] expected, CancellationToken token)
     {
+        var destination = new byte[Wire.MaxChunk];
         Guid ticket = default, handle = default;
         int offset = 0, transports = 0;
         while (offset < expected.Length * 4)
@@ -348,8 +356,9 @@ public static class PerformanceBenchmarks
             {
                 var position = offset % expected.Length;
                 var reply = await rpc.CallAsync(new() { Operation = "Read", Handle = handle,
-                    Offset = position, Count = Wire.MaxChunk }, token);
-                if (!expected.AsSpan(position, Wire.MaxChunk).SequenceEqual(reply.Data)) throw new IOException("Renewal read corruption.");
+                    Offset = position, Count = Wire.MaxChunk, ReadDestination = destination }, token);
+                if (reply.DirectReadCount != destination.Length || !expected.AsSpan(position, Wire.MaxChunk).SequenceEqual(destination))
+                    throw new IOException("Renewal read corruption.");
                 offset += Wire.MaxChunk;
             }
             if (start == offset) throw new IOException("Renewal did not make progress.");

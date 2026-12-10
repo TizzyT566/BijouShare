@@ -50,6 +50,118 @@ internal static class NetworkRelaySelfTests
                 && files.Entries!.All(n => n.Name != share.Name), "Authenticated service discovery is separate from the mounted file namespace");
         }
         await PrinterTransportSelfTests.CheckRoutingAsync(store, device, Connect, check, token);
+        // Exercise a real v7 replacement leg. Arrange for acknowledgements to
+        // be missing on both sides, then resume without duplicating any bytes.
+        async Task<(SecureTransport Link, RpcResponse Reply)> Attach(NetworkServiceProtocol protocol,
+            Guid ticket = default, long received = 0, bool waitForDetach = true)
+        {
+            for (int i = 0; ; i++)
+            {
+                var link = await Connect();
+                try
+                {
+                    if (!link.SupportsRelayResume) throw new InvalidOperationException("Missing relay resume capability.");
+                    await link.SendAsync(new RpcRequest { Operation = "OpenNetworkService", RequestId = 1, Handle = share.Id,
+                        NetworkProtocol = protocol, RelayVersion = RelayChannel.Version, RelayTicket = ticket, RelayReceived = received }, token);
+                    var reply = await link.ReceiveAsync<RpcResponse>(token);
+                    if (reply.Error != "NetworkServiceBusy" || !waitForDetach || i >= 10) return (link, reply);
+                }
+                catch { link.Dispose(); throw; }
+                link.Dispose();
+                await Task.Delay(20, token);
+            }
+        }
+
+        async Task CheckResumeAsync()
+        {
+            var (first, opened) = await Attach(NetworkServiceProtocol.Tcp);
+            using var initial = first;
+            using var targetSocket = await target.AcceptTcpClientAsync(token);
+            var stream = targetSocket.GetStream();
+            var ticket = opened.RelayTicket;
+            check(ticket != Guid.Empty && opened.RelayVersion == RelayChannel.Version && opened.RelayReceived == 0,
+                "A resumable TCP relay issues a fresh ticket with no prior deliveries");
+            var (racing, conflict) = await Attach(NetworkServiceProtocol.Tcp, ticket, waitForDetach: false);
+            using (racing) check(conflict.Error == "NetworkServiceBusy", "Concurrent relay attachment cannot take over an active socket");
+            await first.SendAsync(new RelayRecord(RelayKind.Data, 1, new byte[] { 21 }), token);
+            var input = new byte[1];
+            await stream.ReadExactlyAsync(input, token);
+            await stream.WriteAsync(new byte[] { 31 }, token);
+            using (var frame = await first.ReceiveAsync<RelayRecord>(token))
+                check(frame is { Kind: RelayKind.Data, Number: 1 } && frame.Data.Span.SequenceEqual(new byte[] { 31 }) && input[0] == 21,
+                    "Both directions deliver independently before retirement");
+            first.Dispose();
+            var (wrong, denied) = await Attach(NetworkServiceProtocol.Udp, ticket);
+            using (wrong) check(denied.Error == "NetworkServiceExpired", "A TCP ticket cannot be rebound to a UDP target");
+            var (second, resumed) = await Attach(NetworkServiceProtocol.Tcp, ticket);
+            using var replacement = second;
+            check(resumed.RelayReceived == 1 && resumed.RelayTicket == ticket && !target.Pending(),
+                "An encrypted replacement keeps the original target and reports committed application writes");
+            using (var replay = await second.ReceiveAsync<RelayRecord>(token))
+                check(replay.Number == 1 && replay.Data.Span.SequenceEqual(new byte[] { 31 }),
+                    "Uncommitted TCP data is available again on the fresh encrypted transport");
+            second.Dispose();
+            var (third, last) = await Attach(NetworkServiceProtocol.Tcp, ticket, 1);
+            using var final = third;
+            await third.SendAsync(new RelayRecord(RelayKind.Fin, 2, default), token);
+            check(last.Error == null && await stream.ReadAsync(input, token) == 0, "Resumed TCP sends FIN after exactly the committed bytes");
+            using (var ack = await third.ReceiveAsync<RelayRecord>(token))
+                check(ack is { Kind: RelayKind.Ack, Number: 2 }, "Resume suppresses previously delivered data and acknowledges half-close");
+            await stream.WriteAsync(new byte[] { 68 }, token);
+            using (var after = await third.ReceiveAsync<RelayRecord>(token))
+                check(after.Number == 2 && after.Data.Span.SequenceEqual(new byte[] { 68 }), "The return stream continues after half-close");
+            targetSocket.Client.Shutdown(SocketShutdown.Send);
+            using (var end = await third.ReceiveAsync<RelayRecord>(token))
+                check(end is { Kind: RelayKind.Fin, Number: 3 }, "Only a numbered FIN completes the return direction");
+            await third.SendAsync(new RelayRecord(RelayKind.Ack, 3, default), token);
+        }
+
+        await CheckResumeAsync();
+        var (udpFirst, udpOpen) = await Attach(NetworkServiceProtocol.Udp);
+        using (udpFirst)
+        {
+            await udpFirst.SendAsync(new RelayRecord(RelayKind.Data, 0, default), token);
+            var before = await udp.ReceiveAsync(token);
+            udpFirst.Dispose();
+            var (udpSecond, udpResume) = await Attach(NetworkServiceProtocol.Udp, udpOpen.RelayTicket);
+            using (udpSecond)
+            {
+                await udpSecond.SendAsync(new RelayRecord(RelayKind.Data, 0, new byte[] { 17 }), token);
+                var after = await udp.ReceiveAsync(token);
+                check(udpResume.RelayTicket == udpOpen.RelayTicket && before.RemoteEndPoint.Equals(after.RemoteEndPoint) &&
+                    before.Buffer.Length == 0 && after.Buffer is [17], "UDP renewal preserves the target-facing source port without replaying datagrams");
+                var largest = new byte[RelayFrame.MaxDatagramPayload];
+                largest.AsSpan().Fill(0x6d);
+                bool exact = true;
+                foreach (byte[] payload in new byte[][] { largest, [], [4, 7], largest })
+                {
+                    await udp.SendAsync(payload, after.RemoteEndPoint, token);
+                    using var reply = await udpSecond.ReceiveAsync<RelayRecord>(token);
+                    exact &= reply is { Kind: RelayKind.Data, Number: 0 } && reply.Data.Span.SequenceEqual(payload);
+                }
+                check(exact, "A reused UDP reply buffer forwards maximum, empty and short packets without stale bytes");
+            }
+        }
+        var (bad, badOpen) = await Attach(NetworkServiceProtocol.Tcp);
+        using (bad)
+        using (var extra = await target.AcceptTcpClientAsync(token))
+        {
+            bad.Dispose();
+            var (forged, result) = await Attach(NetworkServiceProtocol.Tcp, badOpen.RelayTicket, 1);
+            using (forged) check(result.Error == "InvalidParameter", "A resume cannot acknowledge TCP data that was never sent");
+        }
+        var (abandoned, revoked) = await Attach(NetworkServiceProtocol.Tcp);
+        using (abandoned)
+        using (var extra = await target.AcceptTcpClientAsync(token))
+        {
+            abandoned.Dispose();
+            ChangeAccess(NetworkServiceAccess.Receive);
+            var (attempt, result) = await Attach(NetworkServiceProtocol.Tcp, revoked.RelayTicket);
+            using (attempt) check(result.Error is "AccessDenied" or "NetworkServiceExpired",
+                "A detached relay cannot bypass a reduction in permissions");
+            ChangeAccess(NetworkServiceAccess.Both);
+        }
+
         using (var encrypted = await Connect())
         {
             check((await Open(encrypted, NetworkServiceProtocol.Tcp)).NetworkAccess == NetworkServiceAccess.Both,

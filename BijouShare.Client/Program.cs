@@ -44,6 +44,7 @@ try
         service.Services.AddWindowsService(o => o.ServiceName = "BijouShare.Client");
         service.Services.AddHostedService<ElevatedDriveRestoreService>();
         service.Services.AddHostedService<NetworkPortBroker>();
+        service.Services.AddHostedService<VpnAdapterService>();
         service.Services.AddHostedService(provider => new UserSessionLauncher(
             provider.GetRequiredService<ILogger<UserSessionLauncher>>(), commandLine.NoBrowser));
         using var broker = service.Build();

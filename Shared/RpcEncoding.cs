@@ -11,6 +11,11 @@ internal static class RpcEncoding
     {
         var start = reserveFrame ? 4 : 0;
         var overhead = reserveFrame ? 4 + 16 : 0;
+        if (message is RelayRecord record)
+        {
+            if (!binary) throw new InvalidDataException("A binary relay transport is required.");
+            return record.Encode(start, overhead);
+        }
         if (message is RelayFrame frame)
         {
             if (!binary || frame.Data == null || frame.Data.Length > RelayFrame.MaxStreamPayload || frame.End && frame.Data.Length != 0)
@@ -77,9 +82,14 @@ internal static class RpcEncoding
         return (result, size);
     }
 
-    public static T Decode<T>(byte[] buffer, int length, bool binary)
+    public static T Decode<T>(byte[] buffer, int length, bool binary, bool borrowResponse = false)
     {
         var bytes = buffer.AsSpan(0, length);
+        if (typeof(T) == typeof(RelayRecord))
+        {
+            if (!binary) throw new InvalidDataException("A binary relay transport is required.");
+            return (T)(object)RelayRecord.Decode(buffer, length);
+        }
         if (typeof(T) == typeof(RelayFrame))
         {
             if (!binary || length < 2 || length > RelayFrame.MaxStreamPayload + 2 || bytes[0] != 3 ||
@@ -107,6 +117,8 @@ internal static class RpcEncoding
                 BorrowedCount = dataLength,
                 OwnsFrame = true
             });
+        if (borrowResponse && metadata is RpcResponse { Data: null } reply && dataLength >= 0)
+            return (T)(object)(reply with { ReceivedPayload = new(buffer, 9 + jsonLength, dataLength) });
         var data = dataLength < 0 ? null : bytes[(9 + jsonLength)..].ToArray();
         return metadata switch
         {

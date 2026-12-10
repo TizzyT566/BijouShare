@@ -60,20 +60,24 @@ public sealed class TransferMeter
 
     public TransferSnapshot Snapshot() => SnapshotAt(clock());
 
-    internal TransferSnapshot SnapshotAt(long second)
+    internal TransferSnapshot SnapshotAt(long second, bool compactIdle = false)
     {
         lock (gate)
         {
             long first = second - HistorySeconds;
-            var samples = new TransferSample[HistorySeconds];
-            for (int i = 0; history != null && i < samples.Length; i++)
+            // The overview polls every device. An empty array denotes an idle
+            // minute there, while an active chart always gets all 60 seconds.
+            TransferSample[]? samples = compactIdle ? null : new TransferSample[HistorySeconds];
+            for (int i = 0; history != null && i < HistorySeconds; i++)
             {
                 long sampleSecond = first + i;
                 if (sampleSecond < 0) continue;
                 ref var slot = ref history[(int)(sampleSecond % Capacity)];
-                if (slot.Second == sampleSecond) samples[i] = slot.Bytes;
+                if (slot.Second != sampleSecond || slot.Bytes == default) continue;
+                samples ??= new TransferSample[HistorySeconds];
+                samples[i] = slot.Bytes;
             }
-            return new(totals.ReadBytes, totals.WriteBytes, samples);
+            return new(totals.ReadBytes, totals.WriteBytes, samples ?? []);
         }
     }
 }

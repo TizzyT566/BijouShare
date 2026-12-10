@@ -227,11 +227,20 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 {
                     Operation = "Read",
                     ArchiveReadAhead = ahead,
+                    ReadDestination = ahead ? default : buffer.AsMemory(count, size),
                     Path = fileName,
                     Offset = position,
                     Count = size,
                     PagingIo = info.PagingIo
                 }, info).Response;
+                if (response.DirectReadCount >= 0)
+                {
+                    count += response.DirectReadCount;
+                    transfers?.AddRead(response.DirectReadCount);
+                    if (response.DirectReadCount < size) break;
+                    info.TryResetTimeout(60000);
+                    continue;
+                }
                 var data = response.Data ?? throw new InvalidDataException("Missing read data.");
                 if (data.Length > (ahead && response.ArchiveReadAhead ? Wire.ArchiveReadSize : size))
                     throw new InvalidDataException("Server returned more bytes than requested.");

@@ -11,14 +11,14 @@ Dependency map and work order
 1. Shared/Models → Security → Transport → AuthenticatedClient. Bind renewal capability and server offer into both proofs. Use a separate diagnostic KDF purpose. Enforce independent directional budgets and an idle timer before enabling renewal.
 2. StateStore → CryptoSessionRegistry ← FileServer. Only publish after possession proofs, enrollment and a fresh enabled-identity check. Serialize state → registry, publish one atomic retirement fence, never call state or application code under the registry lock. Use per-direction crypto locks independent of socket waits.
 3. RemoteConnection → RpcClientSession → FileSessionLeases → FileService → OperationReceipts. Renew under the existing connect gate. Keep logical tickets, handle epochs and receipts separate. Recheck authorization after queues. Drain admitted work before resumption.
-4. NetworkServiceListener / PrinterListener → independently authenticated sockets → NetworkRelayServer / PrinterJobServer. Without acknowledged offsets or a durable remote job identifier, stop ambiguous streams and never replay an uncertain print commit.
+4. NetworkServiceListener / PrinterListener → independently authenticated sockets → NetworkRelayServer / PrinterJobServer. Resume negotiated TCP streams from acknowledged deliveries. Stop ambiguous legacy streams and never replay an uncertain print commit.
 5. Exercise vectors, boundaries, races and application recovery. Compare packaged baseline and updated binaries. Review protocol, ownership, concurrency and side effects, then record measurements and limitations here.
 
 Invariants throughout: no unauthenticated revocation, no downgrade, no old-key grace, no credential derived from a diagnostic ID, no reliance on cancellation alone, no rollback promise for committed external actions.
 
 ## Protocol and ownership (phases 3–6)
 
-**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.7.0 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
+**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.9.1 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
 
 ### Authenticated negotiation
 
@@ -62,7 +62,9 @@ Authenticated administrators can GET /api/crypto-sessions to see public device i
 
 An attacker with a live directional key and the required transport state can read or forge that direction until the cutoff. Recorded ciphertext under stolen keys can remain readable. Fresh five-secret authentication restores confidentiality for subsequent traffic if endpoint access has ended, persistent identity keys remain safe and randomness is sound. Server admission stops immediately on revocation. A separate client process cannot instantly learn of a server fence if an attacker suppresses disconnects and forges responses. Its independent local deadline still applies. Continuous endpoint compromise, compromised persistent keys, denial of service and malicious state written before revocation are outside this recovery guarantee. Revoke and replace compromised persistent identities. No formal post-compromise security claim is made.
 
-A saved listener survives. Individual TCP streams and UDP associations lack acknowledged offsets, replay buffers and application transaction state. TCP interruption requests an abortive close where possible. Only authenticated end markers represent orderly half-closes. No automatic redial or datagram replay occurs. New associations authenticate independently. An otherwise healthy relay can therefore be interrupted around 42 seconds with the default file renewal settings, or sooner if attached mid-generation. In-stream rekeying would still need coordinated cutover, buffering and ordering across concurrent generation changes. This version chooses termination.
+Starting with 2.9.0, both peers can negotiate relay resumption. Each generation change still fences every old encrypted transport. The local application socket and the server's target socket survive a brief detach. A fresh handshake proves the same identity, then an opaque ticket and cumulative delivery counters bind the new transport to the original relay. The server enforces one owner, the original endpoint, current access, a 12-second detached timeout and the existing resource limits. The client retries for up to nine seconds. A server restart loses these in-memory leases.
+
+TCP retains at most 64 unacknowledged records per direction and only retransmits records above the peer's committed count. The receiver advances that count after a complete socket write or half-close. UDP associations keep their address and port without retransmitting uncertain datagrams. A legacy relay still terminates when its generation changes. See the [relay protocol](client-protocol.md#tcp-and-udp) for wire details.
 
 From 2.6.0, printer discovery requires both sides to advertise raster version 2. Authorized printers include a verified default and up to 128 supported horizontal and vertical DPI pairs. The first print RPC is `OpenRasterPrintJobV2`. The manifest starts with `BSBGRX02`, followed by the page count, job DPI X and Y, and each page’s width and height as little-endian 32-bit integers. The server validates the DPI pair against the queue, checks the declared byte total against the bounded dimensions, and checks the effective Windows driver DPI again before starting the document. Only top-down BGRX32 bytes in 64 KiB frames (with a final short frame if necessary) and an empty commit marker are accepted. The server constructs all GDI metadata itself. Version 1 raster uploads and old PDF upload operations fail.
 
@@ -105,7 +107,27 @@ The renewal test advanced the isolated server's monotonic clock to each threshol
 
 70% leaves 18 seconds for draining, jitter and retries with a 60-second lifetime. The later threshold leaves only six seconds with little measured difference in handshake latency. The bound admission microbenchmark used a million checks per run and measured 59–139 ns per check across the three threshold medians. An uncontended registry lookup plus attachment proposal took 197–261 ns. These microbenchmarks include runtime warmup variation. A separate 256 MiB transfer read a 64 MiB fixture four times, compared every byte, and kept one open handle across 20 authenticated transports with a 16 MiB directional limit. Median throughput was 177.43 MiB/s.
 
-Outstanding validation includes actual WAN loss and latency during renewal, prolonged relay workloads, independent physical machines, sleep and wake on a mounted Dokan drive, live installer upgrades, physical printer behavior and a formal external cryptographic audit. The injected directory delay only simulates listing latency. The short relay throughput run and separate forced relay termination test do not demonstrate uninterrupted long-lived streaming.
+### 2.9.1 file transfer checks
+
+The binary RPC session hands authenticated read payloads to their matching callers. Each caller copies its slice into the drive buffer and clears the pooled frame before releasing the request slot. The shared receive loop can decrypt the next response during that work. Archive read-ahead still owns its cached bytes.
+
+Three alternating runs of each published Windows x64 build used the same PC, warm file cache and encrypted loopback TCP. Each run checked file contents. Values are medians. Allocations include both endpoints in the benchmark process and exclude the preallocated destination for the 64 MiB tests.
+
+| Read workload | 2.9.0 MiB/s | 2.9.1 MiB/s | 2.9.0 allocated MiB | 2.9.1 allocated MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 64 MiB sequential | 217.6 | 249.6 | 67.4 | 3.4 |
+| 64 MiB with 16 requests outstanding | 310.0 | 417.1 | 96.7 | 38.8 |
+| 256 MiB across renewals with a 16 MiB budget | 174.7 | 183.6 | 261.8 | 4.9 |
+
+Parallel read rates varied from 256 to 380 MiB/s on 2.9.0 and 270 to 430 MiB/s on 2.9.1. Small random reads were essentially flat. These measurements exclude Dokan, physical network latency and storage cache misses.
+
+### 2.9.0 streaming checks
+
+On the same Windows PC, the 2.8.4 relay reset a synthetic interleaved RTSP stream on the first forced generation replacement. With 2.9.0 a 130-second stream kept the original application and target sockets across three replacements at the default policy. The test compared TCP payloads byte for byte and checked the UDP source port. A separate 512 MiB transfer with a 64 MiB directional budget survived eight encrypted transport expirations.
+
+With the normal byte budget, three 512 MiB loopback transfers per build gave median throughput of 1.94 Gbit/s on 2.8.4 and 2.30 Gbit/s on 2.9.0. Managed allocations in the client and test application process during the transfer fell from about 515 MiB to 2.5 MiB. The server ran in a separate process. Measurements exclude setup and are specific to this host. They do not predict the bitrate of a camera, Wi-Fi performance or the delay of a new handshake across the internet.
+
+Physical cameras, real WAN loss during renewal, sleep and wake on a mounted Dokan drive, live installer upgrades, physical printers and an external cryptographic audit remain outside these tests.
 
 ### Change inventory
 

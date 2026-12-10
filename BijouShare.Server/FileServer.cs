@@ -12,6 +12,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly ConcurrentDictionary<Guid, Task> connections = new();
     private readonly FileSessionLeases leases = new(store, files, TimeProvider.System);
     private readonly NetworkRelayServer networkRelays = new(store, audit);
+    private readonly VpnRouter vpnRouter = new(store, audit);
+    internal VpnRouter.AdminNetwork[] VpnOverview() => vpnRouter.Overview();
     private readonly PrinterJobServer printJobs = new(store, audit, WindowsPrinters.PrintRasterAsync);
     internal ConnectionAdmission Admission { get; private set; } = null!;
     private readonly object listenerGate = new();
@@ -87,6 +89,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     {
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var sweep = leases.RunAsync(sessions.Token);
+        var relaySweep = networkRelays.RunAsync(sessions.Token);
         try
         {
             while (!store.IsInitialized)
@@ -166,8 +169,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
             store.Sessions.Shutdown();
             await sessions.CancelAsync();
-            try { await Task.WhenAll(connections.Values.Append(sweep)); }
-            finally { leases.Sweep(shutdown: true); }
+            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep)); }
+            finally
+            {
+                networkRelays.Sweep(shutdown: true);
+                leases.Sweep(shutdown: true);
+            }
         }
     }
     private async Task ServeAsync(TcpClient client, IPEndPoint remoteEndpoint, ConnectionAdmission.Ticket ticket,
@@ -388,6 +395,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 {
                     SupportsSessionResume = hello.BinaryPayloads,
                     SupportsNetworkServices = hello.BinaryPayloads,
+                    SupportsRelayResume = hello.BinaryPayloads,
                     DeviceName = readyIdentity.Name,
                     UserName = registration ? null : readyIdentity.Name
                 }, timeout.Token);
@@ -459,6 +467,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 return new RpcResponse
                 {
                     NetworkServices = store.ListNetworkServices(device),
+                    VpnVersion = request.VpnVersion == VpnDhcp.Version ? VpnDhcp.Version : 0,
+                    Vpns = request.VpnVersion == VpnDhcp.Version ? store.VisibleVpns(device) : null,
                     RasterPrintVersion = PrinterProtocol.Version,
                     Printers = request.RasterPrintVersion == PrinterProtocol.Version ? printJobs.ListPrinters(device) : null
                 };
@@ -508,18 +518,27 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         throw new InvalidDataException("Invalid RPC request sequence.");
                     var first = previousId == 0;
                     previousId = request.RequestId;
+                    if (first && request.Operation == "OpenVpn")
+                    {
+                        transport.Kind = "VPN";
+                        await vpnRouter.ServeAsync(transport, request, device, lifetime.Token);
+                        request.ReleasePayload();
+                        return;
+                    }
                     if (first && request.Operation is PrinterProtocol.Operation or "OpenNetworkService")
                     {
                         var print = request.Operation == PrinterProtocol.Operation;
                         transport.Kind = print ? "Printer" : "Relay";
-                        if (!admission.TryStartRelay(deviceId))
+                        // Resumption can only attach to an existing, already charged target socket.
+                        var resume = !print && request.RelayVersion == RelayChannel.Version && request.RelayTicket != Guid.Empty;
+                        if (!resume && !admission.TryStartRelay(deviceId))
                         {
                             AuditAdmissionFailure(admission.Source, "DeviceRelayLimit", device);
                             await transport.SendAsync(RpcResponse.Fail(print ? "PrinterBusy" : "NetworkServiceBusy")
                                 with { RequestId = request.RequestId }, idle.Token);
                         }
                         else if (print) await printJobs.ServeAsync(transport, request, device, lifetime.Token);
-                        else await networkRelays.ServeAsync(transport, request, device, lifetime.Token);
+                        else await networkRelays.ServeAsync(transport, request, device, admission, lifetime.Token);
                         request.ReleasePayload();
                         return;
                     }

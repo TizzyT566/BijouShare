@@ -61,6 +61,23 @@
 .group-save { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 10px; justify-content: flex-end; }
 .network-permissions { margin-top: 14px; }
 .network-permissions .group-matrix { margin-top: 8px; grid-template-columns: minmax(0, 420px); }
+.vpn-permissions { border-top: 1px solid var(--border); padding-top: 10px; }
+.vpn-permissions .hint { margin-top: 5px; }
+.vpn-port-list { container-type: inline-size; max-height: 24rem; overflow-y: auto; overscroll-behavior: contain; }
+.vpn-port-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(80px, .8fr) minmax(80px, 1fr) minmax(102px, 1fr) auto; gap: 6px 10px; align-items: end; padding: 9px 3px; }
+.vpn-port-row + .vpn-port-row { border-top: 1px solid var(--border); }
+.vpn-port-row label { min-width: 0; margin: 0; }
+.vpn-port-actions { display: flex; gap: 0 14px; align-items: center; flex-wrap: wrap; }
+.vpn-port-actions .check { font-size: 12px; padding: 6px 0; }
+.vpn-port-actions .check:has([name="vpnBroadcast"]:disabled) { color: var(--muted); }
+.vpn-port-actions button { margin-left: auto; }
+@container (max-width: 745px) {
+  .vpn-port-row { grid-template-columns: minmax(0, 2fr) minmax(80px, .8fr) minmax(80px, 1fr) minmax(102px, 1fr); }
+  .vpn-port-actions { grid-column: 1 / -1; }
+}
+@container (max-width: 430px) {
+  .vpn-port-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media(max-width: 1050px) {
   .group-scope-editor { grid-template-columns: minmax(100px, 20%) minmax(0, 1fr); }
   .group-matrix { grid-template-columns: 1fr; gap: 0; }

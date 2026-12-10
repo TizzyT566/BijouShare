@@ -82,6 +82,7 @@ public sealed class SecureTransport : IDisposable
 
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly SemaphoreSlim receiveGate = new(1, 1);
+    private readonly byte[] receiveHeader = new byte[4];
     private int disposed, exhausted;
     public bool BinaryPayloads
     {
@@ -89,6 +90,7 @@ public sealed class SecureTransport : IDisposable
     }
     public bool SupportsSessionResume { get; internal set; }
     public bool SupportsNetworkServices { get; internal set; }
+    public bool SupportsRelayResume { get; internal set; }
     public string? RemoteUserName
     {
         get; internal set;
@@ -152,8 +154,13 @@ public sealed class SecureTransport : IDisposable
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             DemandActive();
-            (plaintext, clearLength) = RpcEncoding.Encode(message, BinaryPayloads, reserveFrame: BinaryPayloads);
-            if (BinaryPayloads) output = plaintext;
+            var borrowed = BinaryPayloads && message is RelayRecord record ? record.PreparePlaintext() : default;
+            if (!borrowed.IsEmpty) clearLength = borrowed.Length;
+            else
+            {
+                (plaintext, clearLength) = RpcEncoding.Encode(message, BinaryPayloads, reserveFrame: BinaryPayloads);
+                if (BinaryPayloads) output = plaintext;
+            }
             if (clearLength > Wire.MaxFrame - 16)
                 throw new InvalidDataException("Message too large.");
             var frameLength = clearLength + 16;
@@ -168,7 +175,7 @@ public sealed class SecureTransport : IDisposable
                 SealIfFinal(sendSequence, sent);
                 // On Windows AES-GCM permits identical input/output spans. Only the
                 // private encoding buffer is overwritten, never caller-owned file data.
-                sender.Encrypt(nonce, plaintext.AsSpan(BinaryPayloads ? 4 : 0, clearLength),
+                sender.Encrypt(nonce, borrowed.IsEmpty ? plaintext.AsSpan(BinaryPayloads ? 4 : 0, clearLength) : borrowed.Span,
                     output.AsSpan(4, clearLength), output.AsSpan(4 + clearLength, 16), nonce);
                 if (BinaryPayloads) plaintext = null; // Completely replaced by ciphertext.
             }
@@ -186,7 +193,9 @@ public sealed class SecureTransport : IDisposable
             sendGate.Release();
         }
     }
-    public async Task<T> ReceiveAsync<T>(CancellationToken token)
+    public Task<T> ReceiveAsync<T>(CancellationToken token) => ReceiveAsync<T>(token, borrowResponse: false);
+
+    internal async Task<T> ReceiveAsync<T>(CancellationToken token, bool borrowResponse)
     {
         await receiveGate.WaitAsync(token);
         byte[]? clear = null;
@@ -195,10 +204,10 @@ public sealed class SecureTransport : IDisposable
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             DemandActive();
-            var header = new byte[4];
-            await stream.ReadExactlyAsync(header, token);
-            var frameLength = BinaryPrimitives.ReadInt32BigEndian(header);
-            var maximum = typeof(T) == typeof(RelayFrame) ? RelayFrame.MaxStreamPayload + 2 + 16 : Wire.MaxFrame;
+            await stream.ReadExactlyAsync(receiveHeader, token);
+            var frameLength = BinaryPrimitives.ReadInt32BigEndian(receiveHeader);
+            var maximum = typeof(T) == typeof(RelayFrame) ? RelayFrame.MaxStreamPayload + 2 + 16 :
+                typeof(T) == typeof(RelayRecord) ? RelayFrame.MaxStreamPayload + RelayRecord.Header + 16 : Wire.MaxFrame;
             if (frameLength < 16 || frameLength > maximum)
                 throw new InvalidDataException("Invalid frame.");
             CheckBudget(receiveSequence, received, frameLength - 16);
@@ -217,9 +226,9 @@ public sealed class SecureTransport : IDisposable
             DemandActive();
             SealIfFinal(receiveSequence, received);
             if (Volatile.Read(ref exhausted) != 0) Retire("Expired");
-            var result = RpcEncoding.Decode<T>(clear, clearLength, BinaryPayloads);
-            if (result is RpcRequest { OwnsFrame: true })
-                clear = null; // The request releases its authenticated payload after execution.
+            var result = RpcEncoding.Decode<T>(clear, clearLength, BinaryPayloads, borrowResponse);
+            if (result is RpcRequest { OwnsFrame: true } or RpcResponse { ReceivedPayload.Array: not null } or RelayRecord)
+                clear = null; // The consumer releases the authenticated payload after execution.
             return result;
         }
         catch (SessionExpiredException) { Retire("Expired"); throw; }
@@ -251,11 +260,20 @@ public sealed class SecureTransport : IDisposable
         Wire.Decode<T>(await ReadFrameAsync(stream, Wire.MaxHandshakeFrame, token));
     private static async Task WriteFrameAsync(Stream stream, byte[] bytes, CancellationToken token)
     {
-        var length = new byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(length, bytes.Length);
-        await stream.WriteAsync(length, token);
-        await stream.WriteAsync(bytes, token);
-        await stream.FlushAsync(token);
+        // Send each handshake message in one write, including on TCP_NODELAY sockets.
+        var frame = ArrayPool<byte>.Shared.Rent(4 + bytes.Length);
+        try
+        {
+            BinaryPrimitives.WriteInt32BigEndian(frame, bytes.Length);
+            bytes.CopyTo(frame, 4);
+            await stream.WriteAsync(frame.AsMemory(0, 4 + bytes.Length), token);
+            await stream.FlushAsync(token);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, 4 + bytes.Length));
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
     private static async Task<byte[]> ReadFrameAsync(Stream stream, int limit, CancellationToken token)
     {

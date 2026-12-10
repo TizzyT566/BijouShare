@@ -22,9 +22,10 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
 const nameOf = (list, id) => list.find(item => item.id === id)?.name ?? 'Unknown';
 const enabled = value => `<span class="pill ${value ? '' : 'off'}">${value ? 'Enabled' : 'Disabled'}</span>`;
 const protocolLabel = protocol => ({1: 'TCP', 2: 'UDP', 3: 'TCP + UDP'})[protocol];
-const shareKinds = {filesystem: 'File system', network: 'Network service', printer: 'Printer'};
-const shareIcon = kind => ({network: 'network', printer: 'printer'})[kind] ?? 'folder';
+const shareKinds = {filesystem: 'File system', network: 'Network service', vpn: 'VPN', printer: 'Printer'};
+const shareIcon = kind => ({network: 'network', vpn: 'shield', printer: 'printer'})[kind] ?? 'folder';
 function shareTarget(share) {
+  if (share.kind === 'vpn') return share.subnet;
   if (share.kind === 'printer') return share.queueName;
   if (share.kind !== 'network') return share.localPath;
   const host = share.host.includes(':') && !share.host.startsWith('[') ? '[' + share.host + ']' : share.host;
@@ -325,17 +326,82 @@ function permissionText(mask) {
     .map(permission => permissionLabels[permission.name] ?? permission.name).join(', ');
 }
 
+function updateVpnOverview(vpns) {
+  const list = $('#vpn-overview-list');
+  const status = $('#vpn-overview-status');
+  const description = vpns.length
+    ? `${vpns.filter(v => v.enabled).length} of ${vpns.length} enabled · ${vpns.reduce((n, v) => n + v.members.length, 0)} connected`
+    : 'No VPNs configured.';
+  if (status.textContent !== description) status.textContent = description;
+  const remaining = new Map(Array.from(list.children, node => [node.dataset.id, node]));
+  for (const [index, vpn] of vpns.entries()) {
+    let network = remaining.get(vpn.id);
+    if (!network) {
+      network = document.createElement('details');
+      network.dataset.id = vpn.id;
+      network.open = vpn.members.length > 0;
+    }
+    remaining.delete(vpn.id);
+    if (list.children[index] !== network) list.insertBefore(network, list.children[index] ?? null);
+    // Keep the disclosure, focus and selected fingerprint stable while counters change.
+    const {members, ...config} = vpn;
+    const key = JSON.stringify([config, members.map(m => [m.name, m.fingerprint, m.address])]);
+    if (network.snapshot !== key) {
+      network.snapshot = key;
+      const summary = network.querySelector('summary') ?? network.appendChild(document.createElement('summary'));
+      summary.innerHTML = `${icon('chevron')}<strong><bdi>${escapeHtml(vpn.name)}</bdi></strong>
+        <code>${escapeHtml(vpn.subnet)}</code><span>${members.length} connected</span>${enabled(vpn.enabled)}`;
+      const body = network.querySelector('div') ?? network.appendChild(document.createElement('div'));
+      const free = Math.max(0, vpn.capacity - vpn.reserved - members.length);
+      body.innerHTML = `<div class="vpn-overview-info"><span>Router <code>${escapeHtml(vpn.gateway)}</code></span>
+        <span>Broadcast <code>${escapeHtml(vpn.broadcast)}</code></span>
+        <span>DHCP · ${free.toLocaleString()} of ${vpn.capacity.toLocaleString()} free${vpn.reserved ? ' · ' + vpn.reserved.toLocaleString() + ' reserved' : ''}</span></div>
+        ${members.length ? `<table aria-label="${escapeHtml(vpn.name)} connected devices">
+          <thead><tr><th>Device and fingerprint</th><th>VPN address</th><th>Connected for</th><th>From device</th><th>To device</th><th>Dropped packets</th></tr></thead>
+          <tbody>${members.map(member => `<tr>
+            <td><strong><bdi>${escapeHtml(member.name)}</bdi></strong><code class="fingerprint">${escapeHtml(member.fingerprint)}</code></td>
+            <td><code>${escapeHtml(member.address)}</code></td><td data-label="Connected for"></td>
+            <td data-label="From device"></td><td data-label="To device"></td><td data-label="Dropped packets"></td>
+          </tr>`).join('')}</tbody></table>` : ''}`;
+    }
+    const rows = network.querySelectorAll('tbody tr');
+    members.forEach((member, i) => {
+      const s = member.connectedSeconds;
+      const duration = s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + s % 60 + 's'
+        : Math.floor(s / 3600) + 'h ' + Math.floor(s / 60) % 60 + 'm';
+      const stats = [duration, formatTransferSize(member.fromDevice), formatTransferSize(member.toDevice), member.dropped.toLocaleString()];
+      stats.forEach((text, j) => {
+        const cell = rows[i].cells[j + 2];
+        if (cell.textContent !== text) cell.textContent = text;
+      });
+    });
+  }
+  for (const node of remaining.values()) node.remove();
+}
+
 function monitorOverview() {
   const aggregate = new TransferChart($('#all-transfers'), 'All device transfers');
   const list = $('#device-transfers'), status = $('#transfer-status'), emptyList = $('#transfers-empty');
   const cards = new Map();
-  return watchTransfers(signal => api('/transfers', 'GET', undefined, signal), ({aggregate: traffic, devices}) => {
+  // Prepare charts just before they scroll into view. Each update carries the full minute of history.
+  const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      const card = cards.get(target.dataset.deviceId);
+      if (card?.host === target) card.chart.setHistoryVisible(isIntersecting);
+    }
+  }, {rootMargin: '400px 0px'}) : null;
+  const stop = watchTransfers(signal => api('/transfers', 'GET', undefined, signal), ({aggregate: traffic, devices, vpns = []}) => {
     aggregate.update(traffic);
+    updateVpnOverview(vpns);
     status.hidden = true;
     emptyList.hidden = devices.length !== 0;
     const ids = new Set(devices.map(device => device.id));
     for (const [id, card] of cards) {
-      if (!ids.has(id)) { card.host.remove(); cards.delete(id); }
+      if (!ids.has(id)) {
+        observer?.unobserve(card.host);
+        card.host.remove();
+        cards.delete(id);
+      }
     }
     const names = new Set(), repeatedNames = new Set();
     for (const {name} of devices) {
@@ -347,8 +413,13 @@ function monitorOverview() {
       let card = cards.get(id);
       if (!card) {
         const host = document.createElement('section');
+        host.dataset.deviceId = id;
         card = {host, chart: new TransferChart(host, title, {headingLevel: 3})};
         cards.set(id, card);
+        if (observer) {
+          card.chart.setHistoryVisible(false);
+          observer.observe(host);
+        }
       }
       if (list.children[index] !== card.host) list.insertBefore(card.host, list.children[index] ?? null);
       card.chart.setTitle(title);
@@ -356,8 +427,14 @@ function monitorOverview() {
     });
   }, () => {
     status.textContent = 'Transfer updates interrupted. Retrying…';
+    $('#vpn-overview-status').textContent = 'VPN status may be outdated. Retrying…';
     status.hidden = false;
   });
+  return () => {
+    stop();
+    observer?.disconnect();
+    cards.clear();
+  };
 }
 
 function renderOverview() {
@@ -383,6 +460,12 @@ function renderOverview() {
     <p id="transfer-status" class="hint" role="status">Waiting for transfer data…</p>
     <section class="device-transfers-section" aria-labelledby="device-transfers-heading"><h2 id="device-transfers-heading">Transfers by device</h2>
       <p id="transfers-empty" class="hint" hidden>No enrolled devices.</p><div id="device-transfers"></div></section>
+    <section id="vpn-overview" class="panel" aria-labelledby="vpn-overview-heading">
+      <div class="panel-title"><h2 id="vpn-overview-heading">${icon('shield')}VPN status</h2>
+        <span id="vpn-overview-status" role="status">Checking VPNs…</span>
+        <a class="text-link" href="#shares">Manage shares${icon('arrow')}</a></div>
+      <div id="vpn-overview-list"></div>
+    </section>
     <div class="stats" aria-label="Server totals">${metrics.map(([target, symbol, label, value]) => `<a class="stat" href="#${target}"><span class="stat-label">${label}</span><strong>${value.toLocaleString()}</strong><span class="stat-symbol">${icon(symbol)}</span></a>`).join('')}</div>
     ${pending && !state.inviteOnly ? `<div class="callout approval-notice">${icon('clock')}<div><strong>${pending} device ${pending === 1 ? 'request awaits' : 'requests await'} approval</strong><span>Review the identities and assign their access groups.</span></div><a class="text-link" href="#devices">Review requests${icon('arrow')}</a></div>` : ''}
     <div class="overview-grid">
@@ -485,7 +568,7 @@ function render() {
   $('#crumb').textContent = label; document.title = `${state.serverName} · ${label} · BijouShare`;
   const renderers = {
     overview: renderOverview, groups: renderGroupWorkspace,
-    shares: () => heading('Shares', 'Choose which files, network services, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
+    shares: () => heading('Shares', 'Choose which files, network services, VPNs, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
       (state.storageAccount ? `<p class="hint">Windows accesses these paths as <strong>${escapeHtml(state.storageAccount)}</strong>. This account needs NTFS write access on each folder where devices can create files or folders.</p>` : ''),
     devices: renderDeviceWorkspace, invites: renderInvites, activity: renderActivity, settings: renderSettings
   };
@@ -616,9 +699,30 @@ $('#done-invite-result').addEventListener('click', closeInviteDetails);
 $('#invite-result').addEventListener('cancel', clearInviteDetails);
 $('#invite-result').addEventListener('close', clearInviteDetails);
 
+function vpnMaskOptions(selected) {
+  return Array.from({length: 15}, (_, i) => {
+    const prefix = i + 16, mask = 65536 - 2 ** (32 - prefix);
+    return `<option value="${prefix}"${String(prefix) === selected ? ' selected' : ''}>255.255.${mask >> 8}.${mask & 255} (/${prefix})</option>`;
+  }).join('');
+}
+
+function vpnPoolPreview(address, prefix) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address.trim());
+  if (!match || match.slice(1).some(token => String(Number(token)) !== token)) return '';
+  const [a, b, c, d] = match.slice(1).map(Number);
+  if (prefix < 16 || prefix > 30 || Math.max(a, b, c, d) > 255 ||
+    !(a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168)) return '';
+  const size = 2 ** (32 - prefix), offset = c * 256 + d;
+  if (offset % size) return '';
+  const ip = n => `${a}.${b}.${Math.floor(n / 256)}.${n % 256}`;
+  const pool = size === 4 ? ip(offset + 2) : `${ip(offset + 2)} – ${ip(offset + size - 2)}`;
+  return `Gateway ${ip(offset + 1)} · ${(size - 3).toLocaleString()} client address${size === 4 ? '' : 'es'}\nDHCP range ${pool}`;
+}
+
 function editShare(id) {
   const existing = state.shares.find(share => share.id === id);
   const share = existing ?? { id: crypto.randomUUID(), enabled: true, kind: 'filesystem' };
+  const [vpnAddress, vpnPrefix = '24'] = (share.subnet ?? '').split('/');
   const fields = (!existing ? `<label for="share-kind">Share type</label><select id="share-kind" name="kind">${Object.entries(shareKinds).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>` : '') +
     field('name', 'Share name', share.name) +
     `<fieldset class="share-fields" data-share-kind="filesystem"><legend class="sr-only">File system target</legend>${field('localPath', 'Absolute server path', share.localPath, 'Examples: D:\\, D:\\Team, or D:\\Reports\\summary.pdf')}</fieldset>
@@ -627,6 +731,15 @@ function editShare(id) {
       <label for="service-host">Destination host</label><input id="service-host" aria-describedby="relay-warning" name="host" maxlength="254" placeholder="printer.lan" value="${escapeHtml(share.host)}" required>
       <label for="service-port">Destination port</label><input id="service-port" name="port" type="number" min="1" max="65535" step="1" value="${escapeHtml(share.port)}" required>
       <label for="service-protocol">Protocol</label><select id="service-protocol" name="protocol">${[1, 2, 3].map(value => `<option value="${value}"${value === share.protocol ? ' selected' : ''}>${protocolLabel(value)}</option>`).join('')}</select>
+    </fieldset>
+    <fieldset class="share-fields" data-share-kind="vpn"><legend class="sr-only">VPN network</legend>
+      <div class="vpn-network">
+        <label>Network address (IPv4)<input id="vpn-address" name="vpnAddress" class="mono" maxlength="15" autocomplete="off" spellcheck="false" placeholder="10.88.0.0" value="${escapeHtml(vpnAddress)}" aria-describedby="vpn-subnet-help vpn-pool" required></label>
+        <label>Subnet mask<select id="vpn-mask" name="vpnPrefix" aria-describedby="vpn-subnet-help vpn-pool" required>${vpnMaskOptions(vpnPrefix)}</select></label>
+      </div>
+      <output for="vpn-address vpn-mask" id="vpn-pool" class="mono"></output>
+      <p id="vpn-subnet-help" class="hint">Choose a private network that does not overlap other VPNs or client networks. The server reserves the first host address and assigns the rest through DHCP.</p>
+      <p class="hint">Set TCP and UDP permissions in Groups. All joined members can ping each other and see device names, fingerprints and IPs on the router’s status page.</p>
     </fieldset>
     <fieldset class="share-fields" data-share-kind="printer"><legend class="sr-only">Printer target</legend>
       <label for="printer-queue">Server printer queue</label><select id="printer-queue" name="queueName" required aria-describedby="printer-status"></select>
@@ -644,11 +757,22 @@ function editShare(id) {
       await api(`/printers/${share.id}`, 'PUT', {...common, queueName: values.get('queueName')});
     } else if (kind === 'network') {
       await api(`/network-services/${share.id}`, 'PUT', {...common, host: values.get('host').trim(), port: Number(values.get('port')), protocol: Number(values.get('protocol'))});
+    } else if (kind === 'vpn') {
+      const subnet = `${values.get('vpnAddress').trim()}/${values.get('vpnPrefix')}`;
+      await api(`/vpns/${share.id}`, 'PUT', {...common, subnet});
     } else {
       await api(`/shares/${share.id}`, 'PUT', {...common, localPath: values.get('localPath').trim()});
     }
     return 'Changes saved.';
   });
+  const address = $('#vpn-address'), mask = $('#vpn-mask'), pool = $('#vpn-pool');
+  function updatePool() {
+    pool.textContent = vpnPoolPreview(address.value, Number(mask.value));
+    $('#editor-error').textContent = '';
+  }
+  updatePool();
+  address.addEventListener('input', updatePool);
+  mask.addEventListener('change', updatePool);
   const queue = $('#printer-queue'), status = $('#printer-status');
   let loading = false;
   async function loadQueues() {

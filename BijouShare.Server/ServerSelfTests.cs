@@ -48,6 +48,7 @@ public static class ServerSelfTests
             Console.WriteLine("PASS: " + label);
         }
         PrinterResolutionSelfTests.Run(Check);
+        VpnPolicySelfTests.Run(root, Check);
         Check(SourceAddress.Key(IPAddress.Parse("::ffff:192.0.2.1")) == "192.0.2.1" &&
             SourceAddress.Key(IPAddress.Parse("2001:db8:ab:cd::1%5")) == "2001:db8:ab:cd::" &&
             SourceAddress.Key(IPAddress.Parse("2001:db8:ab:cd:ffff::2")) == "2001:db8:ab:cd::" &&
@@ -1488,6 +1489,7 @@ public static class ServerSelfTests
                 "Concurrent binary replies count actual file bytes, including a short read and zero-byte EOF");
             await ServerTransferSelfTests.CheckDeviceAccountingAsync(options, store, device, transfers, ledger, totalsPath, check, deadline.Token);
             await NetworkRelaySelfTests.RunAsync(options, store, device, privateKey, identityKem, check, deadline.Token);
+            await VpnRouterSelfTests.RunAsync(options, store, service, check, deadline.Token);
             store.Update(s => { var d = s.Devices.Single(x => x.Id == device.Id); s.Devices[s.Devices.IndexOf(d)] = d with { Enabled = false }; return true; });
             try
             {

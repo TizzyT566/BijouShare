@@ -16,6 +16,13 @@ public static class ProtocolSelfTests
             Console.WriteLine("PASS: " + label);
         }
         await TransportLimitSelfTests.RunAsync(Check);
+        using (var handshake = new YieldingWriteStream())
+        {
+            await SecureTransport.WritePlainAsync(handshake, "hello", CancellationToken.None);
+            using var input = new MemoryStream(handshake.Bytes);
+            Check(handshake.Writes == 1 && await SecureTransport.ReadPlainAsync<string>(input, CancellationToken.None) == "hello" &&
+                input.Position == input.Length, "A handshake message sends its length and exact payload in one write");
+        }
         PrinterProtocolSelfTests.Run(Check);
         using var client = KeyAgreement.NewKey();
         using var server = KeyAgreement.NewKey();
@@ -264,6 +271,7 @@ public static class ProtocolSelfTests
     {
         private readonly MemoryStream inner = new();
         public byte[] Bytes => inner.ToArray();
+        public int Writes { get; private set; }
         public override bool CanRead => false;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
@@ -284,6 +292,7 @@ public static class ProtocolSelfTests
         {
             await Task.Yield();
             cancellationToken.ThrowIfCancellationRequested();
+            Writes++;
             inner.Write(buffer.Span);
         }
         protected override void Dispose(bool disposing)

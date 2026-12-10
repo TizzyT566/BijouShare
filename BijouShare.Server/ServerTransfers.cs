@@ -50,9 +50,9 @@ public sealed class ServerTransfers
         lock (ledger.SyncRoot)
         {
             var second = TransferMeter.CurrentSecond;
-            var idleSnapshot = idle.SnapshotAt(second);
+            var idleSnapshot = idle.SnapshotAt(second, compactIdle: true);
             return new(aggregate.SnapshotAt(second), devices.Select(device => new DeviceTraffic(device.Id, device.Name,
-                ledger.TryGet(device.EnrollmentId.ToString("N"), out var meter) ? meter.SnapshotAt(second) : idleSnapshot)).ToArray());
+                ledger.TryGet(device.EnrollmentId.ToString("N"), out var meter) ? meter.SnapshotAt(second, compactIdle: true) : idleSnapshot)).ToArray());
         }
     }
 }

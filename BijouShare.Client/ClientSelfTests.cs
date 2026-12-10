@@ -73,6 +73,8 @@ internal static class ClientSelfTests
         CheckMountLogonAccess(Check);
         await ClientManagementSelfTests.RunAsync(Check);
         NetworkListenerSelfTests.Run(Check);
+        VpnAdapterSelfTests.Run(Check);
+        await ClientVpnSelfTests.RunAsync(Check);
         await PrinterSelfTests.RunAsync(Check);
         PrinterResolutionCaptureSelfTests.Run(Check);
         await ResolutionPreferenceSelfTests.RunAsync(Check);
@@ -241,6 +243,17 @@ internal static class ClientSelfTests
         var transferred = transfers.Totals();
         Check(transferred.ReadBytes == 2 && transferred.WriteBytes == largeWrite.Length + 3,
             "Client transfer totals count validated file payload once across short and chunked I/O, excluding failed requests");
+        var directBuffer = new byte[largeWrite.Length + 11];
+        remote.Respond = request =>
+        {
+            var length = Math.Min(request.Count, largeWrite.Length - (int)request.Offset);
+            largeWrite.AsMemory((int)request.Offset, length).CopyTo(request.ReadDestination);
+            return new() { DirectReadCount = length };
+        };
+        Check(operations.ReadFile("direct.bin", directBuffer, out read, 0, info) == NtStatus.Success &&
+            read == largeWrite.Length && directBuffer.AsSpan(0, read).SequenceEqual(largeWrite) &&
+            transfers.Totals().ReadBytes == transferred.ReadBytes + read,
+            "Direct Windows reads fill successive slices and count only actual bytes on the final short read");
         CheckArchiveReads(Check);
         var secondRemote = new ScriptedConnection
         {

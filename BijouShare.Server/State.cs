@@ -29,6 +29,7 @@ public sealed record AccessRule(Guid Id, Guid GroupId, Guid ShareId, string Path
     public NetworkServiceAccess NetworkDeny { get; init; }
     public bool PrintAllow { get; init; }
     public bool PrintDeny { get; init; }
+    public VpnPortRule[] VpnRules { get; init; } = [];
     public AccessScope[] AdditionalScopes { get; init; } = [];
     internal bool AppliesToShare(Guid id) => ShareId == id || ShareId == StateStore.AllSharesId;
 
@@ -93,6 +94,7 @@ public sealed class ServerState
     public List<ExportShare> Shares { get; set; } = [];
     public List<NetworkServiceShare> NetworkServices { get; set; } = [];
     public List<PrinterShare> Printers { get; set; } = [];
+    public List<VpnShare> Vpns { get; set; } = [];
     public List<AccessRule> Rules { get; set; } = [];
     public List<Device> Devices { get; set; } = [];
     public List<PendingDevice> PendingDevices { get; set; } = [];
@@ -136,7 +138,10 @@ public sealed partial class StateStore
         PrivateStorage.SecureDirectory(DataDirectory, includeLocalService: true);
         path = System.IO.Path.Combine(DataDirectory, "state.json");
         state = File.Exists(path) ? LoadState(File.ReadAllBytes(path)) : CreateState();
-        var upgraded = state.SchemaVersion < 9;
+        if (state.SchemaVersion < 10 && (state.Vpns is not { Count: 0 } ||
+            state.Rules is null || state.Rules.Any(rule => rule?.VpnRules is not { Length: 0 })))
+            throw new InvalidDataException("Unexpected VPN shares or permissions in an older state file.");
+        var upgraded = state.SchemaVersion < 9 || state.SchemaVersion == 10;
         if (state.SchemaVersion == 6)
             UpgradeShareTargets(state);
         if (state.SchemaVersion < 8)
@@ -146,13 +151,14 @@ public sealed partial class StateStore
                 throw new InvalidDataException("Unexpected network permissions in an older state file.");
             state.SchemaVersion = 8;
         }
-        if (upgraded)
+        if (state.SchemaVersion < 9)
         {
             if (state.Printers is not { Count: 0 } || state.Rules is null || state.Rules.Any(rule =>
                     rule is null || rule.PrintAllow || rule.PrintDeny))
                 throw new InvalidDataException("Unexpected printer shares or permissions in an older state file.");
             state.SchemaVersion = 9;
         }
+        if (state.SchemaVersion == 10) state.SchemaVersion = 11;
         Validate(state, validatePrivateKeys: true);
         if (RemoveExpired(state, EnrollmentNow) > 0 || upgraded)
             PrivateStorage.AtomicWrite(path, Wire.Encode(state));
@@ -164,9 +170,14 @@ public sealed partial class StateStore
         using var document = JsonDocument.Parse(bytes);
         if (document.RootElement.ValueKind != JsonValueKind.Object ||
             !document.RootElement.TryGetProperty("schemaVersion", out var version) ||
-            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (6 or 7 or 8 or 9))
+            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (6 or 7 or 8 or 9 or 10 or 11))
             throw new InvalidDataException("Unsupported server state format.");
-        return Wire.Decode<ServerState>(bytes);
+        if (number >= 10 && (!document.RootElement.TryGetProperty("vpns", out var vpns) || vpns.ValueKind != JsonValueKind.Array ||
+            !document.RootElement.TryGetProperty("rules", out var rules) || rules.ValueKind != JsonValueKind.Array ||
+            rules.EnumerateArray().Any(r => r.ValueKind != JsonValueKind.Object || !r.TryGetProperty("vpnRules", out var ports) ||
+                ports.ValueKind != JsonValueKind.Array)))
+            throw new InvalidDataException("Incomplete VPN share or permission state.");
+        return number == 10 ? ResetLegacyVpnRules(bytes) : Wire.Decode<ServerState>(bytes);
     }
 
     private static void UpgradeShareTargets(ServerState s)
@@ -217,6 +228,9 @@ public sealed partial class StateStore
             // Enforce the deadline before any mutation, including approval and policy changes.
             RemoveExpired(copy, EnrollmentNow);
             var result = update(copy);
+            // Keep pre-VPN state readable by older servers until the first VPN or VPN rule is saved.
+            if (copy.SchemaVersion == 9 && (copy.Vpns?.Count > 0 || copy.Rules?.Any(r => r?.VpnRules?.Length > 0) == true))
+                copy.SchemaVersion = 11;
             Validate(copy);
             ArchiveReadGuard.WaitUntil(Volatile.Read(ref archiveReadDeadline));
             PrivateStorage.AtomicWrite(path, Wire.Encode(copy));
@@ -718,9 +732,9 @@ public sealed partial class StateStore
             throw new ArgumentException("Ports must be between 1 and 65535.");
         if (s.FilePort.HasValue && s.FilePort == s.WebPort)
             throw new ArgumentException("The file service and web UI must use different ports.");
-        if (s.SchemaVersion != (legacyShares ? 6 : 9) || s.Groups is null || s.Shares is null || s.NetworkServices is null || s.Printers is null || s.Rules is null || s.Devices is null || s.PendingDevices is null ||
+        if ((legacyShares ? s.SchemaVersion != 6 : s.SchemaVersion is not (9 or 11)) || s.Groups is null || s.Shares is null || s.NetworkServices is null || s.Printers is null || s.Vpns is null || s.Rules is null || s.Devices is null || s.PendingDevices is null ||
             s.Groups.Any(x => x is null) || s.Shares.Any(x => x is null) || s.NetworkServices.Any(x => x is null) || s.Printers.Any(x => x is null) ||
-            s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null))
+            s.Vpns.Any(x => x is null) || s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null))
             throw new ArgumentException("State collections cannot be null or contain null entries.");
         ValidateEnrollmentPolicy(s.PendingLifetimeMinutes, s.MaxPendingPerAddress);
         AuditRetention.Validate(s.AuditRetention);
@@ -767,14 +781,16 @@ public sealed partial class StateStore
         foreach (var name in s.Groups.Select(x => x.Name).Concat(s.Shares.Select(x => x.Name)))
             ValidateName(name);
         Unique(s.Groups.Select(x => x.Id), "group ID");
-        Unique(s.Shares.Select(x => x.Id).Concat(s.NetworkServices.Select(x => x.Id)).Concat(s.Printers.Select(x => x.Id)), "share ID");
+        Unique(s.Shares.Select(x => x.Id).Concat(s.NetworkServices.Select(x => x.Id)).Concat(s.Printers.Select(x => x.Id))
+            .Concat(s.Vpns.Select(x => x.Id)), "share ID");
         Unique(s.Rules.Select(x => x.Id), "rule ID");
         Unique(s.Rules.Select(x => (x.GroupId, x.ShareId)), "group/share permission assignment; edit the existing assignment to add a path");
         Unique(s.Devices.Select(x => x.Id).Concat(s.PendingDevices.Select(x => x.Id)), "device ID");
         Unique(s.Groups.Select(x => x.Name), "group name", StringComparer.OrdinalIgnoreCase);
         if (!s.Groups.Any(group => group.Id == AdministratorGroupId && group.Name == AdministratorGroupName))
             throw new ArgumentException("The built-in Administrator group cannot be removed or renamed.");
-        Unique(s.Shares.Select(x => x.Name).Concat(s.NetworkServices.Select(x => x.Name)).Concat(s.Printers.Select(x => x.Name)), "share name", StringComparer.OrdinalIgnoreCase);
+        Unique(s.Shares.Select(x => x.Name).Concat(s.NetworkServices.Select(x => x.Name)).Concat(s.Printers.Select(x => x.Name))
+            .Concat(s.Vpns.Select(x => x.Name)), "share name", StringComparer.OrdinalIgnoreCase);
         Unique(s.Devices.Select(x => x.ClientPublicKey).Concat(s.PendingDevices.Select(x => x.ClientPublicKey)), "device ECDH key", StringComparer.Ordinal);
         Unique(s.Devices.Select(x => x.ClientMlKemPublicKey).Concat(s.PendingDevices.Select(x => x.ClientMlKemPublicKey)), "device ML-KEM key", StringComparer.Ordinal);
         if (s.Admin is { } admin)
@@ -801,22 +817,25 @@ public sealed partial class StateStore
             ValidateNetworkService(share);
         foreach (var printer in s.Printers)
             ValidatePrinterShare(printer);
+        ValidateVpnShares(s.Vpns);
         foreach (var rule in s.Rules)
         {
             var allShares = !legacyShares && rule.ShareId == AllSharesId;
             var network = s.NetworkServices.Any(share => share.Id == rule.ShareId);
             var printer = s.Printers.Any(share => share.Id == rule.ShareId);
+            var vpn = s.Vpns.Any(share => share.Id == rule.ShareId);
             if (rule.GroupId == AdministratorGroupId)
                 throw new ArgumentException("Administrator already has automatic full control on every share.");
             if (rule.Id == Guid.Empty || rule.AdditionalScopes is null ||
-                s.Groups.All(x => x.Id != rule.GroupId) || (!allShares && !network && !printer && s.Shares.All(x => x.Id != rule.ShareId)))
+                s.Groups.All(x => x.Id != rule.GroupId) || (!allShares && !network && !printer && !vpn && s.Shares.All(x => x.Id != rule.ShareId)))
                 throw new ArgumentException("Invalid group permission rule.");
             if (((rule.NetworkAllow | rule.NetworkDeny) & ~NetworkServiceAccess.Both) != 0 || (rule.NetworkAllow & rule.NetworkDeny) != 0 ||
                 (!allShares && !network && (rule.NetworkAllow | rule.NetworkDeny) != NetworkServiceAccess.None))
                 throw new ArgumentException("Send and receive permissions require a network service or the built-in All share. Each direction can be allowed or denied once.");
             if ((rule.PrintAllow && rule.PrintDeny) || (!allShares && !printer && (rule.PrintAllow || rule.PrintDeny)))
                 throw new ArgumentException("Print permission can be allowed or denied on a printer or the built-in All share.");
-            if ((network || printer) && (rule.Path != "" || rule.AdditionalScopes.Length != 0 || rule.Inherit || (rule.Allow | rule.Deny) != Permission.None))
+            ValidateVpnRules(rule.VpnRules, vpn, allShares);
+            if ((network || printer || vpn) && (rule.Path != "" || rule.AdditionalScopes.Length != 0 || rule.Inherit || (rule.Allow | rule.Deny) != Permission.None))
                 throw new ArgumentException("Only file shares support permission paths and file access rights.");
             var inherited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

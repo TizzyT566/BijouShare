@@ -48,7 +48,7 @@ const deviceWorkspace = (() => {
             <div class="device-checklist" id="device-choices-${safeKey}" role="region" tabindex="0" aria-label="Available groups">${choices || '<span class="muted">No groups available.</span>'}
               ${filterable ? `<span class="muted device-no-match" role="status" ${state.groups.some(matches) ? 'hidden' : ''}>No matching groups.</span>` : ''}</div>
             <p class="hint">Devices with no groups have no share access.</p>
-            <p class="hint" data-admin-hint ${state.groups.some(group => group.isAdministrator && selected.has(group.id)) ? '' : 'hidden'}>Administrator grants full control on enabled shares. Explicit denies from other groups take precedence.</p>
+            <p class="hint" data-admin-hint ${state.groups.some(group => group.isAdministrator && selected.has(group.id)) ? '' : 'hidden'}>Administrator grants full control on enabled shares, including all VPN ports and broadcasts. On other share types, explicit denies take precedence.</p>
           </fieldset>`}
           <div class="device-details">
             ${pending ? '' : `<label class="device-enabled"><input type="checkbox" name="enabled" ${enabled ? 'checked' : ''}>Enabled</label>`}

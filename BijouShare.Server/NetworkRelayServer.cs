@@ -4,35 +4,80 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-// One dedicated authenticated transport carries one TCP stream or one UDP peer association.
+// A resumable lease owns the target socket independently of the short-lived
+// authenticated transport. No generation, key material or client socket is kept
+// while detached. Only one transport can drive the channel at a time.
 internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
 {
-    internal async Task ServeAsync(SecureTransport transport, RpcRequest request, Device device, CancellationToken token)
+    private readonly Lock gate = new();
+    private readonly Dictionary<Guid, Lease> leases = [];
+    private const long GraceMs = 12_000;
+
+    private sealed class Lease(Device device, Guid share, NetworkServiceProtocol protocol, NetworkServiceTarget target,
+        Socket socket, RelayChannel channel, Action check, IDisposable slot, SecureTransport owner)
+    {
+        internal readonly Guid Ticket = Guid.NewGuid();
+        internal readonly Device Device = device;
+        internal readonly Guid Share = share;
+        internal readonly NetworkServiceProtocol Protocol = protocol;
+        internal readonly NetworkServiceAccess Access = target.Permissions;
+        internal readonly Socket Socket = socket;
+        internal readonly RelayChannel Channel = channel;
+        internal readonly Action CheckPolicy = check;
+        internal readonly IDisposable Slot = slot;
+        internal SecureTransport? Owner = owner;
+        internal long DetachedAt;
+        internal string? Closing;
+        internal bool Idle => Environment.TickCount64 - Channel.LastActive >=
+            (Protocol == NetworkServiceProtocol.Tcp ? 7_200_000 : 120_000);
+        internal bool Expired => Owner == null && Environment.TickCount64 - DetachedAt >= GraceMs;
+    }
+
+    private Action Policy(Device device, Guid id, NetworkServiceProtocol protocol, out NetworkServiceTarget target)
+    {
+        // Capture the revision before authorization so that a concurrent edit always forces a recheck.
+        long checkedRevision = store.Revision;
+        var original = target = store.AuthorizeNetworkService(device, id, protocol);
+        return () =>
+        {
+            var revision = store.Revision;
+            if (Interlocked.Read(ref checkedRevision) == revision) return;
+            var current = store.AuthorizeNetworkService(device, id, protocol);
+            if (!StringComparer.OrdinalIgnoreCase.Equals(current.Host, original.Host) || current.Port != original.Port ||
+                (current.Permissions & original.Permissions) != original.Permissions)
+                throw new UnauthorizedAccessException();
+            Interlocked.Exchange(ref checkedRevision, revision);
+        };
+    }
+
+    internal async Task ServeAsync(SecureTransport transport, RpcRequest request, Device device,
+        ConnectionAdmission.Ticket admission, CancellationToken token)
     {
         var id = request.Handle;
         var protocol = request.NetworkProtocol;
         if (id == Guid.Empty || protocol is not (NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp) ||
             request.Path != "\\" || request.Destination != null || request.Data != null || request.InviteCode != null ||
-            request.OutcomeId != 0 || request.RecoveryAttempt)
+            request.OutcomeId != 0 || request.RecoveryAttempt || request.RelayVersion is not (0 or RelayChannel.Version) ||
+            request.RelayVersion == 0 && request.RelayTicket != Guid.Empty || request.RelayReceived < 0 ||
+            (request.RelayTicket == Guid.Empty || protocol == NetworkServiceProtocol.Udp) && request.RelayReceived != 0)
         {
             await Reject("InvalidParameter");
             return;
         }
         try
         {
-            // Capture the revision before authorization so that a concurrent edit always forces a recheck.
-            long checkedRevision = store.Revision;
-            var target = store.AuthorizeNetworkService(device, id, protocol);
+            if (request.RelayTicket != Guid.Empty)
+            {
+                var lease = Attach(request, device, transport, out var failure);
+                if (lease == null) await Reject(failure!);
+                else await ServeLeaseAsync(lease, transport, request, token);
+                return;
+            }
+            var policy = Policy(device, id, protocol, out var target);
             void CheckPolicy()
             {
                 transport.DemandActive();
-                var revision = store.Revision;
-                if (Interlocked.Read(ref checkedRevision) == revision) return;
-                var current = store.AuthorizeNetworkService(device, id, protocol);
-                if (!StringComparer.OrdinalIgnoreCase.Equals(current.Host, target.Host) || current.Port != target.Port ||
-                    (current.Permissions & target.Permissions) != target.Permissions)
-                    throw new UnauthorizedAccessException();
-                Interlocked.Exchange(ref checkedRevision, revision);
+                policy();
             }
 
             Socket remote;
@@ -46,10 +91,20 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
                     return;
                 }
             }
-            using (remote)
+            bool transferred = false;
+            try
             {
                 CheckPolicy();
                 audit.Write(device, "OpenNetworkService", id.ToString(), detail: $"{protocol} to {remote.RemoteEndPoint} · {target.Permissions}");
+                if (request.RelayVersion == RelayChannel.Version)
+                {
+                    var channel = new RelayChannel(remote, protocol, target.Permissions, server: true, policy);
+                    var lease = new Lease(device, id, protocol, target, remote, channel, policy, admission.TransferRelaySlot(), transport);
+                    lock (gate) leases.Add(lease.Ticket, lease);
+                    transferred = true;
+                    await ServeLeaseAsync(lease, transport, request, token);
+                    return;
+                }
                 await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, NetworkAccess = target.Permissions }, token);
                 var totals = new RelayTotals();
                 var result = "Interrupted";
@@ -70,6 +125,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
                         $"{protocol} · To service {totals.Sent} bytes · To client {totals.Received} bytes");
                 }
             }
+            finally { if (!transferred) remote.Dispose(); }
         }
         catch (UnauthorizedAccessException) { await Reject("AccessDenied"); }
 
@@ -77,6 +133,139 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
         {
             audit.Write(device, "OpenNetworkService", id.ToString(), code);
             await transport.SendAsync(RpcResponse.Fail(code) with { RequestId = request.RequestId }, token);
+        }
+    }
+
+    private Lease? Attach(RpcRequest request, Device device, SecureTransport transport, out string? failure)
+    {
+        lock (gate)
+        {
+            failure = "NetworkServiceExpired";
+            if (!leases.TryGetValue(request.RelayTicket, out var lease) || !lease.Device.HasSameIdentity(device) ||
+                request.Handle != lease.Share || request.NetworkProtocol != lease.Protocol || lease.Closing != null ||
+                lease.Expired || lease.Idle) return null;
+            if (lease.Owner != null)
+            {
+                failure = "NetworkServiceBusy";
+                return null;
+            }
+            lease.Owner = transport;
+            failure = null;
+            return lease;
+        }
+    }
+
+    private async Task ServeLeaseAsync(Lease lease, SecureTransport transport, RpcRequest request, CancellationToken token)
+    {
+        var channel = lease.Channel;
+        string? end = "Interrupted";
+        bool switched = false;
+        try
+        {
+            lease.CheckPolicy();
+            try { channel.Acknowledge(request.RelayReceived); }
+            catch (InvalidDataException)
+            {
+                end = "InvalidParameter";
+                await transport.SendAsync(RpcResponse.Fail(end) with { RequestId = request.RequestId }, token);
+                return;
+            }
+            try
+            {
+                await transport.SendAsync(new RpcResponse
+                {
+                    RequestId = request.RequestId, NetworkAccess = lease.Access, RelayVersion = RelayChannel.Version,
+                    RelayTicket = lease.Ticket, RelayReceived = channel.Received
+                }, token);
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+                // The peer may not have seen our acknowledgement. A fresh authenticated
+                // attachment will negotiate counters again against this same socket.
+                end = null;
+                return;
+            }
+            switched = true;
+            end = await channel.PumpAsync(transport, token) ? "OK" : null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            end = "AccessDenied";
+            if (!switched) throw;
+            audit.Write(lease.Device, "NetworkServiceAccess", lease.Share.ToString(), end);
+        }
+        finally
+        {
+            lock (gate)
+            {
+                end = lease.Closing ?? end;
+                if (end == null)
+                {
+                    lease.Owner = null;
+                    // Failed resume replies cannot renew a detached socket indefinitely.
+                    if (switched || request.RelayTicket == Guid.Empty) lease.DetachedAt = Environment.TickCount64;
+                }
+                else leases.Remove(lease.Ticket);
+            }
+            if (end != null) Close(lease, end);
+        }
+    }
+
+    internal async Task RunAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try { while (await timer.WaitForNextTickAsync(token)) Sweep(); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { Sweep(shutdown: true); }
+    }
+
+    internal void Sweep(bool shutdown = false)
+    {
+        Lease[] snapshot;
+        lock (gate) snapshot = leases.Values.ToArray();
+        foreach (var lease in snapshot)
+        {
+            string? reason = shutdown ? "Shutdown" : null;
+            if (!shutdown)
+            {
+                try { lease.CheckPolicy(); }
+                catch (UnauthorizedAccessException) { reason = "AccessDenied"; }
+            }
+            SecureTransport? owner;
+            lock (gate)
+            {
+                if (!leases.ContainsKey(lease.Ticket) || lease.Closing != null) continue;
+                if (reason == null && lease.Expired) reason = "ResumeTimeout";
+                if (reason == null && lease.Idle) reason = "IdleTimeout";
+                if (reason == null) continue;
+                lease.Closing = reason;
+                owner = lease.Owner;
+                if (owner == null) leases.Remove(lease.Ticket);
+            }
+            if (owner == null) Close(lease, reason);
+            else
+            {
+                // Only the active pump may dispose the channel and its retained
+                // frames. Interrupt both sockets so a blocked operation drains.
+                owner.Revoke(reason);
+                lease.Socket.Dispose();
+            }
+        }
+    }
+
+    private void Close(Lease lease, string reason)
+    {
+        using (lease.Slot)
+        using (lease.Socket)
+        using (lease.Channel)
+        {
+            if (reason != "OK" && lease.Protocol == NetworkServiceProtocol.Tcp)
+            {
+                try { lease.Socket.LingerState = new LingerOption(true, 0); }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            }
+            audit.WriteFrequent(lease.Device, "CloseNetworkService", lease.Share.ToString(), reason,
+                $"{lease.Protocol} · To service {lease.Channel.BytesReceived} bytes · To client {lease.Channel.BytesSent} bytes");
         }
     }
 
@@ -96,6 +285,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
             try
             {
                 if (tcp) socket.NoDelay = true;
+                else socket.ReceiveBufferSize = 1024 * 1024;
                 // Connect to this verified address directly. UDP accepts replies only from this target.
                 await socket.ConnectAsync(new IPEndPoint(address, target.Port), token);
                 return socket;

@@ -60,7 +60,7 @@ internal sealed class ElevatedDriveRestoreService(ILogger<ElevatedDriveRestoreSe
         finally { await Task.WhenAll(clients); }
     }
 
-    internal static NamedPipeServerStream CreatePipe(string? name = null)
+    internal static NamedPipeServerStream CreatePipe(string? name = null, int bufferSize = 512)
     {
         var acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
@@ -71,7 +71,7 @@ internal sealed class ElevatedDriveRestoreService(ILogger<ElevatedDriveRestoreSe
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
             ClientRights, AccessControlType.Allow));
         return NamedPipeServerStreamAcl.Create(name ?? PipeName(Environment.ProcessId), PipeDirection.InOut, MaxConnections,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 512, 512, acl, HandleInheritability.None);
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, bufferSize, bufferSize, acl, HandleInheritability.None);
     }
 
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken stop)

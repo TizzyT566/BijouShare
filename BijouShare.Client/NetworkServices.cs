@@ -5,11 +5,13 @@ using BijouShare.Shared;
 namespace BijouShare.Client;
 
 internal sealed class NetworkServices(ClientSettings settings, DriveConnections connections, ILoggerFactory loggers,
-    Func<int, NetworkServiceProtocol, IDisposable>? acquireGuard = null, ClientPrinters? printers = null) : BackgroundService
+    Func<int, NetworkServiceProtocol, IDisposable>? acquireGuard = null, ClientPrinters? printers = null,
+    ClientVpns? vpns = null) : BackgroundService
 {
     private sealed record Catalog(ServerEndpoint Endpoint, string Name, NetworkServiceDescriptor[] Services, string? Error, bool Confirmed);
     internal sealed record ServiceRow(string ServerId, string ServerName, Guid ShareId, string Name, string Protocol,
-        bool Send, bool Receive, bool Enabled, int? LocalPort, int SuggestedPort, bool Listening, string? Error);
+        bool Send, bool Receive, bool Enabled, int? LocalPort, int SuggestedPort, bool Listening, string? Error,
+        int PeerCount, int Recovering, long Resumed, long QueueDrops);
     private readonly object gate = new();
     private readonly Dictionary<string, Catalog> catalogs = [];
     private readonly Dictionary<(string, Guid), NetworkServiceListener> listeners = [];
@@ -71,11 +73,13 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
     private ServiceRow Row(string serverId, string serverName, NetworkServiceDescriptor service, NetworkListenerSetting? saved, string? error)
     {
         var key = (serverId, service.Id);
+        listeners.TryGetValue(key, out var listener);
         return new(serverId, serverName, service.Id, service.Name, service.Protocol switch
         {
             NetworkServiceProtocol.Tcp => "TCP", NetworkServiceProtocol.Udp => "UDP", _ => "Both"
         }, service.Access.HasFlag(NetworkServiceAccess.Send), service.Access.HasFlag(NetworkServiceAccess.Receive),
-            saved != null, saved?.LocalPort, service.Port, listeners.ContainsKey(key), errors.GetValueOrDefault(key) ?? error);
+            saved != null, saved?.LocalPort, service.Port, listener?.CanForward == true, errors.GetValueOrDefault(key) ?? error,
+            listener?.PeerCount ?? 0, listener?.Recovering ?? 0, listener?.Resumed ?? 0, listener?.Dropped ?? 0);
     }
 
     internal Task SetEnabledAsync(string serverId, Guid shareId, bool enable, int? port)
@@ -135,6 +139,16 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         return completion;
     }
 
+    internal ServerEndpoint SelectEndpoint(IGrouping<string, ServerEndpoint> endpoints)
+    {
+        // Multiple drives may use one server. A file connection changing state
+        // doesn't invalidate a working service catalog or its active streams.
+        lock (gate)
+            if (catalogs.TryGetValue(endpoints.Key, out var current) && current.Error == null &&
+                endpoints.Contains(current.Endpoint)) return current.Endpoint;
+        return endpoints.FirstOrDefault(s => connections.StatusFor(s).Connected) ?? endpoints.First();
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var refreshes = new Dictionary<string, Task>();
@@ -146,8 +160,9 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
                 {
                     var watched = Volatile.Read(ref watchUntil) >= Environment.TickCount64;
                     var enabledServers = settings.NetworkListenerSnapshot().Select(p => p.ServerId).ToHashSet();
+                    if (vpns != null) enabledServers.UnionWith(vpns.WatchedServers());
                     var endpoints = settings.ServerSnapshot().Where(s => watched || enabledServers.Contains(s.TrustedServerId!)).GroupBy(s => s.TrustedServerId!)
-                        .Select(g => g.OrderByDescending(s => connections.StatusFor(s).Connected).First()).ToArray();
+                        .Select(SelectEndpoint).ToArray();
                     var ids = endpoints.Select(e => e.TrustedServerId!).ToHashSet();
                     lock (gate)
                         foreach (var removed in catalogs.Keys.Where(id => !ids.Contains(id)).ToArray())
@@ -204,12 +219,15 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
     {
         NetworkServiceDescriptor[] services = [];
         PrinterDescriptor[]? availablePrinters = null;
+        VpnDescriptor[]? availableVpns = null;
         string? error = null;
-        bool transient = false;
+        bool transient = false, revoked = false;
         try
         {
-            var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices", RasterPrintVersion = PrinterProtocol.Version }, token: token);
+            var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices",
+                VpnVersion = VpnDhcp.Version, RasterPrintVersion = PrinterProtocol.Version }, token: token);
             services = reply.Response.NetworkServices ?? throw new RemoteException("Unsupported");
+            availableVpns = reply.Response.VpnVersion == VpnDhcp.Version ? reply.Response.Vpns : null;
             availablePrinters = reply.Response.RasterPrintVersion == PrinterProtocol.Version ? reply.Response.Printers : null;
             if (services.Any(s => s == null || s.Id == Guid.Empty || s.Port is < 1 or > 65535 ||
                 string.IsNullOrWhiteSpace(s.Name) || s.Name.Length > 100 || s.Name.Any(char.IsControl) ||
@@ -222,8 +240,8 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         {
             if (token.IsCancellationRequested) return;
             services = [];
-            transient = ex is RemoteException remote ? remote.Code is "Disconnected" or "Timeout" or "ServerBusy" or "EnrollmentReplaced" :
-                ex is SocketException or OperationCanceledException or ObjectDisposedException || ex is IOException && ex is not InvalidDataException;
+            transient = NetworkServiceListener.IsTransient(ex) || ex is RemoteException { Code: "EnrollmentReplaced" };
+            revoked = ex is RemoteException { Code: "DeviceBlocked" or "DeviceRejected" or "PendingApproval" or "InviteRequired" };
             error = ex is RemoteException { Code: "Unsupported" } ? "This server version does not support network services."
                 : ex is RemoteException { Code: "EnrollmentReplaced" } ? ClientTray.EnrollmentReplacedNotice
                 : transient ? "Waiting for the server's service list. Retrying automatically."
@@ -231,6 +249,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         }
         ApplyCatalog(endpoint, services, error, transient);
         printers?.Update(endpoint, availablePrinters, error);
+        vpns?.Update(endpoint, availableVpns, error, transient, revoked);
     }
 
     internal void ApplyCatalog(ServerEndpoint endpoint, NetworkServiceDescriptor[] services, string? error, bool transient = true)

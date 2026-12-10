@@ -2,7 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
 let state, csrf = '', busy = false, selectedRemoval = null, toastTimer;
-let stateSequence = 0, polling = false, activeView = '', letterSignature, pendingSignature;
+let stateSequence = 0, polling = false, activeView = '', stateSignature, letterSignature, pendingSignature;
 let transferChart, stopTransfers;
 const driveViews = new Map();
 const accessKey = 'bijoushare.managementAccess';
@@ -32,16 +32,24 @@ const descriptions = {
   Waiting: ['Connecting', 'Waiting for an authenticated connection.', 'waiting']
 };
 
+async function apiFetch(path, method, body, options) {
+  const response = await fetch('/api' + path, {method, credentials:'same-origin', ...options,
+    headers:{'Content-Type':'application/json','X-CSRF-TOKEN':csrf, Authorization:'Bearer ' + (sessionStorage.getItem(accessKey) || '')},
+    body:body === undefined ? undefined : JSON.stringify(body)});
+  if (response.ok) return response;
+  if (response.status === 403 || response.status === 401) throw new Error('Click the BijouShare Client tray icon in your Windows session to manage your drives.');
+  const result = await response.json().catch(() => ({}));
+  const error = new Error(result.error || `Request failed (${response.status}). Refresh and try again.`);
+  error.status = response.status;
+  throw error;
+}
+
 async function api(path, method = 'GET', body, signal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), path === '/printers' && method === 'POST' ? 180000 : 20000);
   try {
-    const response = await fetch('/api' + path, {method, credentials:'same-origin', signal:signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-      headers:{'Content-Type':'application/json','X-CSRF-TOKEN':csrf, Authorization:'Bearer ' + (sessionStorage.getItem(accessKey) || '')}, body:body === undefined ? undefined : JSON.stringify(body)});
-    if (response.status === 403 || response.status === 401) throw new Error('Click the BijouShare Client tray icon in your Windows session to manage your drives.');
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `Request failed (${response.status}). Refresh and try again.`);
-    return result;
+    const response = await apiFetch(path, method, body, {signal:signal ? AbortSignal.any([signal, controller.signal]) : controller.signal});
+    return response.status === 204 ? undefined : await response.json();
   } catch (error) {
     if (error.name === 'AbortError') throw new Error('The client did not respond in time. Refresh before retrying.');
     if (error instanceof TypeError) throw new Error('Cannot reach the client service. Start BijouShare on this computer, then refresh.');
@@ -132,6 +140,7 @@ function selectView(id, remember = true) {
   $('#refresh').hidden = !id.startsWith('drive-');
   monitorTransfers(id === 'transfers');
   networkServiceView.show(id === 'network-services');
+  vpnView.show(id === 'vpns');
   printerView.show(id === 'printers');
   if (remember) history.replaceState(null, '', '#' + id);
 }
@@ -257,10 +266,14 @@ function renderAddDrive() {
 }
 
 function render(next) {
+  // Most background polls are identical. Leave text selections, input carets and tab focus alone.
+  const signature = JSON.stringify(next);
+  const notice = $('#service-notice');
+  if (!notice.hidden) notice.hidden = true;
+  if (signature === stateSignature) return;
   const previous = state;
   state = next;
   $('#loading').hidden = true;
-  $('#service-notice').hidden = true;
   $('#setup').hidden = state.setupComplete;
   $('#dashboard').hidden = !state.setupComplete;
   const links = state.pendingLinks ?? [];
@@ -271,10 +284,13 @@ function render(next) {
   if (!state.setupComplete) {
     monitorTransfers(false);
     networkServiceView.show(false);
+    vpnView.show(false);
+    printerView.show(false);
     if (!previous || previous.setupComplete) {
       $('#setup-name').value = state.deviceName;
       $('#setup-name').focus();
     }
+    stateSignature = signature;
     return;
   }
   $('#sidebar-name').textContent = state.deviceName;
@@ -306,6 +322,7 @@ function render(next) {
         old.port === server.port && old.error === 'InviteRequired'));
     if (rejected) toast(`${rejected.host}:${rejected.port} is invite only. Ask its administrator for a valid invite link.`);
   }
+  stateSignature = signature;
 }
 
 const linkDialog = $('#link-dialog');
@@ -319,7 +336,7 @@ function reviewLink() {
   linkDialog.dataset.id = link.id;
   $('#link-address').textContent = linkAddress(link);
   $('#link-fingerprint').textContent = link.fingerprint;
-  $('#link-drive').textContent = link.mountPoint || 'No drive yet. Services and printers are available now. Files will appear on your first drive.';
+  $('#link-drive').textContent = link.mountPoint || 'No drive yet. Services, VPNs and printers are available now. Files will appear on your first drive.';
   $('#link-invite').textContent = link.hasInvite ? 'Included. Connecting replaces any saved invite for this server on this drive.' : 'None. Any saved invite will be kept.';
   $('#link-expires').textContent = new Date(link.expiresAt).toLocaleTimeString();
   $('#link-error').textContent = '';
@@ -519,7 +536,8 @@ for (const connect of document.querySelectorAll('.network-connect form')) connec
     render(await api('/servers', 'POST', {uri:form.elements.uri.value.trim(), mountPoint:null}));
     form.reset();
     form.closest('details').open = false;
-    toast(form.id === 'printer-connect-form' ? 'Server saved. Checking for printers…' : 'Server saved. Checking for network services…');
+    toast(form.id === 'printer-connect-form' ? 'Server saved. Checking for printers…' :
+      form.id === 'vpn-connect-form' ? 'Server saved. Checking for VPNs…' : 'Server saved. Checking for network services…');
   });
 });
 async function pollState() {

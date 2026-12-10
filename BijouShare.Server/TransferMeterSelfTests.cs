@@ -14,6 +14,8 @@ internal static class TransferMeterSelfTests
         check(meter.Snapshot().Samples.All(s => s == default) && meter.Totals() == new TransferSample(35, 47),
             "Transfer counters include current activity while graph rates use completed seconds");
         second++;
+        check(meter.SnapshotAt(second, compactIdle: true).Samples.SequenceEqual(meter.Snapshot().Samples),
+            "Active device charts retain all sixty points in compact mode");
         check(meter.Snapshot().Samples[^1] == new TransferSample(5, 7), "The newest transfer sample contains one second of reads and writes");
         second += 59;
         meter.AddWrite(12);
@@ -21,6 +23,8 @@ internal static class TransferMeterSelfTests
         check(oldest.Length == 60 && oldest[0] == new TransferSample(5, 7) && oldest.Skip(1).All(s => s == default),
             "A full minute of transfer history is retained while the next second fills");
         second += 3600;
+        check(meter.SnapshotAt(second, compactIdle: true) is { Samples.Length: 0, ReadBytes: 35, WriteBytes: 59 },
+            "Idle device charts omit empty samples without losing totals");
         check(meter.Snapshot().Samples.All(s => s == default) && meter.Totals() == new TransferSample(35, 59),
             "Idle or sleeping devices lose stale graph samples and keep cumulative totals");
         Parallel.For(0, 4096, _ => { meter.AddRead(2); meter.AddWrite(3); });

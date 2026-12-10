@@ -33,6 +33,7 @@ foreach ($role in 'Server','Client') {
     $payload = Join-Path $payloads $role
     $project = Join-Path $root $name "$name.csproj"
     & dotnet publish $project -c Release -r win-x64 --self-contained true --artifacts-path (Join-Path $run 'dotnet') -o $payload
+    if ($role -eq 'Client') { & (Join-Path $PSScriptRoot 'Get-Wintun.ps1') -Destination $payload }
     $assembly = Get-Item -LiteralPath (Join-Path $payload "$name.dll")
     if ($assembly.VersionInfo.ProductVersion.Split('+')[0] -cne $version) { throw "$name is out of sync with version $version." }
     if ($role -eq 'Server') {

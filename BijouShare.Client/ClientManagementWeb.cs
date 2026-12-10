@@ -17,11 +17,16 @@ public static class ClientManagementWeb
     public sealed record ServerRemoval(string Host, int Port, string? MountPoint = null);
     public sealed record NetworkServiceUpdate(string ServerId, Guid ShareId, bool? Enabled, int? LocalPort);
     public sealed record PrinterUpdate(string ServerId, Guid ShareId, string Action, PrinterResolution? Resolution = null);
+    public sealed record VpnUpdate(string ServerId, Guid ShareId, bool? Join, string? Subnet, string? ViewId = null, string? Token = null);
+    public sealed record VpnView(string? ViewId, string? Token = null);
+    public sealed record VpnTarget(string? ViewId, string ServerId, Guid ShareId, string? Subnet);
 
     public static void AddServices(IServiceCollection services)
     {
         services.AddSingleton<ClientDriveState>();
         services.AddSingleton<ClientManagement>();
+        services.AddSingleton<ClientVpns>();
+        services.AddHostedService(provider => provider.GetRequiredService<ClientVpns>());
         services.AddSingleton<ClientPrinters>();
         services.AddHostedService(provider => provider.GetRequiredService<ClientPrinters>());
         services.AddSingleton<NetworkServices>();
@@ -106,6 +111,78 @@ public static class ClientManagementWeb
                 return Task.CompletedTask;
             }, management));
         app.MapGet("/api/transfers", (TransferMeter transfers) => Results.Ok(transfers.Snapshot()));
+        app.MapGet("/api/vpns", (NetworkServices discovery, ClientVpns vpns) =>
+        {
+            discovery.RequestCatalog();
+            return Results.Ok(vpns.Snapshot());
+        });
+        // The owner bearer and antiforgery token have already been validated.
+        // Bind each stream to the specific console session that opened it.
+        static string Session(HttpContext context) => context.Request.Headers["X-CSRF-TOKEN"].ToString();
+        static IResult Gone() => Results.Json(new { error = "Return to VPNs to refresh this page." }, statusCode: 410);
+        app.MapPost("/api/vpns/view", async (HttpContext context, ClientVpns vpns, IHostApplicationLifetime lifetime) =>
+        {
+            var session = Session(context);
+            using var done = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, lifetime.ApplicationStopping);
+            var viewId = vpns.OpenView(session, done.Token);
+            if (viewId == null)
+            {
+                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await context.Response.WriteAsJsonAsync(new { error = "Close an unused VPN page and try again." });
+                return;
+            }
+            try
+            {
+                context.Response.ContentType = "application/x-ndjson";
+                await context.Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(new { viewId }) + "\n", done.Token);
+                await context.Response.Body.FlushAsync(done.Token);
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+                while (await timer.WaitForNextTickAsync(done.Token) && vpns.ViewActive(session, viewId))
+                {
+                    // Writing detects dead connections. Only a browser heartbeat extends the lease.
+                    await context.Response.WriteAsync("\n", done.Token);
+                    await context.Response.Body.FlushAsync(done.Token);
+                }
+            }
+            catch (OperationCanceledException) when (done.IsCancellationRequested) { }
+            catch (IOException) { /* Browser closed the stream. */ }
+            finally { vpns.CloseView(session, viewId); }
+        });
+        app.MapPost("/api/vpns/heartbeat", (HttpContext context, VpnView page, ClientVpns vpns) =>
+            vpns.ViewActive(Session(context), page.ViewId, heartbeat: true) ? Results.NoContent() : Gone());
+        app.MapPost("/api/vpns/close-view", (HttpContext context, VpnView page, ClientVpns vpns) =>
+        {
+            vpns.CloseView(Session(context), page.ViewId);
+            return Results.NoContent();
+        });
+        app.MapPost("/api/vpns/token", (HttpContext context, VpnTarget target, ClientVpns vpns) =>
+        {
+            try
+            {
+                var token = vpns.IssueButton(Session(context), target.ViewId, target.ServerId, target.ShareId, target.Subnet);
+                return token == null ? Gone() : Results.Ok(new { token });
+            }
+            catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        });
+        app.MapPost("/api/vpns/revoke-token", (HttpContext context, VpnView page, ClientVpns vpns) =>
+        {
+            vpns.RevokeButton(Session(context), page.ViewId, page.Token);
+            return Results.NoContent();
+        });
+        app.MapPost("/api/vpns", async (HttpContext context, VpnUpdate update, ClientVpns vpns) =>
+        {
+            try
+            {
+                if (update.Join == true) vpns.Join(Session(context), update.ViewId, update.Token, update.ServerId, update.ShareId, update.Subnet);
+                else if (update.Join == false) await vpns.LeaveAsync(update.ServerId, update.ShareId);
+                else throw new ArgumentException("Choose Join or Leave.");
+                return Results.Ok(vpns.Snapshot());
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or
+                InvalidOperationException or UnauthorizedAccessException or System.Security.SecurityException or
+                System.Security.Cryptography.CryptographicException)
+            { return Results.BadRequest(new { error = ex.Message }); }
+        });
         app.MapGet("/api/printers", (NetworkServices discovery, ClientPrinters printers) =>
         {
             discovery.RequestCatalog();

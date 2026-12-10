@@ -19,11 +19,11 @@ public static class AdminApi
     public sealed record InviteCreation(string Name, Guid[] GroupIds, int? MaxUses, DateTimeOffset? ExpiresUtc);
     private sealed record ShareSummary(Guid Id, string Name, string? LocalPath, bool Enabled, bool IsAggregate,
         string Kind = "filesystem", string? Host = null, int? Port = null, NetworkServiceProtocol? Protocol = null,
-        string? QueueName = null);
+        string? QueueName = null, string? Subnet = null);
     public sealed record PermissionRuleUpdate(Guid Id, Guid GroupId, Guid ShareId, string Path,
         Permission Allow, Permission Deny, bool Inherit, AccessScope[]? AdditionalScopes = null,
         NetworkServiceAccess? NetworkAllow = null, NetworkServiceAccess? NetworkDeny = null,
-        bool? PrintAllow = null, bool? PrintDeny = null);
+        bool? PrintAllow = null, bool? PrintDeny = null, VpnPortRule[]? VpnRules = null);
     public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword);
     public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(System.Security.Cryptography.SHA3_256.HashData(admin.Hash));
     public static void MapAdminApi(this WebApplication app)
@@ -118,7 +118,11 @@ public static class AdminApi
             }
         });
         api.MapGet("/crypto-sessions", (StateStore store) => Results.Ok(store.Sessions.Snapshot()));
-        api.MapGet("/transfers", (StateStore store, ServerTransfers transfers) => Results.Ok(transfers.Snapshot(store)));
+        api.MapGet("/transfers", (StateStore store, ServerTransfers transfers, FileServer server) =>
+        {
+            var traffic = transfers.Snapshot(store);
+            return Results.Ok(new { traffic.Aggregate, traffic.Devices, vpns = server.VpnOverview() });
+        });
         api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context) => store.Read(s => Results.Ok(new
         {
             s.ServerName,
@@ -149,6 +153,8 @@ public static class AdminApi
                     "network", share.Host, share.Port, share.Protocol)))
                 .Concat(s.Printers.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
                     "printer", QueueName: share.QueueName)))
+                .Concat(s.Vpns.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
+                    "vpn", Subnet: share.Subnet)))
                 .Prepend(new(StateStore.AllSharesId, StateStore.AllSharesName, null, true, true, "all")),
             s.Rules,
             devices = s.Devices.Select(d => new
@@ -251,6 +257,14 @@ public static class AdminApi
                 Upsert(s.NetworkServices, service, x => x.Id == id);
                 return true;
             })));
+        api.MapPut("/vpns/{id:guid}", (Guid id, VpnShare vpn, StateStore store, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "VpnShare", vpn.Name, () => store.Update(s =>
+            {
+                if (id != vpn.Id)
+                    throw new ArgumentException("ID mismatch.");
+                Upsert(s.Vpns, vpn, x => x.Id == id);
+                return true;
+            })));
         api.MapGet("/printer-queues", () =>
         {
             try { return Results.Ok(InstalledPrinterQueues()); }
@@ -281,6 +295,7 @@ public static class AdminApi
                 s.Shares.RemoveAll(x => x.Id == id);
                 s.NetworkServices.RemoveAll(x => x.Id == id);
                 s.Printers.RemoveAll(x => x.Id == id);
+                s.Vpns.RemoveAll(x => x.Id == id);
                 s.Rules.RemoveAll(x => x.ShareId == id);
                 return true;
             })));
@@ -293,6 +308,9 @@ public static class AdminApi
                 if (rule.AdditionalScopes is null && existing is { AdditionalScopes.Length: > 0 } &&
                     (existing.GroupId != rule.GroupId || existing.ShareId != rule.ShareId))
                     throw new ArgumentException("Include the additional permission paths when moving this rule to another group or share.");
+                if (rule.VpnRules is null && existing is { VpnRules.Length: > 0 } &&
+                    (existing.GroupId != rule.GroupId || existing.ShareId != rule.ShareId))
+                    throw new ArgumentException("Include VPN permissions when moving this rule to another group or share.");
                 var scopes = rule.AdditionalScopes ?? existing?.AdditionalScopes ?? [];
                 var updated = new AccessRule(id, rule.GroupId, rule.ShareId, StateStore.CanonicalRulePath(s, rule.ShareId, rule.Path),
                     rule.Allow, rule.Deny, rule.Inherit)
@@ -301,6 +319,7 @@ public static class AdminApi
                     NetworkDeny = rule.NetworkDeny ?? (existing?.ShareId == rule.ShareId ? existing.NetworkDeny : NetworkServiceAccess.None),
                     PrintAllow = rule.PrintAllow ?? (existing?.ShareId == rule.ShareId && existing.PrintAllow),
                     PrintDeny = rule.PrintDeny ?? (existing?.ShareId == rule.ShareId && existing.PrintDeny),
+                    VpnRules = rule.VpnRules ?? existing?.VpnRules ?? [],
                     AdditionalScopes = scopes.Select(scope =>
                     {
                         ArgumentNullException.ThrowIfNull(scope);

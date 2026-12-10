@@ -22,13 +22,53 @@ internal sealed class NetworkServiceListener
     private readonly HashSet<Task> peers = [];
     private readonly Dictionary<IPEndPoint, UdpPeer> datagrams = [];
     private int started, stopped, access;
+    private int recovering;
+    private long resumed, dropped;
+    internal int Recovering => Volatile.Read(ref recovering);
+    internal long Resumed => Interlocked.Read(ref resumed);
+    internal long Dropped => Interlocked.Read(ref dropped);
+    internal bool CanForward => !token.IsCancellationRequested && Grant != NetworkServiceAccess.None;
+    internal int PeerCount { get { lock (gate) return peers.Count; } }
     internal Task Completion { get; private set; } = Task.CompletedTask;
+
+    internal sealed class DatagramQueue : IDisposable
+    {
+        // Buffer ordinary media bursts during authentication or rekeying. Both
+        // caps matter: a datagram may be empty or nearly 64 KiB.
+        internal const int MaxPackets = 512, MaxBytes = 1 << 20;
+        private readonly Channel<RelayRecord> channel = Channel.CreateBounded<RelayRecord>(new BoundedChannelOptions(MaxPackets)
+        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+        private int bytes;
+
+        // Exactly one writer. Never stall every local sender behind a slow peer.
+        internal bool TryWrite(ReadOnlySpan<byte> data)
+        {
+            if (data.Length > MaxBytes - Volatile.Read(ref bytes) || channel.Reader.Count >= MaxPackets) return false;
+            var frame = RelayRecord.CopyDatagram(data);
+            Interlocked.Add(ref bytes, data.Length);
+            if (channel.Writer.TryWrite(frame)) return true;
+            frame.Dispose();
+            Interlocked.Add(ref bytes, -data.Length);
+            return false;
+        }
+
+        internal async ValueTask<RelayRecord> ReadAsync(CancellationToken cancellation)
+        {
+            var packet = await channel.Reader.ReadAsync(cancellation);
+            Interlocked.Add(ref bytes, -packet.Data.Length);
+            return packet;
+        }
+
+        public void Dispose()
+        {
+            channel.Writer.TryComplete();
+            while (channel.Reader.TryRead(out var packet)) packet.Dispose();
+        }
+    }
 
     private sealed class UdpPeer
     {
-        // Datagram fan-in is bounded while the relay authenticates or the target is slow.
-        internal readonly Channel<byte[]> Queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
-        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropWrite });
+        internal readonly DatagramQueue Queue = new();
         internal readonly CancellationTokenSource Idle = new(TimeSpan.FromMinutes(2));
         internal void Touch() => Idle.CancelAfter(TimeSpan.FromMinutes(2));
     }
@@ -74,6 +114,7 @@ internal sealed class NetworkServiceListener
             try
             {
                 socket.ExclusiveAddressUse = true;
+                if (protocol == ProtocolType.Udp) socket.ReceiveBufferSize = DatagramQueue.MaxBytes;
                 socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
                 if (protocol == ProtocolType.Tcp) socket.Listen(32);
                 return socket;
@@ -163,7 +204,12 @@ internal sealed class NetworkServiceListener
                 using (local)
                 {
                     local.NoDelay = true;
-                    try { await WithRelayAsync(NetworkServiceProtocol.Tcp, (remote, access, stop) => TcpAsync(local, remote, access, stop), token); }
+                    try
+                    {
+                        await WithRelayAsync(NetworkServiceProtocol.Tcp,
+                            access => new RelayChannel(local, NetworkServiceProtocol.Tcp, access, server: false),
+                            (remote, access, stop) => TcpAsync(local, remote, access, stop), token);
+                    }
                     catch
                     {
                         // A truncated stream must not look like an authenticated EOF.
@@ -192,26 +238,130 @@ internal sealed class NetworkServiceListener
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private async Task WithRelayAsync(NetworkServiceProtocol protocol, Func<SecureTransport, NetworkServiceAccess, CancellationToken, Task> pump,
-        CancellationToken stop)
+    private sealed record RelayLink(TcpClient Socket, SecureTransport Transport, RpcResponse Reply) : IDisposable
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(settings.RequestTimeoutSeconds));
-        var connected = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, timeout.Token), timeout.Token);
-        using var socket = connected.Socket;
-        using var remote = connected.Transport;
-        if (!remote.SupportsNetworkServices) throw new RemoteException("Unsupported");
-        await remote.SendAsync(new RpcRequest { Operation = "OpenNetworkService", RequestId = 1, Handle = service.Id, NetworkProtocol = protocol }, timeout.Token);
-        var reply = await remote.ReceiveAsync<RpcResponse>(timeout.Token);
-        if (reply.Error != null) throw new RemoteException(reply.Error);
-        if (reply.RequestId != 1 || reply.NetworkAccess is not (NetworkServiceAccess.Send or NetworkServiceAccess.Receive or NetworkServiceAccess.Both))
-            throw new InvalidDataException("Invalid network service acknowledgement.");
-        // An old discovery response can only narrow the server's latest grant.
-        var access = reply.NetworkAccess & Grant;
-        if (access == NetworkServiceAccess.None) throw new UnauthorizedAccessException();
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop, remote.Retired);
-        await pump(remote, access, lifetime.Token);
+        public void Dispose()
+        {
+            Transport.Dispose();
+            Socket.Dispose();
+        }
     }
+
+    private async Task WithRelayAsync(NetworkServiceProtocol protocol, Func<NetworkServiceAccess, RelayChannel> createChannel,
+        Func<SecureTransport, NetworkServiceAccess, CancellationToken, Task> legacyPump, CancellationToken stop)
+    {
+        // The app socket and delivery offsets survive a crypto generation. An
+        // open without a ticket is never retried after it could reach the target.
+        RelayChannel? channel = null;
+        var ticket = Guid.Empty;
+        var granted = NetworkServiceAccess.None;
+        try
+        {
+            while (true)
+            {
+                using var link = await OpenRelayAsync(protocol, ticket, channel?.Received ?? 0, stop);
+                if (channel == null)
+                {
+                    granted = link.Reply.NetworkAccess;
+                    var effective = granted & Grant;
+                    if (effective == NetworkServiceAccess.None) throw new UnauthorizedAccessException();
+                    if (!link.Transport.SupportsRelayResume)
+                    {
+                        using var legacy = CancellationTokenSource.CreateLinkedTokenSource(stop, link.Transport.Retired);
+                        await legacyPump(link.Transport, effective, legacy.Token);
+                        return;
+                    }
+                    ticket = link.Reply.RelayTicket;
+                    channel = createChannel(effective);
+                }
+                else
+                {
+                    if (link.Reply.NetworkAccess != granted) throw new UnauthorizedAccessException();
+                    channel.Acknowledge(link.Reply.RelayReceived);
+                    Interlocked.Increment(ref resumed);
+                }
+                if (await channel.PumpAsync(link.Transport, stop)) return;
+                stop.ThrowIfCancellationRequested();
+            }
+        }
+        finally { channel?.Dispose(); }
+    }
+
+    private async Task<RelayLink> OpenRelayAsync(NetworkServiceProtocol protocol, Guid ticket, long received, CancellationToken stop)
+    {
+        if (ticket == Guid.Empty) return await ConnectRelayAsync(protocol, ticket, received, stop);
+        Interlocked.Increment(ref recovering);
+        try { return await ConnectRelayAsync(protocol, ticket, received, stop); }
+        finally { Interlocked.Decrement(ref recovering); }
+    }
+
+    private async Task<RelayLink> ConnectRelayAsync(NetworkServiceProtocol protocol, Guid ticket, long received, CancellationToken stop)
+    {
+        bool resume = ticket != Guid.Empty;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(resume ? 9 : settings.RequestTimeoutSeconds));
+        int delayMs = 75;
+        int retries = 0;
+        while (true)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            if (resume) attempt.CancelAfter(TimeSpan.FromSeconds(3));
+            bool requested = false;
+            try
+            {
+                var cancel = attempt.Token;
+                var (socket, remote) = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, cancel), cancel);
+                try
+                {
+                    if (!remote.SupportsNetworkServices || resume && !remote.SupportsRelayResume)
+                        throw new RemoteException("Unsupported");
+                    var version = remote.SupportsRelayResume ? RelayChannel.Version : 0;
+                    requested = true;
+                    await remote.SendAsync(new RpcRequest
+                    {
+                        Operation = "OpenNetworkService", RequestId = 1, Handle = service.Id, NetworkProtocol = protocol,
+                        RelayVersion = version, RelayTicket = ticket, RelayReceived = received
+                    }, cancel);
+                    var reply = await remote.ReceiveAsync<RpcResponse>(cancel);
+                    if (reply.Error != null) throw new RemoteException(reply.Error);
+                    ValidateOpenReply(reply, version, ticket);
+                    return new(socket, remote, reply);
+                }
+                catch
+                {
+                    remote.Dispose();
+                    socket.Dispose();
+                    throw;
+                }
+            }
+            catch (Exception ex) when (!deadline.IsCancellationRequested && IsTransient(ex) &&
+                (resume || !requested && retries < 2))
+            {
+                // Several cameras may renew together. Stagger retries so they
+                // don't keep competing for the same pending handshake slots.
+                retries++;
+                await Task.Delay(Random.Shared.Next(delayMs, delayMs * 2), deadline.Token);
+                delayMs = Math.Min(delayMs * 2, 1000);
+            }
+        }
+    }
+
+    internal static void ValidateOpenReply(RpcResponse reply, int version, Guid ticket)
+    {
+        if (reply.RequestId != 1 ||
+            reply.NetworkAccess is not (NetworkServiceAccess.Send or NetworkServiceAccess.Receive or NetworkServiceAccess.Both) ||
+            reply.RelayVersion != version || (reply.RelayTicket != Guid.Empty) != (version != 0) ||
+            reply.RelayReceived < 0 || (ticket == Guid.Empty ? reply.RelayReceived != 0 : reply.RelayTicket != ticket))
+            throw new InvalidDataException("Invalid network service acknowledgement.");
+    }
+
+    internal static bool IsTransient(Exception error) => error switch
+    {
+        RemoteException remote => remote.Code is "Disconnected" or "Timeout" or "GenerationChanged" or "ServerBusy" or "NetworkServiceBusy",
+        InvalidDataException => false,
+        IOException or SocketException or OperationCanceledException or ObjectDisposedException => true,
+        _ => false
+    };
 
     private async Task<SecureTransport> ConnectAsync(TcpClient socket, CancellationToken stop)
     {
@@ -257,10 +407,11 @@ internal sealed class NetworkServiceListener
     private async Task AcceptUdpAsync()
     {
         var buffer = new byte[RelayFrame.MaxDatagramPayload];
+        var any = new IPEndPoint(IPAddress.Any, 0);
         while (!token.IsCancellationRequested)
         {
             SocketReceiveFromResult packet;
-            try { packet = await udp!.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), token); }
+            try { packet = await udp!.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, any, token); }
             // Windows can report a late ICMP error from a local receiver that has already closed.
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset && !token.IsCancellationRequested) { continue; }
             var source = (IPEndPoint)packet.RemoteEndPoint;
@@ -274,8 +425,8 @@ internal sealed class NetworkServiceListener
                     Track(() => ServeUdpAsync(source, peer));
                 }
                 peer.Touch();
-                if (Grant.HasFlag(NetworkServiceAccess.Send))
-                    peer.Queue.Writer.TryWrite(buffer.AsSpan(0, packet.ReceivedBytes).ToArray());
+                if (Grant.HasFlag(NetworkServiceAccess.Send) && !peer.Queue.TryWrite(buffer.AsSpan(0, packet.ReceivedBytes)))
+                    Interlocked.Increment(ref dropped);
             }
         }
     }
@@ -285,14 +436,26 @@ internal sealed class NetworkServiceListener
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, peer.Idle.Token);
-            await WithRelayAsync(NetworkServiceProtocol.Udp, async (remote, access, stop) =>
+            async ValueTask DeliverAsync(ReadOnlyMemory<byte> data, CancellationToken cancellation)
+            {
+                if (data.Length > RelayFrame.MaxDatagramPayload || !IPAddress.IsLoopback(source.Address))
+                    throw new InvalidDataException("Unexpected UDP relay payload.");
+                if (await udp!.SendToAsync(data, SocketFlags.None, source, cancellation) != data.Length)
+                    throw new IOException("Incomplete local UDP datagram.");
+                peer.Touch();
+            }
+            await WithRelayAsync(NetworkServiceProtocol.Udp,
+                access => new RelayChannel(peer.Queue.ReadAsync, DeliverAsync, access), async (remote, access, stop) =>
             {
                 using var both = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 async Task Outgoing()
                 {
-                    await foreach (var bytes in peer.Queue.Reader.ReadAllAsync(both.Token))
+                    while (true)
+                    {
+                        using var packet = await peer.Queue.ReadAsync(both.Token);
                         if (access.HasFlag(NetworkServiceAccess.Send))
-                            await remote.SendAsync(new RelayFrame(bytes), both.Token);
+                            await remote.SendAsync(new RelayFrame(packet.Data.ToArray()), both.Token);
+                    }
                 }
                 async Task Incoming()
                 {
@@ -300,10 +463,8 @@ internal sealed class NetworkServiceListener
                     {
                         var frame = await remote.ReceiveAsync<RelayFrame>(both.Token);
                         if (frame.End) return;
-                        if (!access.HasFlag(NetworkServiceAccess.Receive) || frame.Data.Length > RelayFrame.MaxDatagramPayload || !IPAddress.IsLoopback(source.Address))
-                            throw new UnauthorizedAccessException();
-                        await udp!.SendToAsync(frame.Data.AsMemory(), SocketFlags.None, source, both.Token);
-                        peer.Touch();
+                        if (!access.HasFlag(NetworkServiceAccess.Receive)) throw new UnauthorizedAccessException();
+                        await DeliverAsync(frame.Data, both.Token);
                     }
                 }
                 await DuplexAsync(Outgoing(), Incoming(), both, allowHalfClose: false);
@@ -314,7 +475,7 @@ internal sealed class NetworkServiceListener
             lock (gate)
             {
                 datagrams.Remove(source);
-                peer.Queue.Writer.TryComplete();
+                peer.Queue.Dispose();
                 peer.Idle.Dispose();
             }
         }
