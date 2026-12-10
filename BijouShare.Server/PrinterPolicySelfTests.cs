@@ -41,7 +41,7 @@ internal static class PrinterPolicySelfTests
             catch (UnauthorizedAccessException) { check(true, label); return; }
             check(false, label);
         }
-        check(store.ListPrinters(device).Length == 0, "File and network All grants do not list a printer");
+        check(store.AuthorizedPrinters(device).Length == 0, "File and network All grants do not list a printer");
         Denied(() => store.AuthorizePrinter(device, printer.Id), "A guessed printer ID needs print permission");
         store.Update(s =>
         {
@@ -51,7 +51,7 @@ internal static class PrinterPolicySelfTests
         });
         var future = printer with { Id = Guid.NewGuid(), Name = "New printer", QueueName = "Another fixture printer" };
         Add(future);
-        check(store.AuthorizePrinter(device, future.Id) == future && store.ListPrinters(device).Length == 2,
+        check(store.AuthorizePrinter(device, future.Id) == future && store.AuthorizedPrinters(device).Length == 2,
             "Print permission on All includes future printer shares");
         var deny = new AccessRule(Guid.NewGuid(), group, printer.Id, "", Permission.None, Permission.None, false) { PrintDeny = true };
         store.Update(s =>
@@ -60,10 +60,10 @@ internal static class PrinterPolicySelfTests
             s.Devices[0] = device with { GroupIds = [group, StateStore.AdministratorGroupId] };
             return true;
         });
-        check(store.ListPrinters(device).Single() == new PrinterDescriptor(future.Id, future.Name),
+        check(store.AuthorizedPrinters(device).Single() == future,
             "Explicit printer denies apply to an administrator and hide denied printers from discovery");
         Denied(() => store.AuthorizePrinter(device, printer.Id), "A denied printer cannot receive a job");
-        Denied(() => store.ListPrinters(device with { EnrollmentId = Guid.NewGuid() }), "Old enrollments cannot discover printers");
+        Denied(() => store.AuthorizedPrinters(device with { EnrollmentId = Guid.NewGuid() }), "Old enrollments cannot discover printers");
         reject(() => Add(printer with { Id = StateStore.AllSharesId, Name = "Fake wildcard" }), "A printer cannot replace the built-in All share");
         reject(() => Add(printer with { Id = Guid.NewGuid(), Name = source.Read(s => s.NetworkServices[0].Name) }), "Printer names are unique across share types");
         reject(() => store.Update(s => s.Rules[^1] = deny with { PrintAllow = true }), "Conflicting allow and deny print flags are rejected");
@@ -74,7 +74,7 @@ internal static class PrinterPolicySelfTests
         store.Update(s => s.Printers[1] = future with { Enabled = false });
         Denied(() => store.AuthorizePrinter(device, future.Id), "Disabling a printer revokes access on an existing session");
         store.Update(s => s.Devices[0] = device with { Enabled = false });
-        Denied(() => store.ListPrinters(device), "A blocked enrollment cannot list shared printers");
+        Denied(() => store.AuthorizedPrinters(device), "A blocked enrollment cannot list shared printers");
         old["rules"]![0]!["printAllow"] = true;
         PersistOld();
         reject(() => _ = new StateStore(options), "A legacy wildcard cannot silently acquire print permission during migration");

@@ -66,7 +66,7 @@ try
     if (commandLine.Link is { } activation && commandLine.Command == ClientCommand.Run &&
         await ClientActivation.TryForwardAsync(directory, activation.ToStringWithInvite()))
     {
-        Console.WriteLine("Connection link delivered to the running client.");
+        Console.WriteLine("Review the connection link in the running client console.");
         return 0;
     }
     var desktopLaunch = commandLine.Command is ClientCommand.Run or ClientCommand.OpenManagement &&
@@ -187,7 +187,7 @@ try
             catch (RemoteException ex) when (EnrollmentMessage(ex.Code) is { } message)
             {
                 Console.WriteLine($"{endpoint.Name}: {message}");
-                return (Status: ex.Code == "PendingApproval" ? 2 : 3, Count: 0);
+                return (Status: ex.Code is "PendingApproval" or "EnrollmentReplaced" ? 2 : 3, Count: 0);
             }
             catch (Exception ex) when (ex is IOException or CryptographicException or InvalidOperationException)
             {
@@ -210,7 +210,7 @@ try
 catch (RemoteException ex) when (EnrollmentMessage(ex.Code) is { } message)
 {
     Console.WriteLine(message);
-    return ex.Code == "PendingApproval" ? 2 : 3;
+    return ex.Code is "PendingApproval" or "EnrollmentReplaced" ? 2 : 3;
 }
 catch (Exception ex) when (!args.Contains("--self-test") && ex is IOException or InvalidDataException or OperationCanceledException or UnauthorizedAccessException or
     ArgumentException or InvalidOperationException or CryptographicException or System.Text.Json.JsonException or PlatformNotSupportedException or Win32Exception or System.Security.SecurityException)
@@ -239,6 +239,7 @@ static string? EnrollmentMessage(string code) => code switch
 {
     "InviteRequired" => "This server is invite only. Ask its administrator for a valid invite link.",
     "PendingApproval" => "This device is awaiting administrator approval on the server.",
+    "EnrollmentReplaced" => ClientTray.EnrollmentReplacedNotice,
     "DeviceRejected" or "DeviceBlocked" => "This device was rejected or blocked. An administrator must explicitly approve or enable it.",
     _ => null
 };

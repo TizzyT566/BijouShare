@@ -68,6 +68,8 @@ using System.Reflection;
         $launcherSources += Join-Path $PSScriptRoot 'ExplorerDesktop.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerTrayRegistration.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerInstallAccount.cs'
+        $launcherSources += Join-Path $PSScriptRoot 'ServerConsoleOwner.cs'
+        $launcherSources += Join-Path $PSScriptRoot 'ConsoleOwnerRegistry.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServiceLogon.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerAccountMaintenance.cs'
         $launcherReferences += '/reference:System.ServiceProcess.dll','/reference:System.Drawing.dll','/reference:System.Management.dll'

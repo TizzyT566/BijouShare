@@ -421,7 +421,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             if (Volatile.Read(ref target.Removed) != 0 || Volatile.Read(ref disposed) != 0 || target.VerificationToken.IsCancellationRequested)
                 return;
             target.FailureRevision++;
-            if (error is "Disconnected" or "Timeout")
+            if (error is "Disconnected" or "Timeout" or "ServerBusy")
             {
                 if (target.Status.Connected && target.AuthenticatedIdentity is not null)
                 {
@@ -564,7 +564,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         ReplaceConnection(target);
     }
 
-    private static bool RetiresLease(string? error) => error is "DeviceBlocked" or "DeviceRejected" or "PendingApproval"
+    private static bool RetiresLease(string? error) => error is "DeviceBlocked" or "DeviceRejected" or "PendingApproval" or "EnrollmentReplaced"
         or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or "ServerLinkRequired" or "ServerIdentityChanged"
         or "AuthenticationFailed" or "ServerUpgradeRequired";
 
@@ -643,7 +643,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             // Only a fresh successful probe may restore an offline root folder.
             return result;
         }
-        catch (RemoteException ex) when (ex.Code is "Disconnected" or "DeviceBlocked" or "DeviceRejected" or "PendingApproval" or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or "HybridUnavailable" or "ServerLinkRequired")
+        catch (RemoteException ex) when (ex.Code is "Disconnected" or "ServerBusy" or "DeviceBlocked" or "DeviceRejected" or "PendingApproval" or "EnrollmentReplaced" or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or "HybridUnavailable" or "ServerLinkRequired")
         {
             MarkUnavailable(target, ex.Code);
             throw;

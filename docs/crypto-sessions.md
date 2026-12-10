@@ -1,5 +1,7 @@
 # BijouShare v7 implementation record
 
+For a client implementation, start with the [client protocol and security guide](client-protocol.md). This record covers the design decisions, verification and benchmarks behind v7.
+
 ## Analysis and plan (phases 1–2)
 
 Baseline 6d94276. Shared/AuthenticatedClient and Server/FileServer exchange ClientHello, ServerHello and ClientKeyExchange. Shared/Security authenticates the encoded transcript with distinct server and client proofs. The five inputs are persistent and ephemeral P-256 agreements, encapsulations to both persistent ML-KEM keys and an encapsulation to the client's ephemeral ML-KEM key. The public identity remains SHA3-256 of the two persistent public encodings. The old transport had independent 64-bit sequences and four-byte nonce prefixes, but neither age/volume budgets nor a device-wide fence. The 12-byte nonce is also GCM associated data.
@@ -16,7 +18,7 @@ Invariants throughout: no unauthenticated revocation, no downgrade, no old-key g
 
 ## Protocol and ownership (phases 3–6)
 
-**Upgrade both endpoints to 2.3.x when moving from v6.** Versions 2.3.0 and 2.3.1 use the same wire format. There is no v6 fallback. Profiles, device approvals, WAD links, persistent private keys and the server state schema are unchanged. Server restart discards all generations and in-memory file leases.
+**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.7.0 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
 
 ### Authenticated negotiation
 
@@ -61,6 +63,8 @@ Authenticated administrators can GET /api/crypto-sessions to see public device i
 An attacker with a live directional key and the required transport state can read or forge that direction until the cutoff. Recorded ciphertext under stolen keys can remain readable. Fresh five-secret authentication restores confidentiality for subsequent traffic if endpoint access has ended, persistent identity keys remain safe and randomness is sound. Server admission stops immediately on revocation. A separate client process cannot instantly learn of a server fence if an attacker suppresses disconnects and forges responses. Its independent local deadline still applies. Continuous endpoint compromise, compromised persistent keys, denial of service and malicious state written before revocation are outside this recovery guarantee. Revoke and replace compromised persistent identities. No formal post-compromise security claim is made.
 
 A saved listener survives. Individual TCP streams and UDP associations lack acknowledged offsets, replay buffers and application transaction state. TCP interruption requests an abortive close where possible. Only authenticated end markers represent orderly half-closes. No automatic redial or datagram replay occurs. New associations authenticate independently. An otherwise healthy relay can therefore be interrupted around 42 seconds with the default file renewal settings, or sooner if attached mid-generation. In-stream rekeying would still need coordinated cutover, buffering and ordering across concurrent generation changes. This version chooses termination.
+
+From 2.6.0, printer discovery requires both sides to advertise raster version 2. Authorized printers include a verified default and up to 128 supported horizontal and vertical DPI pairs. The first print RPC is `OpenRasterPrintJobV2`. The manifest starts with `BSBGRX02`, followed by the page count, job DPI X and Y, and each page’s width and height as little-endian 32-bit integers. The server validates the DPI pair against the queue, checks the declared byte total against the bounded dimensions, and checks the effective Windows driver DPI again before starting the document. Only top-down BGRX32 bytes in 64 KiB frames (with a final short frame if necessary) and an empty commit marker are accepted. The server constructs all GDI metadata itself. Version 1 raster uploads and old PDF upload operations fail.
 
 Print uploads can retry before commitment. Jobs that cannot fit the byte/frame limits fail explicitly. A write-through committing marker precedes the only message permitting submission. Lost final acknowledgements leave an unknown result for manual inspection, never an automatic reprint. Cancellation after the driver starts cannot guarantee that no paper was produced. Very slow uploads can repeatedly hit the time limit.
 
@@ -122,6 +126,8 @@ No renewal occurred during the short write workload that showed a 12.5% drop. To
 The optimized build ran about 18.6% faster than 2.3.0 for warmed 1 MiB writes. Its three run medians were 358.0, 336.7 and 360.7 MiB/s. The smaller request difference was about 3%. The longer test found a smaller gap between v6 and unoptimized v7 than the original short sample. It does not establish that the generation checks caused the original difference.
 
 The transport encrypts the private binary staging buffer in place and decrypts into the receive buffer. The tag and length prefix remain outside the body. No caller-owned file array is overwritten. Successful encryption replaces plaintext with ciphertext. On failure and on release of authenticated requests, the entire used plaintext span including metadata is wiped before returning the buffer to the pool. Previously a 1 MiB write plus metadata used a 2 MiB pool bucket and cleared the unused tail on both sides. Windows supports equal input/output addresses for [encryption](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptencrypt) and [decryption](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptdecrypt). The protocol tests independently decrypt the records into separate buffers. The server skips unnecessary task joins and request copies while preserving ordering, permission checks, receipts, explicit flushes and all cryptographic budgets.
+
+From 2.4.0, the isolated benchmark allows eight simultaneous handshakes from loopback to preserve its eight-way measurement. The production default remains four per address.
 
 The built-in --benchmark now includes write-warmup, write-steady-1 through write-steady-8 and write-64KiB-chunks. This integrated version changes a byte in each chunk for each pass to detect skipped overwrites. These timings cover encrypted RPC and the backing filesystem. They exclude Dokan, Explorer, a physical network and forced disk flushes. Faster local throughput does not predict the same percentage improvement over a bandwidth-limited or high-latency link.
 

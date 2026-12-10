@@ -13,9 +13,10 @@ public static class ClientManagementWeb
     public sealed record DriveRequest(string MountPoint, string? Name = null);
     public sealed record ElevatedAccessRequest(string MountPoint, bool? Enabled);
     public sealed record ServerRequest(string Uri, string? MountPoint = null);
+    public sealed record PendingLinkRequest(Guid Id);
     public sealed record ServerRemoval(string Host, int Port, string? MountPoint = null);
     public sealed record NetworkServiceUpdate(string ServerId, Guid ShareId, bool? Enabled, int? LocalPort);
-    public sealed record PrinterUpdate(string ServerId, Guid ShareId, string Action);
+    public sealed record PrinterUpdate(string ServerId, Guid ShareId, string Action, PrinterResolution? Resolution = null);
 
     public static void AddServices(IServiceCollection services)
     {
@@ -86,7 +87,24 @@ public static class ClientManagementWeb
             version = typeof(ClientManagementWeb).Assembly.GetName().Version!.ToString(3),
             csrfToken = antiforgery.GetAndStoreTokens(context).RequestToken
         }));
-        app.MapGet("/api/state", (ClientManagement management) => Results.Ok(management.Snapshot()));
+        app.MapGet("/api/state", (ClientManagement management) =>
+        {
+            management.PendingLinks.ConsoleActive();
+            return Results.Ok(management.Snapshot());
+        });
+        app.MapGet("/api/pending-links", (ClientManagement management) => Results.Ok(management.PendingLinks.Snapshot()));
+        app.MapPost("/api/pending-links/confirm", (PendingLinkRequest request, ClientManagement management,
+            NetworkServices discovery, CancellationToken token) => Change(async () =>
+        {
+            await management.ConfirmLinkAsync(request.Id, token);
+            discovery.RequestCatalog();
+        }, management));
+        app.MapPost("/api/pending-links/dismiss", (PendingLinkRequest request, ClientManagement management) =>
+            Change(() =>
+            {
+                management.PendingLinks.Take(request.Id);
+                return Task.CompletedTask;
+            }, management));
         app.MapGet("/api/transfers", (TransferMeter transfers) => Results.Ok(transfers.Snapshot()));
         app.MapGet("/api/printers", (NetworkServices discovery, ClientPrinters printers) =>
         {
@@ -97,7 +115,7 @@ public static class ClientManagementWeb
         {
             try
             {
-                await printers.ChangeAsync(update.ServerId, update.ShareId, update.Action, appLifetime.ApplicationStopping);
+                await printers.ChangeAsync(update.ServerId, update.ShareId, update.Action, appLifetime.ApplicationStopping, update.Resolution);
                 return Results.Ok(printers.Snapshot());
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or

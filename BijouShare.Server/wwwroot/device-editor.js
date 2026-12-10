@@ -16,7 +16,7 @@ const deviceWorkspace = (() => {
   function getDraft(key, device) {
     let draft = drafts.get(key);
     if (!draft) {
-      draft = { fingerprint: fingerprintOf(device), rejected: device.rejected, groups: new Map(), enabled: null, busy: false, error: '', filter: '' };
+      draft = { fingerprint: fingerprintOf(device), firstSeenUtc: device.firstSeenUtc, rejected: device.rejected, groups: new Map(), enabled: null, busy: false, error: '', filter: '' };
       drafts.set(key, draft);
     }
     return draft;
@@ -54,7 +54,8 @@ const deviceWorkspace = (() => {
             ${pending ? '' : `<label class="device-enabled"><input type="checkbox" name="enabled" ${enabled ? 'checked' : ''}>Enabled</label>`}
             <dl><div><dt>Device fingerprint</dt><dd class="mono">${escapeHtml(formattedFingerprint(draft.fingerprint))}</dd></div>
             <div><dt>Device record ID</dt><dd class="mono">${escapeHtml(device.id)}</dd></div>
-            ${pending ? `<div><dt>First request</dt><dd>${timeText(device.firstSeenUtc)}</dd></div><div><dt>Last request</dt><dd>${timeText(device.lastSeenUtc)}</dd></div>` : ''}</dl>
+            ${pending ? `<div><dt>First request</dt><dd>${timeText(device.firstSeenUtc)}</dd></div><div><dt>Last request</dt><dd>${timeText(device.lastSeenUtc)}</dd></div>` : ''}
+            ${pending && !blocked && state.pendingLifetimeMinutes ? `<div><dt>Request expires</dt><dd>${timeText(new Date(Date.parse(device.firstSeenUtc) + state.pendingLifetimeMinutes * 60000).toISOString())}</dd></div>` : ''}</dl>
           </div>
         </div>
         <p class="error" role="alert">${escapeHtml(draft.error)}</p>
@@ -91,7 +92,7 @@ const deviceWorkspace = (() => {
       for (const device of devicesFor(kind)) known.set(keyFor(kind, device), device);
     for (const [key, draft] of drafts) {
       const device = known.get(key);
-      if (device && draft.fingerprint === fingerprintOf(device) && draft.rejected === device.rejected) continue;
+      if (device && draft.fingerprint === fingerprintOf(device) && draft.firstSeenUtc === device.firstSeenUtc && draft.rejected === device.rejected) continue;
       drafts.delete(key);
       if (expanded === key) expanded = null;
     }
@@ -173,7 +174,7 @@ const deviceWorkspace = (() => {
     form.querySelector('fieldset').disabled = true;
     form.querySelector('[role="alert"]').textContent = '';
     try {
-      if (pending) await api(`/pending-devices/${encodeURIComponent(id)}/approve`, 'POST', { groupIds, fingerprint: draft.fingerprint });
+      if (pending) await api(`/pending-devices/${encodeURIComponent(id)}/approve`, 'POST', { groupIds, fingerprint: draft.fingerprint, firstSeenUtc: draft.firstSeenUtc });
       else await api(`/devices/${encodeURIComponent(id)}`, 'PUT', { enabled, groupIds });
     } catch (error) {
       if (drafts.get(key) !== draft) return;

@@ -13,6 +13,10 @@ public sealed class ServerOptions
     public CryptoSessionPolicy Crypto { get; set; } = new();
     internal TimeProvider CryptoClock { get; set; } = TimeProvider.System;
     public int MaxConnections { get; set; } = 128;
+    public int MaxPendingHandshakes { get; set; } = 32;
+    public int MaxPendingHandshakesPerAddress { get; set; } = 4;
+    public int MaxConcurrentHandshakes { get; set; } = 8;
+    public int MaxDeviceRelays { get; set; } = 16;
 }
 
 public sealed record AppGroup(Guid Id, string Name);
@@ -64,7 +68,7 @@ public sealed record Device(Guid Id, string Name, Guid[] GroupIds, string Client
         ClientMlKemPublicKey == authenticated.ClientMlKemPublicKey;
 }
 public sealed record PendingDevice(Guid Id, string Name, string ClientPublicKey, DateTime FirstSeenUtc, DateTime LastSeenUtc,
-    bool Rejected, string PublicIdentity, string ClientMlKemPublicKey);
+    bool Rejected, string PublicIdentity, string ClientMlKemPublicKey, string? SourceKey = null);
 public sealed record AdminCredential(string Name, byte[] Salt, byte[] Hash, string Algorithm = "PBKDF2-HMAC-SHA3-256");
 public sealed class ServerState
 {
@@ -72,6 +76,9 @@ public sealed class ServerState
     public int? FilePort { get; set; }
     public int? WebPort { get; set; }
     public bool InviteOnly { get; set; }
+    public int PendingLifetimeMinutes { get; set; } = 1440;
+    public int MaxPendingPerAddress { get; set; } = 1;
+    public AuditRetention AuditRetention { get; set; } = new(1, "months");
     public string ServerId { get; set; } = "";
     public string ServerName { get; set; } = "";
     public string ServerPublicKey { get; set; } = "";
@@ -115,8 +122,13 @@ public sealed partial class StateStore
     }
     internal CryptoSessionRegistry Sessions { get; }
 
-    public StateStore(ServerOptions options)
+    private readonly TimeProvider enrollmentClock;
+    private DateTime EnrollmentNow => enrollmentClock.GetUtcNow().UtcDateTime;
+
+    public StateStore(ServerOptions options) : this(options, TimeProvider.System) { }
+    internal StateStore(ServerOptions options, TimeProvider enrollmentClock)
     {
+        this.enrollmentClock = enrollmentClock;
         Sessions = new(options.CryptoClock);
         if (string.IsNullOrWhiteSpace(options.DataDirectory) || !System.IO.Path.IsPathFullyQualified(options.DataDirectory))
             throw new ArgumentException("The server data directory must be an absolute path.");
@@ -142,7 +154,7 @@ public sealed partial class StateStore
             state.SchemaVersion = 9;
         }
         Validate(state, validatePrivateKeys: true);
-        if (upgraded)
+        if (RemoveExpired(state, EnrollmentNow) > 0 || upgraded)
             PrivateStorage.AtomicWrite(path, Wire.Encode(state));
         if (state.FilePort is { } filePort)
             options.Port = filePort;
@@ -202,6 +214,8 @@ public sealed partial class StateStore
         {
             // Mutate a copy: validation/disk failures cannot partially change live authorization.
             var copy = Wire.Decode<ServerState>(Wire.Encode(state));
+            // Enforce the deadline before any mutation, including approval and policy changes.
+            RemoveExpired(copy, EnrollmentNow);
             var result = update(copy);
             Validate(copy);
             ArchiveReadGuard.WaitUntil(Volatile.Read(ref archiveReadDeadline));
@@ -276,7 +290,7 @@ public sealed partial class StateStore
     public Device? FindRegisteredDevice(Guid deviceId) => Read(s => s.Devices.SingleOrDefault(x => x.Id == deviceId));
     public Device? FindRegisteredDevice(string fullIdentity) => Read(s => s.Devices.SingleOrDefault(x =>
         x.PublicIdentity == fullIdentity));
-    public PendingDevice? FindPendingDevice(string fullIdentity) => Read(s => s.PendingDevices.SingleOrDefault(x =>
+    public PendingDevice? FindPendingDevice(string fullIdentity) => Read(s => ActiveRequests(s).SingleOrDefault(x =>
         x.PublicIdentity == fullIdentity));
     public Device Identity(Guid deviceId) => Read(s => s.Devices.SingleOrDefault(x => x.Id == deviceId && x.Enabled)
         ?? throw new UnauthorizedAccessException());
@@ -367,47 +381,150 @@ public sealed partial class StateStore
         }
         return allow & ~deny;
     });
-    public PendingDevice? FindPendingDevice(Guid deviceId) => Read(s => s.PendingDevices.SingleOrDefault(x => x.Id == deviceId));
+    public PendingDevice? FindPendingDevice(Guid deviceId) => Read(s => ActiveRequests(s).SingleOrDefault(x => x.Id == deviceId));
+
+    // A retry or a rename never extends a request's original lifetime. Explicit blocks have no deadline.
+    internal IEnumerable<PendingDevice> ActiveRequests(ServerState s)
+    {
+        var now = EnrollmentNow;
+        var lifetime = TimeSpan.FromMinutes(s.PendingLifetimeMinutes);
+        return s.PendingDevices.Where(d => d.Rejected || now - d.FirstSeenUtc < lifetime);
+    }
+
+    private static int RemoveExpired(ServerState s, DateTime now)
+    {
+        var lifetime = TimeSpan.FromMinutes(s.PendingLifetimeMinutes);
+        return s.PendingDevices.RemoveAll(d => !d.Rejected && now - d.FirstSeenUtc >= lifetime);
+    }
+
+    // Remember only recent replacements in memory, so automatic reconnects don't immediately
+    // displace the new request. This is never a permanent block and never affects valid invites.
+    private readonly Dictionary<string, List<(string Digest, DateTime FirstSeen)>> replaced = new(StringComparer.Ordinal);
+    private void RememberReplacement(PendingDevice old)
+    {
+        if (!replaced.TryGetValue(old.SourceKey!, out var recent))
+            replaced.Add(old.SourceKey!, recent = []);
+        recent.Add((old.PublicIdentity, old.FirstSeenUtc));
+        if (recent.Count > Math.Max(32, state.MaxPendingPerAddress))
+            recent.RemoveAt(0);
+    }
+
+    internal void ExpirePendingEnrollments()
+    {
+        gate.EnterWriteLock();
+        try
+        {
+            var now = EnrollmentNow;
+            var lifetime = TimeSpan.FromMinutes(state.PendingLifetimeMinutes);
+            foreach (var (source, recent) in replaced)
+            {
+                recent.RemoveAll(d => now - d.FirstSeen >= lifetime);
+                if (recent.Count == 0)
+                    replaced.Remove(source);
+            }
+            if (state.PendingDevices.Any(d => !d.Rejected && now - d.FirstSeenUtc >= lifetime))
+                Update(_ => true); // Update prunes the copy before committing it atomically.
+        }
+        finally { gate.ExitWriteLock(); }
+    }
+
+    private static void ValidateEnrollmentPolicy(int pendingLifetimeMinutes, int maxPendingPerAddress)
+    {
+        if (pendingLifetimeMinutes is < 1 or > 525600)
+            throw new ArgumentException("Pending enrollment lifetime must be between 1 and 525600 minutes.");
+        if (maxPendingPerAddress < 1)
+            throw new ArgumentException("Allow at least one pending enrollment per address.");
+    }
+
+    public int SetEnrollmentPolicy(bool inviteOnly, int pendingLifetimeMinutes, int maxPendingPerAddress)
+    {
+        ValidateEnrollmentPolicy(pendingLifetimeMinutes, maxPendingPerAddress);
+        gate.EnterWriteLock();
+        try
+        {
+            var evicted = Update(s =>
+            {
+                s.InviteOnly = inviteOnly;
+                s.PendingLifetimeMinutes = pendingLifetimeMinutes;
+                s.MaxPendingPerAddress = maxPendingPerAddress;
+                RemoveExpired(s, EnrollmentNow);
+                var excess = s.PendingDevices.Where(d => !d.Rejected && d.SourceKey is not null)
+                    .GroupBy(d => d.SourceKey).Where(group => group.Count() > maxPendingPerAddress)
+                    .SelectMany(group => group.OrderBy(d => d.FirstSeenUtc).SkipLast(maxPendingPerAddress)).ToArray();
+                var ids = excess.Select(d => d.Id).ToHashSet();
+                s.PendingDevices.RemoveAll(d => ids.Contains(d.Id));
+                return excess;
+            });
+            foreach (var old in evicted)
+                RememberReplacement(old);
+            return evicted.Length;
+        }
+        finally { gate.ExitWriteLock(); }
+    }
 
     // The handshake proves possession of both supplied identity private keys before this call.
-    public bool QueueRegistration(EnrollmentRequest request)
+    public bool QueueRegistration(EnrollmentRequest request, string sourceKey, Action<int>? onEviction = null)
     {
+        if (!SourceAddress.IsCanonical(sourceKey))
+            throw new ArgumentException("A canonical connection address is required.");
         var binding = ValidateRegistration(request);
+        PendingDevice? evicted;
         gate.EnterWriteLock();
         try
         {
             EnsureIdentityAvailable(state, binding);
             if (state.Devices.Any(device => device.PublicIdentity == binding.Digest))
                 return true;
-            var pending = state.PendingDevices.SingleOrDefault(device => device.ClientPublicKey == binding.Ecdh);
+            var pending = FindPendingDevice(binding.Digest);
             if (pending is { Rejected: true })
                 throw new UnauthorizedAccessException("Device registration was rejected by an administrator.");
             if (state.InviteOnly)
                 throw new RemoteException("InviteRequired");
-            var now = DateTime.UtcNow;
-            if (pending is not null && pending.Name == request.DeviceName && now - pending.LastSeenUtc < TimeSpan.FromMinutes(5))
+            var now = EnrollmentNow;
+            if (pending is not null && pending.SourceKey == sourceKey && pending.Name == request.DeviceName &&
+                now - pending.LastSeenUtc < TimeSpan.FromMinutes(5))
                 return false;
-            if (pending is null && (state.PendingDevices.Count >= 4096 || state.PendingDevices.Count(device => !device.Rejected) >= 256))
-                throw new UnauthorizedAccessException("The device approval queue is full.");
-            Update(s =>
+            if (replaced.TryGetValue(sourceKey, out var recent) &&
+                recent.Any(d => d.Digest == binding.Digest && now - d.FirstSeen < TimeSpan.FromMinutes(state.PendingLifetimeMinutes)))
+                throw new RemoteException("EnrollmentReplaced");
+            evicted = Update(s =>
             {
-                var record = new PendingDevice(binding.Id, request.DeviceName, binding.Ecdh, pending?.FirstSeenUtc ?? now,
-                    now, false, binding.Digest, binding.Kem);
-                s.PendingDevices.RemoveAll(device => device.ClientPublicKey == binding.Ecdh);
+                var index = s.PendingDevices.FindIndex(d => d.PublicIdentity == binding.Digest);
+                var current = index >= 0 ? s.PendingDevices[index] : null;
+                var record = new PendingDevice(binding.Id, request.DeviceName, binding.Ecdh, current?.FirstSeenUtc ?? now,
+                    current is not null && current.LastSeenUtc > now ? current.LastSeenUtc : now, false, binding.Digest, binding.Kem, sourceKey);
+                if (current?.SourceKey == sourceKey)
+                {
+                    s.PendingDevices[index] = record;
+                    return null;
+                }
+                // A move to another address consumes a slot there and releases the old one.
+                if (index >= 0)
+                    s.PendingDevices.RemoveAt(index);
+                var bucket = s.PendingDevices.Where(d => !d.Rejected && d.SourceKey == sourceKey);
+                var oldest = bucket.Count() >= s.MaxPendingPerAddress ? bucket.MinBy(d => d.FirstSeenUtc) : null;
+                if (oldest is not null)
+                    s.PendingDevices.Remove(oldest);
                 s.PendingDevices.Add(record);
-                return true;
+                return oldest;
             });
-            return false;
+            if (evicted is not null)
+                RememberReplacement(evicted);
         }
         finally { gate.ExitWriteLock(); }
+        if (evicted is not null)
+            onEviction?.Invoke(1);
+        return false;
     }
 
-    public Device ApproveDevice(Guid id, Guid[] groupIds, string expectedFingerprint) => Update(s =>
+    public Device ApproveDevice(Guid id, Guid[] groupIds, string expectedFingerprint, DateTime? firstSeenUtc = null) => Update(s =>
     {
         if (s.InviteOnly)
             throw new ArgumentException("Manual approval is paused while invite-only enrollment is enabled.");
         var pending = s.PendingDevices.SingleOrDefault(device => device.Id == id)
             ?? throw new ArgumentException("No pending device request exists for this ID.");
+        if (firstSeenUtc.HasValue && firstSeenUtc != pending.FirstSeenUtc)
+            throw new ArgumentException("This request was replaced. Refresh and review the new request before approving it.");
         if (!string.Equals(pending.PublicIdentity, expectedFingerprint, StringComparison.Ordinal))
             throw new ArgumentException("The pending device identity changed. Refresh and verify its fingerprint again.");
         ValidateGroups(s, groupIds);
@@ -422,28 +539,54 @@ public sealed partial class StateStore
             throw new ArgumentException("Unknown pending device request.");
         s.PendingDevices[index] = s.PendingDevices[index] with
         {
-            Rejected = true
+            Rejected = true,
+            SourceKey = null
         };
         return true;
     });
 
-    public bool RemoveRejectedRequest(Guid id) => Update(s =>
+    // Forget also clears a prior automatic replacement, even if the device later
+    // used an invite or moved addresses. Wait for the state write to succeed.
+    private Guid ForgetRecord(Func<ServerState, (string Digest, Guid Enrollment)> remove)
     {
-        if (s.PendingDevices.RemoveAll(d => d.Id == id && d.Rejected) == 0)
-            throw new ArgumentException("Only a rejected device request can be removed. Refresh the device list.");
+        gate.EnterWriteLock();
+        try
+        {
+            var removed = Update(remove);
+            foreach (var (source, recent) in replaced)
+            {
+                recent.RemoveAll(entry => entry.Digest == removed.Digest);
+                if (recent.Count == 0) replaced.Remove(source);
+            }
+            return removed.Enrollment;
+        }
+        finally { gate.ExitWriteLock(); }
+    }
+
+    public bool RemoveRejectedRequest(Guid id)
+    {
+        ForgetRecord(s =>
+        {
+            var index = s.PendingDevices.FindIndex(d => d.Id == id && d.Rejected);
+            if (index < 0)
+                throw new ArgumentException("Only a rejected device request can be removed. Refresh the device list.");
+            var digest = s.PendingDevices[index].PublicIdentity;
+            s.PendingDevices.RemoveAt(index);
+            return (digest, Guid.Empty);
+        });
         return true;
-    });
+    }
 
     public bool RemoveBlockedDevice(Guid id, Action<Guid>? onRemoved = null)
     {
-        var enrollment = Update(s =>
+        var enrollment = ForgetRecord(s =>
         {
             var index = s.Devices.FindIndex(d => d.Id == id && !d.Enabled);
             if (index < 0)
                 throw new ArgumentException("Only a blocked device can be removed. Refresh the device list.");
             var removed = s.Devices[index];
             s.Devices.RemoveAt(index);
-            return removed.EnrollmentId;
+            return (removed.PublicIdentity, removed.EnrollmentId);
         });
         onRemoved?.Invoke(enrollment);
         return true;
@@ -463,7 +606,7 @@ public sealed partial class StateStore
     private sealed record DeviceBinding(Guid Id, string Digest, string Ecdh, string Kem);
     private const int ClientKemBase64Length = (HybridKem.PublicKeySize + 2) / 3 * 4;
 
-    private static Device CompleteEnrollment(ServerState state, DeviceBinding binding, string name, Guid[] groups)
+    private Device CompleteEnrollment(ServerState state, DeviceBinding binding, string name, Guid[] groups)
     {
         EnsureIdentityAvailable(state, binding);
         var device = new Device(binding.Id, name, groups.ToArray(), binding.Ecdh, true, binding.Digest, binding.Kem)
@@ -490,7 +633,7 @@ public sealed partial class StateStore
         return new(Guid.ParseExact(digest[..32], "N"), digest, request.ClientPublicKey, request.ClientMlKemPublicKey);
     }
 
-    private static void EnsureIdentityAvailable(ServerState s, DeviceBinding binding)
+    private void EnsureIdentityAvailable(ServerState s, DeviceBinding binding)
     {
         bool Conflict(Guid id, string ecdh, string kem, string digest)
         {
@@ -499,7 +642,7 @@ public sealed partial class StateStore
             return id != binding.Id || digest != binding.Digest || ecdh != binding.Ecdh || kem != binding.Kem;
         }
         if (s.Devices.Any(d => Conflict(d.Id, d.ClientPublicKey, d.ClientMlKemPublicKey, d.PublicIdentity)) ||
-            s.PendingDevices.Any(d => Conflict(d.Id, d.ClientPublicKey, d.ClientMlKemPublicKey, d.PublicIdentity)))
+            ActiveRequests(s).Any(d => Conflict(d.Id, d.ClientPublicKey, d.ClientMlKemPublicKey, d.PublicIdentity)))
             throw new ArgumentException("A device ID or public key is already bound to another identity.");
     }
 
@@ -577,9 +720,10 @@ public sealed partial class StateStore
             throw new ArgumentException("The file service and web UI must use different ports.");
         if (s.SchemaVersion != (legacyShares ? 6 : 9) || s.Groups is null || s.Shares is null || s.NetworkServices is null || s.Printers is null || s.Rules is null || s.Devices is null || s.PendingDevices is null ||
             s.Groups.Any(x => x is null) || s.Shares.Any(x => x is null) || s.NetworkServices.Any(x => x is null) || s.Printers.Any(x => x is null) ||
-            s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null) ||
-            s.PendingDevices.Count > 4096 || s.PendingDevices.Count(device => !device.Rejected) > 256)
+            s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null))
             throw new ArgumentException("State collections cannot be null or contain null entries.");
+        ValidateEnrollmentPolicy(s.PendingLifetimeMinutes, s.MaxPendingPerAddress);
+        AuditRetention.Validate(s.AuditRetention);
         ValidateInvites(s);
         if (s.Printers.Count > 1024) throw new ArgumentException("A server can share up to 1,024 printers.");
         ValidateServerName(s.ServerName);
@@ -695,8 +839,18 @@ public sealed partial class StateStore
                 throw new ArgumentException("Missing device or enrollment ID.");
             ValidateGroups(s, device.GroupIds);
         }
+        var byAddress = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var pending in s.PendingDevices)
         {
+            // Older requests have no recorded source until the device next proves its identity.
+            if (pending.SourceKey is { } source)
+            {
+                if (pending.Rejected || !SourceAddress.IsCanonical(source))
+                    throw new ArgumentException("Invalid pending device address.");
+                byAddress[source] = byAddress.GetValueOrDefault(source) + 1;
+                if (byAddress[source] > s.MaxPendingPerAddress)
+                    throw new ArgumentException("Too many pending device requests for one address.");
+            }
             ValidateName(pending.Name);
             ValidateStoredBinding(pending.Id, pending.ClientPublicKey, pending.ClientMlKemPublicKey, pending.PublicIdentity);
             if (pending.Id == Guid.Empty || pending.FirstSeenUtc.Kind != DateTimeKind.Utc || pending.LastSeenUtc.Kind != DateTimeKind.Utc ||

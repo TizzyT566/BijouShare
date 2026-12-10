@@ -68,11 +68,14 @@ internal static class ClientSelfTests
         await MultiServerSelfTests.RunAsync(Check);
         ClientSetupSelfTests.Run(Check);
         await ClientSetupSelfTests.ActivationHandoff(Check);
+        await PendingServerLinkSelfTests.RunAsync(Check);
         ClientProfileSelfTests.Run(Check);
         CheckMountLogonAccess(Check);
         await ClientManagementSelfTests.RunAsync(Check);
         NetworkListenerSelfTests.Run(Check);
-        PrinterSelfTests.Run(Check);
+        await PrinterSelfTests.RunAsync(Check);
+        PrinterResolutionCaptureSelfTests.Run(Check);
+        await ResolutionPreferenceSelfTests.RunAsync(Check);
 
         Reject<ArgumentException>(() => ClientCommandLine.Parse(["--data-dir", "--probe"]), "A missing CLI value cannot consume the next command");
         Reject<ArgumentException>(() => ClientCommandLine.Parse(["--data-dir", "-h"]), "A missing CLI value cannot consume a short help option");

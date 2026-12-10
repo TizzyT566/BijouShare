@@ -208,9 +208,9 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         bool transient = false;
         try
         {
-            var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices" }, token: token);
+            var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices", RasterPrintVersion = PrinterProtocol.Version }, token: token);
             services = reply.Response.NetworkServices ?? throw new RemoteException("Unsupported");
-            availablePrinters = reply.Response.Printers;
+            availablePrinters = reply.Response.RasterPrintVersion == PrinterProtocol.Version ? reply.Response.Printers : null;
             if (services.Any(s => s == null || s.Id == Guid.Empty || s.Port is < 1 or > 65535 ||
                 string.IsNullOrWhiteSpace(s.Name) || s.Name.Length > 100 || s.Name.Any(char.IsControl) ||
                 !Enum.IsDefined(s.Protocol) || s.Access == NetworkServiceAccess.None || !Enum.IsDefined(s.Access)) ||
@@ -222,9 +222,10 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         {
             if (token.IsCancellationRequested) return;
             services = [];
-            transient = ex is RemoteException remote ? remote.Code is "Disconnected" or "Timeout" :
+            transient = ex is RemoteException remote ? remote.Code is "Disconnected" or "Timeout" or "ServerBusy" or "EnrollmentReplaced" :
                 ex is SocketException or OperationCanceledException or ObjectDisposedException || ex is IOException && ex is not InvalidDataException;
             error = ex is RemoteException { Code: "Unsupported" } ? "This server version does not support network services."
+                : ex is RemoteException { Code: "EnrollmentReplaced" } ? ClientTray.EnrollmentReplacedNotice
                 : transient ? "Waiting for the server's service list. Retrying automatically."
                 : "Network services unavailable. Check the server identity, enrollment and permissions.";
         }

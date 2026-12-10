@@ -27,11 +27,10 @@ public sealed partial class StateStore
         return allowed;
     }
 
-    internal PrinterDescriptor[] ListPrinters(Device authenticated) => Read(state =>
+    internal PrinterShare[] AuthorizedPrinters(Device authenticated) => Read(state =>
     {
         var current = CurrentEnrolledDevice(state, authenticated);
-        return state.Printers.Where(p => p.Enabled && CanPrint(state, current, p.Id))
-            .Select(p => new PrinterDescriptor(p.Id, p.Name)).ToArray();
+        return state.Printers.Where(p => p.Enabled && CanPrint(state, current, p.Id)).ToArray();
     });
 
     internal PrinterShare AuthorizePrinter(Device authenticated, Guid shareId) => Read(state =>

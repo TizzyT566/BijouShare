@@ -139,6 +139,25 @@ header button { min-height: 32px; font-size: 12px; flex: none; }
 .row-copy small, .summary-list time { color: var(--muted); font-size: 11px; }
 .summary-list time { white-space: nowrap; }
 .table-wrap { position: relative; max-width: 100%; overflow: auto; }
+.history-tools, .retention-period { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.retention-period > * { flex: 1 1 100px; }
+#activity-log label, #activity-day { margin: 0; }
+#activity-day { width: auto; color-scheme: dark; padding: 5px 8px; font-size: 12px; }
+.history-footer { border-top: 1px solid var(--border); padding: 10px 16px; color: var(--muted); font-size: 12px; }
+.history-footer span { margin-right: auto; }
+#activity-log .table-wrap { max-height: 70vh; }
+#activity-log table { min-width: 870px; font-size: 12px; }
+#activity-log th, #activity-log td { padding: 9px 12px; }
+#activity-log thead th { position: sticky; top: 0; z-index: 1; }
+#activity-log .activity-group th { background: #2a2a2d; border-left: 3px solid #aaaab0; color: var(--ink); }
+#activity-log .activity-group span { margin-left: 12px; color: var(--muted); font-weight: 400; }
+#activity-log td:first-child { width: 115px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#activity-log td:nth-child(2) { min-width: 95px; }
+#activity-log td:nth-child(4) { min-width: 120px; }
+#activity-log td:nth-child(5) { min-width: 140px; }
+#activity-log td:last-child { min-width: 145px; }
+#activity-log td small { font-size: 11px; line-height: 1.35; }
+.audit-fingerprint { display: block; width: 32ch; font-size: 11px; line-height: 1.4; word-break: break-all; user-select: all; color: #ceced2; }
 .table-wrap:focus-visible { outline-offset: -3px; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
 th, td { padding: 13px 18px; border-bottom: 1px solid var(--border); }

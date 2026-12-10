@@ -93,19 +93,19 @@ internal static class InviteSelfTests
             "Concurrent enrollment atomically consumes the final invite use exactly once");
         Status(() => store.RedeemInvite(Request(), single.Code), "InvalidInvite", "An exhausted invite cannot approve another device");
         var pending = Request("Waiting laptop");
-        Status(() => store.QueueRegistration(pending), "InviteRequired", "A new server requires an invite by default");
+        Status(() => store.QueueRegistration(pending, "127.0.0.1"), "InviteRequired", "A new server requires an invite by default");
         Check(store.FindPendingDevice(pending.DeviceId) is null && new StateStore(options).Read(s => s.InviteOnly),
             "The default survives a restart and does not queue uninvited devices");
         store.SetInviteOnly(false);
-        store.QueueRegistration(pending);
+        store.QueueRegistration(pending, "127.0.0.1");
         var promoted = store.RedeemInvite(pending, unlimited.Code);
         Check(store.FindPendingDevice(promoted.Id) is null && promoted.GroupIds.SequenceEqual(groups),
             "A valid invite promotes an existing pending request without leaving a duplicate identity");
         var rejected = Request("Rejected laptop");
-        store.QueueRegistration(rejected);
+        store.QueueRegistration(rejected, "127.0.0.1");
         store.RejectDevice(TestRegistration.RecordId(rejected.DeviceId));
         var waiting = Request("Awaiting manual approval");
-        store.QueueRegistration(waiting);
+        store.QueueRegistration(waiting, "127.0.0.1");
         var waitingId = TestRegistration.RecordId(waiting.DeviceId);
         var previousRequest = store.FindPendingDevice(waitingId);
         store.SetInviteOnly(true);
@@ -113,7 +113,7 @@ internal static class InviteSelfTests
         revision = store.Revision;
         Reject(() => store.ApproveDevice(waitingId, groups, waiting.DeviceId),
             "Invite-only enrollment prevents manual approval of previously pending devices");
-        Status(() => store.QueueRegistration(waiting with { DeviceName = "Changed name" }), "InviteRequired",
+        Status(() => store.QueueRegistration(waiting with { DeviceName = "Changed name" }, "127.0.0.1"), "InviteRequired",
             "A device queued before invite-only enrollment must still present an invite");
         Check(store.Revision == revision && store.FindPendingDevice(waitingId) == previousRequest &&
             store.FindRegisteredDevice(waitingId) is null, "A refused manual enrollment leaves the original pending request intact");
@@ -159,7 +159,7 @@ internal static class InviteSelfTests
         Check(reloaded.FindRegisteredDevice(first.Id) is null && reloaded.FindPendingDevice(rejectedId) is null &&
             reloaded.Read(state => state.Invites.All(i => i.Id != revoked.Invite.Id && i.CodeHash != revoked.Invite.CodeHash)),
             "Removed device, request and invite records stay absent after restart");
-        Status(() => store.QueueRegistration(request), "InviteRequired", "A forgotten blocked device must satisfy the current enrollment policy");
+        Status(() => store.QueueRegistration(request, "127.0.0.1"), "InviteRequired", "A forgotten blocked device must satisfy the current enrollment policy");
         Status(() => store.RedeemInvite(Request(), revoked.Code), "InvalidInvite", "Removing a revoked invite never makes the old code usable");
         var noGroups = store.CreateInvite("Fresh membership", [], 1, null);
         var reenrolled = store.RedeemInvite(request, noGroups.Code);
@@ -322,7 +322,7 @@ internal static class InviteSelfTests
                 Check(store.ApproveDevice(waitingId, groups, waiting.DeviceId).Enabled &&
                     !new StateStore(options).Read(s => s.InviteOnly),
                     "Disabling invite-only enrollment restores manual approval of earlier requests and persists the decision");
-                Check(!store.QueueRegistration(rejected) && store.FindPendingDevice(rejectedId) is { Rejected: false },
+                Check(!store.QueueRegistration(rejected, "127.0.0.1") && store.FindPendingDevice(rejectedId) is { Rejected: false },
                     "A forgotten rejected fingerprint can submit a fresh request when manual enrollment is enabled");
 
                 using var oldSocket = new TcpClient();

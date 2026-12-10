@@ -4,12 +4,31 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-public sealed record AuditEvent(DateTime Time, string Actor, string Action, string Target, string Result)
+public sealed record AuditRetention(int Count, string Unit)
+{
+    internal static void Validate(AuditRetention? value)
+    {
+        if (value is not ({ Unit: "days", Count: >= 1 and <= 36500 } or { Unit: "months", Count: >= 1 and <= 1200 }))
+            throw new ArgumentException("Keep activity for 1 to 36,500 days or 1 to 1,200 months.");
+    }
+
+    internal DateTime Cutoff(DateTime utc) =>
+        Unit == "months" ? utc.Date.AddMonths(-Count) : utc.Date.AddDays(-Count);
+}
+
+public sealed record AuditEvent(
+    [property: System.Text.Json.Serialization.JsonPropertyOrder(-3)] DateTime Time,
+    [property: System.Text.Json.Serialization.JsonPropertyOrder(-2)] string Actor,
+    string Action, string Target, string Result)
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? Detail { get; init; }
+    public string ActorType { get; init; } = "Legacy";
+    [System.Text.Json.Serialization.JsonPropertyOrder(-1)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Fingerprint { get; init; }
 }
-public sealed class AuditLog : IDisposable
+public sealed partial class AuditLog : IDisposable
 {
     private readonly StateStore store;
     private readonly ILogger<AuditLog> logger;
@@ -34,40 +53,54 @@ public sealed class AuditLog : IDisposable
         this.store = store;
         this.logger = logger;
         this.clock = clock;
+        retention = store.Read(s => s.AuditRetention);
+        directory = Path.Combine(store.DataDirectory, "audit");
+        Directory.CreateDirectory(directory);
+        PruneHistory();
         LoadRecent();
-        Directory.CreateDirectory(Path.Combine(store.DataDirectory, "audit"));
         writerTask = Task.Run(DrainAsync);
     }
-    public AuditEvent[] Recent() => recent.Reverse().Take(200).ToArray();
-    public void Write(string actor, string action, string target, string result = "OK", string? detail = null)
+    public AuditEvent[] Recent()
+    {
+        var cutoff = Cutoff;
+        return recent.Reverse().Where(entry => entry.Time >= cutoff).Take(200).ToArray();
+    }
+
+    public void WriteAdmin(string actor, string action, string target, string result = "OK", string? detail = null) =>
+        Record("Administrator", actor, null, action, target, result, detail, false);
+    public void WriteUnverified(string actor, string action, string target, string result, string? detail = null) =>
+        Record("Unverified", actor, null, action, target, result, detail, false);
+    public void Write(string actor, string action, string target, string result = "OK", string? detail = null) =>
+        Record("Server", actor, null, action, target, result, detail, false);
+    public void WriteFrequent(string actor, string action, string target, string result = "OK", string? detail = null) =>
+        Record("Server", actor, null, action, target, result, detail, true);
+
+    public void Write(Device device, string action, string target, string result = "OK", string? detail = null) =>
+        WriteProven(device.Name, device.PublicIdentity, action, target, result, detail);
+    public void WriteFrequent(Device device, string action, string target, string result = "OK", string? detail = null) =>
+        Record("Device", device.Name, device.PublicIdentity, action, target, result, detail, true);
+    // Pending peers have proved possession of the key pair but have no Device row yet.
+    internal void WriteProven(string name, string fingerprint, string action, string target, string result = "OK", string? detail = null) =>
+        Record("Device", name, fingerprint, action, target, result, detail, false);
+
+    private void Record(string type, string actor, string? fingerprint, string action, string target, string result,
+        string? detail, bool frequent)
     {
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed != 0, this);
-            var entry = Record(actor, action, target, result, detail);
-            Persist(entry, flush: true);
+            var entry = new AuditEvent(clock.GetUtcNow().UtcDateTime, Limit(actor, 200), Limit(action, 80), Limit(target, 2048), Limit(result, 200))
+            {
+                ActorType = type,
+                Fingerprint = fingerprint,
+                Detail = detail is null ? null : Limit(detail, 512)
+            };
+            recent.Enqueue(entry);
+            while (recent.Count > 200)
+                recent.TryDequeue(out _);
+            if (!frequent || !pending.Writer.TryWrite(entry))
+                Persist(entry, flush: true); // Bounded backpressure, never drop audit evidence.
         }
-    }
-    public void WriteFrequent(string actor, string action, string target, string result = "OK", string? detail = null)
-    {
-        lock (lifecycle)
-        {
-            ObjectDisposedException.ThrowIf(disposed != 0, this);
-            var entry = Record(actor, action, target, result, detail);
-            if (!pending.Writer.TryWrite(entry))
-                Persist(entry, flush: true); // Bounded backpressure; never drop audit evidence.
-        }
-    }
-    private AuditEvent Record(string actor, string action, string target, string result, string? detail = null)
-    {
-        var entry = new AuditEvent(clock.GetUtcNow().UtcDateTime, Limit(actor, 200), Limit(action, 80), Limit(target, 2048), Limit(result, 200))
-        {
-            Detail = detail is null ? null : Limit(detail, 512)
-        };
-        recent.Enqueue(entry);
-        while (recent.Count > 200)
-            recent.TryDequeue(out _);
-        return entry;
     }
     private void Persist(AuditEvent entry, bool flush)
     {
@@ -75,7 +108,8 @@ public sealed class AuditLog : IDisposable
         {
             try
             {
-                var file = Path.Combine(store.DataDirectory, "audit", $"{entry.Time:yyyy-MM-dd}.jsonl");
+                if (entry.Time < Cutoff) return; // A queued write cannot resurrect a purged file.
+                var file = DailyFile(DateOnly.FromDateTime(entry.Time));
                 if (writer is null || currentFile != file)
                 {
                     CloseWriter();
@@ -129,6 +163,8 @@ public sealed class AuditLog : IDisposable
             for (var drained = 0; drained < 8192 && pending.Reader.TryRead(out var entry); drained++)
                 Persist(entry, flush: false);
             FlushWriter();
+            if (clock.GetUtcNow().UtcDateTime >= nextSweepUtc)
+                PruneHistory();
             if (pending.Reader.Completion.IsCompleted)
                 return;
         }
@@ -156,11 +192,11 @@ public sealed class AuditLog : IDisposable
     {
         try
         {
-            var directory = Path.Combine(store.DataDirectory, "audit");
             if (!Directory.Exists(directory))
                 return;
             var entries = new List<AuditEvent>();
-            foreach (var file in Directory.EnumerateFiles(directory, "????-??-??.jsonl").OrderDescending().Take(3))
+            foreach (var file in DailyFiles().Where(f => f.Day >= DateOnly.FromDateTime(Cutoff))
+                .OrderByDescending(f => f.Day).Take(3).Select(f => f.Path))
             {
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 var offset = Math.Max(0, stream.Length - 1024 * 1024);

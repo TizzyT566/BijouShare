@@ -752,7 +752,7 @@ public sealed partial class ClientSettings
         }
     }
 
-    private static void ValidateHost(string host)
+    internal static void ValidateHost(string host)
     {
         if (string.IsNullOrWhiteSpace(host) || host.Length > 253 ||
             (!IPAddress.TryParse(host, out _) && Uri.CheckHostName(host) != UriHostNameType.Dns))

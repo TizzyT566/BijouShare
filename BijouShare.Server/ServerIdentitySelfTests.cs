@@ -80,7 +80,7 @@ internal static class ServerIdentitySelfTests
         var pendingRequest = TestRegistration.Create("Existing blocked request",
             Convert.ToBase64String(pendingKey.ExportSubjectPublicKeyInfo()));
         renamed.SetInviteOnly(false);
-        renamed.QueueRegistration(pendingRequest);
+        renamed.QueueRegistration(pendingRequest, "127.0.0.1");
         renamed.RejectDevice(TestRegistration.RecordId(pendingRequest.DeviceId));
         var statePath = Path.Combine(data, "state.json");
         var current = new StateStore(options);

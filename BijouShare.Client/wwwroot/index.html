@@ -32,6 +32,7 @@
       <div class="setup-fields">
         <h1>Set up BijouShare</h1>
         <p class="muted">Choose the name server administrators will see when you connect.</p>
+        <p id="setup-links" class="notice" hidden>Finish setup to review your pending server link. Connecting requires your confirmation.</p>
         <form id="setup-form">
           <label for="setup-name">Device name</label>
           <input id="setup-name" name="deviceName" maxlength="100" required autocomplete="off" aria-describedby="name-help">
@@ -71,6 +72,10 @@
       <div class="workspace">
         <p id="refresh-error" class="error" role="alert"></p>
         <p id="service-notice" class="notice" role="status" hidden></p>
+        <section id="link-review" class="panel" aria-label="Pending server links" hidden>
+          <div><h2 id="link-count" role="status"></h2><p id="link-next" class="server-name"></p></div>
+          <button type="button" id="review-link">Review link</button>
+        </section>
         <div id="drive-panels"></div>
 
         <section id="add" role="tabpanel" aria-labelledby="tab-add" hidden>
@@ -113,7 +118,9 @@
         </section>
 
         <section id="printers" role="tabpanel" aria-labelledby="tab-printers" hidden>
-          <div class="page-heading"><h1>Printers</h1><p class="muted">Add a shared printer to use it from the Print dialog in your Windows apps. Windows may ask for administrator approval.</p></div>
+          <div class="page-heading"><h1>Printers</h1><p class="muted">Add a shared printer to use it from the Print dialog in your Windows apps. Windows may ask for administrator approval.</p>
+            <p class="muted">Choose a resolution supported by the server printer. Automatic uses the Windows job’s DPI when supported, or the printer’s default. Changes apply to new jobs.</p>
+          </div>
           <details class="network-connect">
             <summary>Connect a server</summary>
             <form id="printer-connect-form">
@@ -188,6 +195,25 @@
       <p class="remove-drive-error error" role="alert"></p>
     </section>
   </template>
+
+  <dialog id="link-dialog" aria-labelledby="link-title" aria-describedby="link-warning">
+    <span class="tile"><span class="bi bi-link" aria-hidden="true"></span></span>
+    <h2 id="link-title">Connect to this server?</h2>
+    <p id="link-warning" class="muted">Only connect if you trust the sender and recognize this fingerprint. BijouShare will share your device name and public identity with this server and reconnect automatically.</p>
+    <dl>
+      <dt>Server</dt><dd><code id="link-address"></code></dd>
+      <dt>Fingerprint</dt><dd><code id="link-fingerprint"></code></dd>
+      <dt>Drive</dt><dd id="link-drive"></dd>
+      <dt>Invite</dt><dd id="link-invite"></dd>
+      <dt>Review by</dt><dd id="link-expires"></dd>
+    </dl>
+    <p id="link-error" class="error" role="alert"></p>
+    <div class="form-actions">
+      <button id="link-later" type="button" autofocus>Later</button>
+      <button id="link-dismiss" type="button">Dismiss</button>
+      <button id="link-confirm" type="button" class="primary">Connect</button>
+    </div>
+  </dialog>
 
   <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-name remove-detail">
     <span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span>

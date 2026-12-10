@@ -1,21 +1,15 @@
-using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using Windows.Data.Pdf;
-using Windows.Graphics.Imaging;
-using Windows.Storage.Streams;
+using System.Security.Cryptography;
+using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
 internal static class WindowsPrinters
 {
-    internal const int MaxPdfBytes = 32 * 1024 * 1024;
-    private const int MaxPages = 100;
-    private const int MaxSide = 4096;
-    private const long MaxPagePixels = 6_000_000, MaxDocumentPixels = 256_000_000;
-    private const double RasterDpi = 150;
+    internal static string[] ListQueues() => [.. DeviceQueues().Keys];
 
-    internal static string[] ListQueues()
+    private static SortedDictionary<string, string> DeviceQueues()
     {
         var drivers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Enumerate<DriverInfo>((nint p, int size, out int needed, out int count) =>
@@ -42,17 +36,18 @@ internal static class WindowsPrinters
             if (IsDevicePort(name, monitors.GetValueOrDefault(reported) ?? reported))
                 ports.Add(name);
         });
-        var queues = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var queues = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Enumerate<PrinterInfo>((nint p, int size, out int needed, out int count) =>
             EnumPrintersW(2 /* PRINTER_ENUM_LOCAL */, null, 2, p, size, out needed, out count), queue =>
         {
             var name = Text(queue.Name);
             const uint faxOrTerminalServices = 0x4000 | 0x8000;
+            var targets = Text(queue.Port).Split(',', StringSplitOptions.TrimEntries);
             if ((queue.Attributes & faxOrTerminalServices) == 0 && name.Length > 0 && !name.Contains('\\') && !name.Any(char.IsControl) &&
-                drivers.Contains(Text(queue.Driver)) && Text(queue.Port).Split(',').All(port => ports.Contains(port.Trim())))
-                queues.Add(name);
+                drivers.Contains(Text(queue.Driver)) && targets.All(ports.Contains))
+                queues[name] = targets[0];
         });
-        return [.. queues];
+        return queues;
     }
 
     internal static bool IsDevicePort(string port, string monitor)
@@ -77,135 +72,226 @@ internal static class WindowsPrinters
         name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && name.Length > prefix.Length &&
         name.AsSpan(prefix.Length).IndexOfAnyExceptInRange('0', '9') < 0;
 
-    internal static Task PrintPdfAsync(string queueName, Stream pdf, string title, CancellationToken token)
+    // Only administrator-configured, eligible queues reach the driver. Discovery
+    // must still work for other devices when a printer is removed or offline.
+    internal static (PrinterResolution? Default, PrinterResolution[]? Supported) GetResolutions(string queueName)
     {
-        // The receiver supplies a completed, seekable upload. No path or device name from the PDF is used.
-        if (!pdf.CanRead || !pdf.CanSeek || pdf.Length is <= 0 or > MaxPdfBytes || pdf.Position != 0)
-            throw new InvalidDataException("The print job requires a complete PDF of up to 32 MiB.");
+        try
+        {
+            if (!DeviceQueues().TryGetValue(queueName, out var port)) return (null, null);
+            return QueryDriver(queueName, port);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            return (null, null);
+        }
+    }
+
+    private static (PrinterResolution? Default, PrinterResolution[]? Supported) QueryDriver(string queueName, string port)
+    {
+        var dc = CreateDCW("WINSPOOL", queueName, null, 0);
+        if (dc == 0) return (null, null);
+        PrinterResolution current;
+        try { current = DeviceResolution(dc); }
+        finally { DeleteDC(dc); }
+        if (!current.IsValid) return (null, null);
+        // DC_ENUMRESOLUTIONS can include modes which require a different kind
+        // of paper or driver option. Offer only modes we can actually select.
+        var supported = new List<PrinterResolution> { current };
+        foreach (var mode in NormalizeResolutions(current, DriverResolutions(queueName, port)).Skip(1))
+        {
+            try
+            {
+                DeleteDC(CreateModeContext(queueName, mode));
+                supported.Add(mode);
+            }
+            catch (IOException) { /* Keep the verified modes, including the default. */ }
+        }
+        return (current, [.. supported]);
+    }
+
+    internal static PrinterResolution[] NormalizeResolutions(PrinterResolution current, IEnumerable<PrinterResolution> modes) =>
+        [.. modes.Prepend(current).Where(mode => mode.IsValid).Distinct().Take(PrinterProtocol.MaxResolutions)];
+
+    private static PrinterResolution DeviceResolution(nint dc) =>
+        new(GetDeviceCaps(dc, 88) /* LOGPIXELSX */, GetDeviceCaps(dc, 90) /* LOGPIXELSY */);
+
+    private static PrinterResolution[] DriverResolutions(string name, string port)
+    {
+        // DC_ENUMRESOLUTIONS returns pairs of LONG values. Some drivers only
+        // expose their configured default via the printer DC.
+        const ushort enumResolutions = 13;
+        const int capacity = 8192;
+        int count = DeviceCapabilitiesW(name, port, enumResolutions, 0, 0);
+        if (count is <= 0 or > capacity) return [];
+        // The native fill API has no size argument. Allow headroom in case the
+        // driver settings change between the count and fill calls.
+        var data = Marshal.AllocHGlobal(capacity * 8);
+        try
+        {
+            int filled = DeviceCapabilitiesW(name, port, enumResolutions, data, 0);
+            if (filled is <= 0 or > capacity) return [];
+            var modes = new PrinterResolution[filled];
+            for (int i = 0; i < filled; i++)
+                modes[i] = new(Marshal.ReadInt32(data, i * 8), Marshal.ReadInt32(data, i * 8 + 4));
+            return modes;
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    private static nint CreatePrinterContext(string name, string port, PrinterResolution requested)
+    {
+        var dc = CreateDCW("WINSPOOL", name, null, 0);
+        if (dc == 0) throw PrintingError("open the printer");
+        if (DeviceResolution(dc) == requested) return dc;
+        DeleteDC(dc);
+        if (!requested.IsValid || !DriverResolutions(name, port).Contains(requested))
+            throw new IOException($"The printer no longer offers {requested.X} x {requested.Y} DPI.");
+        return CreateModeContext(name, requested);
+    }
+
+    private static nint CreateModeContext(string name, PrinterResolution requested)
+    {
+        // Start with the local driver's complete DEVMODEW including its private
+        // bytes. Never accept a driver blob from the client or change queue defaults.
+        nint dc;
+        if (!OpenPrinterW(name, out var printer, 0)) throw PrintingError("open the printer settings");
+        try
+        {
+            const int output = 2, input = 8, ok = 1;
+            const int maxBytes = 2 * ushort.MaxValue; // dmSize + dmDriverExtra
+            int bytes = DocumentPropertiesW(0, printer, name, 0, 0, 0);
+            if (bytes is < 98 or > maxBytes) throw new IOException("Invalid printer settings size.");
+            var mode = Marshal.AllocHGlobal(maxBytes);
+            try
+            {
+                if (DocumentPropertiesW(0, printer, name, mode, 0, output) != ok)
+                    throw PrintingError("read printer settings");
+                ApplyResolution(mode, bytes, requested);
+                if (DocumentPropertiesW(0, printer, name, mode, mode, input | output) != ok)
+                    throw PrintingError("apply the requested resolution");
+                dc = CreateDCW("WINSPOOL", name, null, mode);
+                if (dc == 0) throw PrintingError("open the printer at the requested resolution");
+            }
+            finally { Marshal.FreeHGlobal(mode); }
+        }
+        finally { ClosePrinter(printer); }
+
+        // Windows can silently substitute a supported mode during validation.
+        // Check the effective DPI before initiating any irreversible spool work.
+        if (DeviceResolution(dc) == requested) return dc;
+        DeleteDC(dc);
+        throw new IOException($"The printer driver did not accept {requested.X} x {requested.Y} DPI.");
+    }
+
+    internal static void ApplyResolution(nint mode, int bytes, PrinterResolution requested)
+    {
+        // DEVMODEW's fixed public prefix has identical layout on x86 and x64.
+        const int size = 68, extra = 70, fields = 72, printQuality = 90, yResolution = 96;
+        const int dmPrintQuality = 0x400, dmYResolution = 0x2000;
+        if (!requested.IsValid || bytes < yResolution + sizeof(short) ||
+            (ushort)Marshal.ReadInt16(mode, size) < yResolution + sizeof(short) ||
+            (ushort)Marshal.ReadInt16(mode, size) + (ushort)Marshal.ReadInt16(mode, extra) > bytes)
+            throw new IOException("Invalid printer resolution or device settings.");
+        Marshal.WriteInt32(mode, fields, Marshal.ReadInt32(mode, fields) | dmPrintQuality | dmYResolution);
+        Marshal.WriteInt16(mode, printQuality, checked((short)requested.X));
+        Marshal.WriteInt16(mode, yResolution, checked((short)requested.Y));
+    }
+
+    internal static Task PrintRasterAsync(string queueName, Stream pixels, IReadOnlyList<RasterPage> pages,
+        string title, CancellationToken token)
+    {
+        if (!pixels.CanRead || !pixels.CanSeek || pixels.Position != 0 || pixels.Length != PrinterProtocol.ValidatePages(pages))
+            throw new InvalidDataException("A complete raster print job is required.");
+        var requested = pages[0].Resolution;
         return Task.Run(() =>
         {
             token.ThrowIfCancellationRequested();
-            var installed = ListQueues().FirstOrDefault(q => q.Equals(queueName, StringComparison.OrdinalIgnoreCase))
-                ?? throw new IOException("The selected Windows printer is unavailable.");
-            RenderToQueue(installed, pdf, title, token);
+            if (!DeviceQueues().TryGetValue(queueName, out var port))
+                throw new IOException("The selected Windows printer is unavailable.");
+            RenderToQueue(queueName, port, requested, pixels, pages, title, token);
         }, token);
     }
 
-    private static void RenderToQueue(string installed, Stream pdf, string title, CancellationToken token)
+    private static void RenderToQueue(string installed, string port, PrinterResolution requested, Stream pixels,
+        IReadOnlyList<RasterPage> pages, string title, CancellationToken token)
     {
-        using var input = pdf.AsRandomAccessStream();
-        var document = OpenPdf(input, token);
-        var dc = CreateDCW("WINSPOOL", installed, null, 0);
-        if (dc == 0) throw PrintingError("open the printer");
+        var dc = CreatePrinterContext(installed, port, requested);
         try
         {
             var printableWidth = GetDeviceCaps(dc, 8); // HORZRES and VERTRES exclude hardware margins.
             var printableHeight = GetDeviceCaps(dc, 10);
-            var dpiX = GetDeviceCaps(dc, 88);
-            var dpiY = GetDeviceCaps(dc, 90);
-            if (Math.Min(printableWidth, printableHeight) <= 0 || Math.Min(dpiX, dpiY) <= 0)
+            if (Math.Min(printableWidth, printableHeight) <= 0)
                 throw new IOException("The Windows printer did not report a printable area.");
             using var registration = token.Register(() => CancelDC(dc));
             var sanitized = new string(title.Take(128).Where(c => !char.IsControl(c)).ToArray()).Trim();
             var info = new DocInfo { Size = Marshal.SizeOf<DocInfo>(), Name = sanitized.Length == 0 ? "BijouShare document" : sanitized };
             token.ThrowIfCancellationRequested();
+            var buffer = GC.AllocateUninitializedArray<byte>((int)Math.Min(4 << 20, pages.Max(page => (long)page.ByteCount)));
             if (StartDocW(dc, ref info) <= 0) throw PrintingError("start the print job");
             var completed = false;
             try
             {
-                RenderPages(document, token, (bitmap, width, height) =>
+                foreach (var page in pages)
                 {
-                    var scale = Math.Min(printableWidth / (width * (double)dpiX), printableHeight / (height * (double)dpiY));
-                    int w = Math.Clamp((int)Math.Round(width * dpiX * scale), 1, printableWidth);
-                    int h = Math.Clamp((int)Math.Round(height * dpiY * scale), 1, printableHeight);
+                    token.ThrowIfCancellationRequested();
                     if (StartPage(dc) <= 0) throw PrintingError("start the page");
-                    var pin = GCHandle.Alloc(bitmap, GCHandleType.Pinned);
-                    try
-                    {
-                        var address = pin.AddrOfPinnedObject();
-                        int pixels = BinaryPrimitives.ReadInt32LittleEndian(bitmap.AsSpan(10));
-                        if (StretchDIBits(dc, (printableWidth - w) / 2, (printableHeight - h) / 2, w, h, 0, 0, width, height,
-                            address + pixels, address + 14, 0, 0x00CC0020 /* SRCCOPY */) <= 0)
-                            throw PrintingError("draw the page");
-                    }
-                    finally { pin.Free(); }
+                    DrawPage(dc, pixels, page, printableWidth, printableHeight, buffer, token);
                     token.ThrowIfCancellationRequested();
                     if (EndPage(dc) <= 0) throw PrintingError("finish the page");
-                });
+                }
                 token.ThrowIfCancellationRequested();
                 if (EndDoc(dc) <= 0) throw PrintingError("finish the print job");
                 completed = true;
             }
-            finally { if (!completed) AbortDoc(dc); }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(buffer);
+                if (!completed) AbortDoc(dc);
+            }
         }
         finally { DeleteDC(dc); }
     }
 
-    private static PdfDocument OpenPdf(IRandomAccessStream input, CancellationToken token)
+    internal static void DrawPage(nint dc, Stream pixels, RasterPage page, int printableWidth, int printableHeight,
+        byte[] buffer, CancellationToken token)
     {
-        try
-        {
-            var doc = PdfDocument.LoadFromStreamAsync(input).AsTask(token).GetAwaiter().GetResult();
-            if (doc.PageCount is 0 or > MaxPages)
-                throw new InvalidDataException("Print a PDF containing between 1 and 100 pages.");
-            return doc;
-        }
-        catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or ArgumentException)
-        {
-            throw new InvalidDataException("Windows could not open the PDF. Use a readable PDF without a password.", ex);
-        }
-    }
-
-    private static void RenderPages(PdfDocument document, CancellationToken token, Action<byte[], int, int> draw)
-    {
-        long totalPixels = 0;
-        for (uint index = 0; index < document.PageCount; index++)
+        // The raster and DC already have matching X and Y resolutions. A single
+        // scale preserves the physical aspect ratio even for asymmetric modes.
+        var scale = Math.Min(printableWidth / (double)page.Width, printableHeight / (double)page.Height);
+        int w = Math.Clamp((int)Math.Round(page.Width * scale), 1, printableWidth);
+        int h = Math.Clamp((int)Math.Round(page.Height * scale), 1, printableHeight);
+        int stride = checked(page.Width * 4), capacity = buffer.Length / stride;
+        if (capacity == 0) throw new InvalidDataException("A raster row exceeds the print buffer.");
+        int top = 0;
+        for (int row = 0; row < page.Height;)
         {
             token.ThrowIfCancellationRequested();
-            using var page = document.GetPage(index);
-            var size = page.Size;
-            if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height) || size.Width <= 0 || size.Height <= 0)
-                throw new InvalidDataException("The PDF contains an invalid page size.");
-            var scale = Math.Min(RasterDpi / 96, Math.Min(MaxSide / Math.Max(size.Width, size.Height),
-                Math.Sqrt(MaxPagePixels / (size.Width * size.Height))));
-            int w = Math.Clamp((int)(size.Width * scale), 1, MaxSide);
-            int h = Math.Clamp((int)(size.Height * scale), 1, MaxSide);
-            totalPixels += (long)w * h;
-            if (totalPixels > MaxDocumentPixels) throw new InvalidDataException("The document exceeds the print job's raster limit.");
-            using var output = new InMemoryRandomAccessStream();
-            var options = new PdfPageRenderOptions
+            var lines = Math.Min(capacity, page.Height - row);
+            var length = checked(lines * stride);
+            pixels.ReadExactly(buffer, 0, length);
+            row += lines;
+            // Round cumulative boundaries, never individual strip heights.
+            int bottom = (int)(((long)row * h + page.Height / 2) / page.Height);
+            if (bottom == top) continue;
+            var header = new BitmapInfoHeader
             {
-                DestinationWidth = (uint)w, DestinationHeight = (uint)h, BitmapEncoderId = BitmapEncoder.BmpEncoderId,
-                BackgroundColor = Windows.UI.Color.FromArgb(255, 255, 255, 255)
+                Size = Marshal.SizeOf<BitmapInfoHeader>(), Width = page.Width, Height = -lines,
+                Planes = 1, BitCount = 32, ImageSize = length
             };
-            page.RenderToStreamAsync(output, options).AsTask(token).GetAwaiter().GetResult();
-            if (output.Size < 54 || output.Size > 4096UL + (ulong)w * (ulong)h * 4 + (ulong)h * 3)
-                throw new InvalidDataException("The PDF renderer returned an invalid bitmap size.");
-            output.Seek(0);
-            var bitmap = new byte[(int)output.Size];
-            using var stream = output.AsStreamForRead();
-            stream.ReadExactly(bitmap);
-            if (!IsRenderedBitmap(bitmap, w, h))
-                throw new InvalidDataException("The PDF renderer returned an unsupported page bitmap.");
-            token.ThrowIfCancellationRequested();
-            draw(bitmap, w, h);
+            if (StretchDIBits(dc, (printableWidth - w) / 2, (printableHeight - h) / 2 + top, w, bottom - top,
+                0, 0, page.Width, lines, buffer, ref header, 0, 0x00CC0020 /* SRCCOPY */) <= 0)
+                throw PrintingError("draw a page strip");
+            top = bottom;
         }
     }
 
-    private static bool IsRenderedBitmap(ReadOnlySpan<byte> data, int w, int h)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfoHeader
     {
-        if (data.Length < 54 || !data[..2].SequenceEqual("BM"u8)) return false;
-        int offset = BinaryPrimitives.ReadInt32LittleEndian(data[10..]);
-        int header = BinaryPrimitives.ReadInt32LittleEndian(data[14..]);
-        int depth = BinaryPrimitives.ReadUInt16LittleEndian(data[28..]);
-        int mode = BinaryPrimitives.ReadInt32LittleEndian(data[30..]);
-        int height = BinaryPrimitives.ReadInt32LittleEndian(data[22..]);
-        return header >= 40 && offset >= 54 && offset <= data.Length && header <= offset - 14 &&
-            BinaryPrimitives.ReadInt32LittleEndian(data[18..]) == w && (height == h || height == -h) &&
-            BinaryPrimitives.ReadUInt16LittleEndian(data[26..]) == 1 && depth is 24 or 32 &&
-            (mode == 0 || (mode == 3 && depth == 32 && offset >= 66)) &&
-            BinaryPrimitives.ReadInt32LittleEndian(data[46..]) == 0 &&
-            (long)((w * depth + 31) / 32 * 4) * h <= data.Length - offset;
+        public int Size, Width, Height;
+        public ushort Planes, BitCount;
+        public int Compression, ImageSize, XPelsPerMeter, YPelsPerMeter, ColorsUsed, ImportantColors;
     }
 
     private delegate bool Inventory(nint buffer, int size, out int needed, out int count);
@@ -279,6 +365,14 @@ internal static class WindowsPrinters
     private static extern bool EnumPortsW(string? server, uint level, nint data, int size, out int needed, out int count);
     [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool EnumMonitorsW(string? server, uint level, nint data, int size, out int needed, out int count);
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int DeviceCapabilitiesW(string name, string port, ushort capability, nint output, nint mode);
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool OpenPrinterW(string name, out nint printer, nint defaults);
+    [DllImport("winspool.drv", SetLastError = true)]
+    private static extern bool ClosePrinter(nint printer);
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int DocumentPropertiesW(nint window, nint printer, string name, nint output, nint input, int mode);
     [DllImport("gdi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateDCW(string driver, string device, string? output, nint devMode);
     [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
@@ -292,5 +386,5 @@ internal static class WindowsPrinters
     [DllImport("gdi32.dll")] private static extern int GetDeviceCaps(nint dc, int index);
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern int StretchDIBits(nint dc, int x, int y, int w, int h, int sourceX, int sourceY, int sourceW,
-        int sourceH, nint pixels, nint bitmapInfo, uint usage, uint operation);
+        int sourceH, [In] byte[] pixels, ref BitmapInfoHeader bitmapInfo, uint usage, uint operation);
 }

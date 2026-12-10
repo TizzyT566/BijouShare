@@ -49,6 +49,7 @@ internal static class NetworkRelaySelfTests
             check(catalog.NetworkServices?.Any(n => n.Id == share.Id && n.Access == NetworkServiceAccess.Both && n.Port == port) == true
                 && files.Entries!.All(n => n.Name != share.Name), "Authenticated service discovery is separate from the mounted file namespace");
         }
+        await PrinterTransportSelfTests.CheckRoutingAsync(store, device, Connect, check, token);
         using (var encrypted = await Connect())
         {
             check((await Open(encrypted, NetworkServiceProtocol.Tcp)).NetworkAccess == NetworkServiceAccess.Both,

@@ -91,6 +91,8 @@ internal static class ServerSetupSelfTests
         {
             var context = new DefaultHttpContext();
             context.Connection.RemoteIpAddress = IPAddress.Parse(remote);
+            context.Connection.LocalIpAddress = IPAddress.Loopback;
+            context.Connection.LocalPort = 5080;
             context.Request.Scheme = "http";
             context.Request.Host = HostString.FromUriComponent(host);
             if (origin is not null)
@@ -100,15 +102,15 @@ internal static class ServerSetupSelfTests
             return context;
         }
         Check(ServerSetupSecurity.IsLocalRequest(Context("127.0.0.1", "127.0.0.1:5080", "http://127.0.0.1:5080")) &&
-            ServerSetupSecurity.IsLocalRequest(Context("::1", "localhost:5080")) &&
-            ServerSetupSecurity.IsLocalRequest(Context("::ffff:127.0.0.1", "127.0.0.1:5080")),
-            "Server setup accepts same-origin loopback requests over IPv4, IPv6, and mapped IPv4");
+            !ServerSetupSecurity.IsLocalRequest(Context("::1", "localhost:5080")) &&
+            !ServerSetupSecurity.IsLocalRequest(Context("::ffff:127.0.0.1", "127.0.0.1:5080")),
+            "Server setup requires direct IPv4 requests to 127.0.0.1");
         Check(!ServerSetupSecurity.IsLocalRequest(Context("192.168.1.2", "127.0.0.1:5080")) &&
             !ServerSetupSecurity.IsLocalRequest(Context("127.0.0.1", "attacker.invalid:5080")) &&
             !ServerSetupSecurity.IsLocalRequest(Context("127.0.0.1", "127.0.0.1:5080", "https://attacker.invalid")) &&
             !ServerSetupSecurity.IsLocalRequest(Context("127.0.0.1", "127.0.0.1:5080", fetchSite: "cross-site")),
             "Server setup rejects remote clients, foreign Hosts and Origins, and cross-site requests");
-        var console = Context("127.0.0.1", "localhost:5080", "http://localhost:5080");
+        var console = Context("127.0.0.1", "127.0.0.1:5080", "http://127.0.0.1:5080");
         console.Connection.LocalPort = 5080;
         Check(ServerPortSettings.IsDirectWebEndpoint(console, 5080),
             "The direct console can change its own web port");
@@ -205,10 +207,9 @@ internal static class ServerSetupSelfTests
 
     private static async Task CheckTrayAsync(Action<bool, string> check)
     {
-        check(ServerTray.LocalAddress(["http://127.0.0.1:0", "https://localhost:5443"]) == new Uri("https://localhost:5443") &&
-            ServerTray.LocalAddress(["http://+:5200"]) == new Uri("http://127.0.0.1:5200") &&
-            ServerTray.LocalAddress(["http://[::]:5200"]) == new Uri("http://[::1]:5200"),
-            "The tray preserves configured management schemes and ports and maps wildcard listeners to loopback");
+        check(ServerTray.LocalAddress(["http://127.0.0.1:0", "https://127.0.0.1:5443"]) == new Uri("https://127.0.0.1:5443") &&
+            ServerTray.LocalAddress(["http://+:5200", "http://[::]:5200", "http://localhost:5200"]) == null,
+            "The tray requires an explicit, bound 127.0.0.1 console endpoint");
         check(ServerTray.LocalAddress(["file:///c:/", "https://outside.example", "http://person@localhost",
             "http://localhost/#data", "http://localhost/?x", "http://localhost/path"]) is null,
             "The server tray opens only local HTTP management roots");
@@ -222,16 +223,22 @@ internal static class ServerSetupSelfTests
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
+        var access = ServerConsoleAccess.Create(false);
+        builder.Services.AddSingleton(access);
         builder.Services.AddHostedService<ServerTrayEndpoint>();
         await using var app = builder.Build();
         app.Urls.Add("http://127.0.0.1:0");
+        app.Use(access.GuardAsync);
+        app.Use(access.GuardApiAsync);
+        app.MapGet("/api/session", () => "verified");
         await app.StartAsync();
         try
         {
             var expected = new Uri(app.Urls.Single());
             var actual = await ServerTrayEndpoint.ReadAsync((uint)Environment.ProcessId);
-            check(actual == expected && actual.Port > 0,
-                "The service tray channel returns the actual bound Kestrel address, including an ephemeral port");
+            check(actual is { AbsolutePath: "/launch", Fragment.Length: 65 } && actual.Port == expected.Port,
+                "The service tray issues a one-use access ticket for the actual bound Kestrel address");
+            await ServerConsoleSelfTests.RunAsync(access, actual!, check);
             var probes = 0;
             var opened = new List<Uri>();
             await ServerTray.OpenWhenReadyAsync(token => ++probes switch
@@ -240,7 +247,7 @@ internal static class ServerSetupSelfTests
                 2 => Task.FromResult<Uri?>(null),
                 _ => ServerTrayEndpoint.ReadAsync((uint)Environment.ProcessId, token)
             }, opened.Add, TimeSpan.FromSeconds(5));
-            check(probes == 3 && opened.SequenceEqual([expected]),
+            check(probes == 3 && opened.Count == 1 && opened[0].Port == expected.Port && opened[0].Fragment != actual!.Fragment,
                 "Post-install startup waits for the server and opens its actual port exactly once");
             try
             {
@@ -314,7 +321,7 @@ internal static class ServerSetupSelfTests
         using var pipe = NamedPipeServerStreamAcl.Create($"BijouShare.Server.Tray.{pid}", PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 512, 512, acl);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var expected = new Uri("http://127.0.0.1:5382");
+        var expected = new Uri("http://127.0.0.1:5382/launch#" + new string('A', 64));
         var query = new byte[1];
         async Task ReplyAsync()
         {

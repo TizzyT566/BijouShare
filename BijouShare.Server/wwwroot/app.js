@@ -90,10 +90,13 @@ async function api(path, method = 'GET', body, signal) {
   const timeout = setTimeout(() => controller.abort(), 30000);
   try {
     const response = await fetch('/api' + path, {
-      method, credentials: 'same-origin', signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-      headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf },
+      method, credentials: 'same-origin', redirect: 'error', signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf, 'X-BijouShare-Console': sessionStorage.getItem('BijouShare.Server.Access') || '' },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
+    if (response.status === 403) {
+      throw new Error('Open BijouShare Server from the system tray to verify your Windows account.');
+    }
     if (response.status === 401) {
       const message = path === '/login' ? 'Administrator name or password is incorrect.' : 'Your session ended. Sign in to continue.';
       showLogin();
@@ -372,7 +375,7 @@ function renderOverview() {
     <span class="row-icon">${icon(shareIcon(share.kind))}</span><div class="row-copy"><strong>${escapeHtml(share.name)}</strong><small class="mono">${escapeHtml(shareTarget(share))}</small></div>${enabled(share.enabled)}</li>`).join('');
   const events = activity.slice(0, 3).map(event => {
     const action = event.action.replace(/([a-z])([A-Z])/g, '$1 $2');
-    return `<li><span class="row-icon">${icon(event.result === 'OK' ? 'activity' : 'alert')}</span><div class="row-copy"><strong>${escapeHtml(action)}</strong><small>${escapeHtml(event.actor)}${event.result === 'OK' ? '' : ' · ' + escapeHtml(event.result)}</small></div><time datetime="${escapeHtml(event.time)}" title="${escapeHtml(new Date(event.time).toLocaleString())}">${escapeHtml(new Date(event.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</time></li>`;
+    return `<li><span class="row-icon">${icon(event.result === 'OK' ? 'activity' : 'alert')}</span><div class="row-copy"><strong>${escapeHtml(action)}</strong><small><bdi>${escapeHtml(event.actor)}</bdi>${event.fingerprint ? ' · ' + escapeHtml(event.fingerprint.slice(0, 16)) : ''}${event.result === 'OK' ? '' : ' · ' + escapeHtml(event.result)}</small></div><time datetime="${escapeHtml(event.time)}" title="${escapeHtml(new Date(event.time).toLocaleString())}">${escapeHtml(new Date(event.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</time></li>`;
   }).join('');
   return `<section class="server-hero overview-heading" aria-labelledby="overview-title"><div class="hero-copy"><p class="eyebrow">${icon('server')}Server overview</p><h1 id="overview-title" tabindex="-1">${escapeHtml(state.serverName)}</h1><div class="hero-meta"><span>${icon('network')}TCP <code>${state.filePort}</code></span><span class="hero-divider"></span><span>${icon('lock')}Encrypted file server</span></div>
       <div class="hero-actions">${newButton('Add share', 'shares')}<button type="button" data-new="invites">${icon('key')}Create invite</button></div></div></section>
@@ -422,26 +425,24 @@ function renderInvites() {
     }), 'Enrollment invites', 'Create an invite and share its link with the devices you want to enroll.');
 }
 
-function renderActivity() {
-  return heading('Activity', 'Recent connections, file changes, and administrative actions.') +
-    table(['Time', 'Actor', 'Action', 'Target', 'Result'], state.activity.map(event =>
-      `<tr><td><time datetime="${escapeHtml(event.time)}">${escapeHtml(new Date(event.time).toLocaleString())}</time></td><td>${escapeHtml(event.actor)}</td><td>${escapeHtml(event.action)}</td><td class="mono">${escapeHtml(event.target)}</td><td><span class="pill ${event.result === 'OK' ? '' : 'denied'}">${escapeHtml(event.result)}</span>${event.detail ? `<small>${escapeHtml(event.detail)}</small>` : ''}</td></tr>`), 'Recent events', 'Events appear here as the server is used.') +
-    '<p class="hint">The latest 200 retained audit events are shown. Complete daily audit files are stored on the server.</p>';
-}
-
 function renderSettings() {
   const browserPort = Number(location.port || (location.protocol === 'https:' ? 443 : 80));
   const canChangeWebPort = browserPort === state.webPort && state.webPortEditable !== false;
   let webPortHint = 'This page will reopen on the new port when the web UI is ready.';
   if (state.webPort == null) webPortHint = 'The web listener is managed by the server’s hosting configuration.';
   else if (!canChangeWebPort) webPortHint = 'To change this port, open the console directly from the BijouShare Server tray icon.';
-  else if (!isLoopbackAddress(location.hostname)) webPortHint = 'Allow the new port through your firewall before saving. This page will reopen on that port.';
   return heading('Settings', 'Manage device enrollment, server identity, listening ports, and administrator access.') +
     `<div class="settings-grid">${renderServerIdentity()}${renderConnectionLink()}` +
     `<section class="panel"><div class="panel-title"><h2>${icon('devices')}Device enrollment</h2></div>
       <form id="device-enrollment" class="password-form">
         <label class="check"><input type="checkbox" id="invite-only" name="inviteOnly" aria-describedby="enrollment-hint" ${state.inviteOnly ? 'checked' : ''}>Invite only</label>
         <p id="enrollment-hint" class="hint">Require a valid invite link for each new device. This pauses manual approvals. Approved devices can reconnect as usual.</p>
+        <label for="request-lifetime">Request lifetime (minutes)</label>
+        <input id="request-lifetime" name="pendingLifetimeMinutes" type="number" min="1" max="525600" required value="${escapeHtml(state.pendingLifetimeMinutes)}" aria-describedby="lifetime-hint">
+        <p id="lifetime-hint" class="hint">Measured from the first request. Reconnecting does not extend it. Explicit blocks never expire.</p>
+        <label for="requests-per-address">Pending requests per address</label>
+        <input id="requests-per-address" name="maxPendingPerAddress" type="number" min="1" max="2147483647" required value="${escapeHtml(state.maxPendingPerAddress)}" aria-describedby="quota-hint">
+        <p id="quota-hint" class="hint">Each IPv4 address or IPv6 /64 has its own queue. New requests replace the oldest when full. Lower limits apply immediately.</p>
         <p id="enrollment-error" class="error" role="alert"></p><button class="primary" type="submit">Save enrollment settings</button>
       </form></section>` +
     `<div class="panel"><div class="panel-title"><h2>${icon('server')}Server name</h2></div><form id="rename-server" class="password-form">
@@ -460,7 +461,7 @@ function renderSettings() {
       <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required maxlength="1024"></label>
       <label>New password<input name="newPassword" type="password" autocomplete="new-password" minlength="14" maxlength="1024" required aria-describedby="password-hint"></label>
       <label>Confirm new password<input name="confirmation" type="password" autocomplete="new-password" minlength="14" maxlength="1024" required></label>
-      <span class="hint" id="password-hint">At least 14 characters. Changing it ends existing administrator sessions.</span><p id="password-error" class="error" role="alert"></p><button type="submit" class="primary">Update password</button></form></div></div>`;
+      <span class="hint" id="password-hint">At least 14 characters. Changing it ends existing administrator sessions.</span><p id="password-error" class="error" role="alert"></p><button type="submit" class="primary">Update password</button></form></div>${renderRetention()}</div>`;
 }
 
 function render() {
@@ -491,6 +492,8 @@ function render() {
   stopTransferMonitor?.();
   $('#content').innerHTML = renderers[tab]();
   stopTransferMonitor = tab === 'overview' ? monitorOverview() : null;
+  if (tab === 'activity') showActivity();
+  if (tab === 'settings') bindRetention();
   $('#device-enrollment')?.addEventListener('submit', changeEnrollment);
   $('#rename-server')?.addEventListener('submit', changeServerName);
   $('#server-ports')?.addEventListener('submit', changeServerPorts);
@@ -620,7 +623,8 @@ function editShare(id) {
     field('name', 'Share name', share.name) +
     `<fieldset class="share-fields" data-share-kind="filesystem"><legend class="sr-only">File system target</legend>${field('localPath', 'Absolute server path', share.localPath, 'Examples: D:\\, D:\\Team, or D:\\Reports\\summary.pdf')}</fieldset>
     <fieldset class="share-fields" data-share-kind="network"><legend class="sr-only">Network service target</legend>
-      <label for="service-host">Destination host</label><input id="service-host" name="host" maxlength="254" placeholder="printer.lan" value="${escapeHtml(share.host)}" required>
+      <p class="address-warning" id="relay-warning"><strong>Check the destination before sharing.</strong> Connections come from this server. A local address or a change in DNS can give clients access to private services. Share only trusted hosts and ports.</p>
+      <label for="service-host">Destination host</label><input id="service-host" aria-describedby="relay-warning" name="host" maxlength="254" placeholder="printer.lan" value="${escapeHtml(share.host)}" required>
       <label for="service-port">Destination port</label><input id="service-port" name="port" type="number" min="1" max="65535" step="1" value="${escapeHtml(share.port)}" required>
       <label for="service-protocol">Protocol</label><select id="service-protocol" name="protocol">${[1, 2, 3].map(value => `<option value="${value}"${value === share.protocol ? ' selected' : ''}>${protocolLabel(value)}</option>`).join('')}</select>
     </fieldset>
@@ -787,21 +791,31 @@ async function changeEnrollment(event) {
   if (input.disabled) return;
   const epoch = viewEpoch, error = $('#enrollment-error');
   error.textContent = '';
-  input.disabled = true;
+  const settings = {
+    inviteOnly: input.checked,
+    pendingLifetimeMinutes: form.elements.pendingLifetimeMinutes.valueAsNumber,
+    maxPendingPerAddress: form.elements.maxPendingPerAddress.valueAsNumber
+  };
+  const fields = form.querySelectorAll('input');
+  fields.forEach(field => { field.disabled = true; });
   setBusy(form, true);
   try {
-    const saved = await api('/server/enrollment', 'POST', { inviteOnly: input.checked });
+    const saved = await api('/server/enrollment', 'POST', settings);
     if (!state || viewEpoch !== epoch) return;
-    ++stateLoadSequence;
-    state.inviteOnly = saved.inviteOnly;
-    render();
+    // Saving can expire or replace existing requests. Refresh the badge and list too.
+    Object.assign(state, settings);
+    try { if (!await reload()) return; }
+    catch {
+      if (state && viewEpoch === epoch) toast('Settings saved. Refresh to update device requests.');
+      return;
+    }
     if (tab === 'settings') $('#invite-only').focus({ preventScroll: true });
-    toast(saved.inviteOnly ? 'Invite-only enrollment enabled.' : 'Manual enrollment requests enabled.');
+    toast(saved.replaced ? `Settings saved. Requests replaced: ${saved.replaced}.` : 'Enrollment settings saved.');
   } catch (exception) {
     if (error.isConnected) error.textContent = exception.message;
     else if (viewEpoch === epoch) toast(exception.message);
   } finally {
-    input.disabled = false;
+    fields.forEach(field => { field.disabled = false; });
     setBusy(form, false);
   }
 }
@@ -835,9 +849,10 @@ async function changeServerPorts(event) {
     const saved = await api('/server/ports', 'POST', { filePort, webPort, expectedFilePort, expectedWebPort });
     if (webPortChanged) {
       // The server acknowledges only after the new listener is ready.
-      if (saved?.webPort !== webPort) throw new Error('Could not confirm the new web UI port. Reopen the console from the server tray icon.');
-      const destination = new URL(location.href);
+      if (saved?.webPort !== webPort || !/^[0-9A-F]{64}$/.test(saved?.launchTicket)) throw new Error('Could not confirm the new web UI port. Reopen the console from the server tray icon.');
+      const destination = new URL('/launch', location.origin);
       destination.port = String(webPort);
+      destination.hash = saved.launchTicket + '.settings';
       location.replace(destination.href);
       return;
     }

@@ -126,7 +126,8 @@ namespace BijouShare.Installer
                     Func<string, int> installWithAccount = null;
                     if (account != null)
                         installWithAccount = package => InstallWithAccount(package, account, out maintenance);
-                    code = RunPackage(operation, quiet, passive, installWithAccount);
+                    code = ServerConsoleOwner.Install(operation, unattended,
+                        () => RunPackage(operation, quiet, passive, installWithAccount));
                     if (maintenance) return code; // Maintenance reports its own service result.
                     if (account != null && (code == 0 || code == 3010 || code == 1641))
                         account.KeepLogonRight();

@@ -5,11 +5,8 @@ using BijouShare.Shared;
 namespace BijouShare.Server;
 
 // One dedicated authenticated transport carries one TCP stream or one UDP peer association.
-internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, ServerOptions options)
+internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
 {
-    private readonly object gate = new();
-    private readonly Dictionary<Guid, int> active = [];
-
     internal async Task ServeAsync(SecureTransport transport, RpcRequest request, Device device, CancellationToken token)
     {
         var id = request.Handle;
@@ -19,11 +16,6 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
             request.OutcomeId != 0 || request.RecoveryAttempt)
         {
             await Reject("InvalidParameter");
-            return;
-        }
-        if (!TryReserve(device.Id))
-        {
-            await Reject("NetworkServiceBusy");
             return;
         }
         try
@@ -57,40 +49,34 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
             using (remote)
             {
                 CheckPolicy();
-                audit.Write(device.Name, "OpenNetworkService", id.ToString());
+                audit.Write(device, "OpenNetworkService", id.ToString(), detail: $"{protocol} to {remote.RemoteEndPoint} · {target.Permissions}");
                 await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, NetworkAccess = target.Permissions }, token);
-                try { await PumpAsync(remote, transport, protocol, target.Permissions, CheckPolicy, token); }
+                var totals = new RelayTotals();
+                var result = "Interrupted";
+                try
+                {
+                    await PumpAsync(remote, transport, protocol, target.Permissions, CheckPolicy, totals, token);
+                    result = "OK";
+                }
                 catch (UnauthorizedAccessException)
                 {
+                    result = "AccessDenied";
                     // After switching frame types an authorization change terminates the channel.
-                    audit.Write(device.Name, "NetworkServiceAccess", id.ToString(), "AccessDenied");
+                    audit.Write(device, "NetworkServiceAccess", id.ToString(), "AccessDenied");
+                }
+                finally
+                {
+                    audit.WriteFrequent(device, "CloseNetworkService", id.ToString(), result,
+                        $"{protocol} · To service {totals.Sent} bytes · To client {totals.Received} bytes");
                 }
             }
         }
         catch (UnauthorizedAccessException) { await Reject("AccessDenied"); }
-        finally
-        {
-            lock (gate)
-            {
-                if (--active[device.Id] == 0) active.Remove(device.Id);
-            }
-        }
 
         async Task Reject(string code)
         {
-            audit.Write(device.Name, "OpenNetworkService", id.ToString(), code);
+            audit.Write(device, "OpenNetworkService", id.ToString(), code);
             await transport.SendAsync(RpcResponse.Fail(code) with { RequestId = request.RequestId }, token);
-        }
-    }
-
-    private bool TryReserve(Guid deviceId)
-    {
-        lock (gate)
-        {
-            int count = active.GetValueOrDefault(deviceId);
-            if (count >= Math.Clamp(options.MaxConnections / 2, 1, 32)) return false;
-            active[deviceId] = count + 1;
-            return true;
         }
     }
 
@@ -120,8 +106,14 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
         throw lastError ?? new SocketException((int)SocketError.HostUnreachable);
     }
 
+    private sealed class RelayTotals
+    {
+        public long Sent;
+        public long Received;
+    }
+
     private static async Task PumpAsync(Socket remote, SecureTransport transport, NetworkServiceProtocol protocol,
-        NetworkServiceAccess access, Action checkPolicy, CancellationToken token)
+        NetworkServiceAccess access, Action checkPolicy, RelayTotals totals, CancellationToken token)
     {
         bool tcp = protocol == NetworkServiceProtocol.Tcp;
         int maxPayload = tcp ? RelayFrame.MaxStreamPayload : RelayFrame.MaxDatagramPayload;
@@ -193,10 +185,15 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
                         var count = await remote.SendAsync(frame.Data.AsMemory(sent), SocketFlags.None, stop);
                         if (count == 0) throw new EndOfStreamException();
                         sent += count;
+                        totals.Sent += count;
                     }
                 }
-                else if (await remote.SendAsync(frame.Data.AsMemory(), SocketFlags.None, stop) != frame.Data.Length)
-                    throw new IOException("Incomplete UDP datagram.");
+                else
+                {
+                    var sent = await remote.SendAsync(frame.Data.AsMemory(), SocketFlags.None, stop);
+                    totals.Sent += sent;
+                    if (sent != frame.Data.Length) throw new IOException("Incomplete UDP datagram.");
+                }
             }
         }
 
@@ -212,6 +209,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit, Serve
                     if (tcp && count == 0) break;
                     Interlocked.Exchange(ref lastActive, Environment.TickCount64);
                     await transport.SendAsync(new RelayFrame(count == buffer.Length ? buffer : buffer[..count]), stop);
+                    totals.Received += count;
                 }
             }
             if (tcp) await transport.SendAsync(new RelayFrame([], End: true), stop);

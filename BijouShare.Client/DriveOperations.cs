@@ -78,7 +78,7 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             "Disconnected" => unchecked((NtStatus)0xC000009D),
             "OutcomeUnknown" => unchecked((NtStatus)0xC0000185), // STATUS_IO_DEVICE_ERROR
             "Timeout" => NtStatus.IoTimeout,
-            "PendingApproval" or "DeviceRejected" or "DeviceBlocked" or "ServerIdentityChanged" or "ServerIdentityConflict" or "AuthenticationFailed" => NtStatus.AccessDenied,
+            "PendingApproval" or "EnrollmentReplaced" or "DeviceRejected" or "DeviceBlocked" or "ServerIdentityChanged" or "ServerIdentityConflict" or "AuthenticationFailed" => NtStatus.AccessDenied,
             "NotSameDevice" => unchecked((NtStatus)0xC00000D4),
             _ => NtStatus.Unsuccessful
         },

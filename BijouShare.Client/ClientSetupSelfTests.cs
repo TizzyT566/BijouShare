@@ -21,6 +21,8 @@ internal static class ClientSetupSelfTests
         using var pump = new ClientActivation(settings, management, access, NullLogger<ClientActivation>.Instance);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var link = new WadUri("first-host", 7443, new string('1', 64), new string('s', 32));
+        var notices = new List<bool>();
+        management.PendingLinks.ReviewRequested += notices.Add;
         Task listener = Task.CompletedTask;
         try
         {
@@ -60,12 +62,17 @@ internal static class ClientSetupSelfTests
             var warm = new WadUri("second-host", 7443, new string('2', 64), new string('t', 32));
             await ClientActivation.DeliverProtocolLinkAsync(directory, warm,
                 _ => throw new InvalidOperationException("A warm URI activation started another client."), deadline.Token);
-            var saved = ClientSettings.Load(path);
-            check(!saved.SetupComplete && saved.DriveSnapshot().Length == 0 && connections.Snapshot().Length == 0 &&
-                saved.Servers.Count == 2 && saved.ForServer(saved.Servers[0]).GetInviteCode() == link.InviteCode &&
-                saved.ForServer(saved.Servers[1]).GetInviteCode() == warm.InviteCode &&
-                !File.ReadAllText(path).Contains(link.InviteCode!, StringComparison.Ordinal),
-                "Cold and warm activations wait for a private-pipe acknowledgment after saving the protected invite with no mounted drive");
+            var pending = management.PendingLinks.Snapshot();
+            check(!File.Exists(path) && settings.Servers.Count == 0 && connections.Snapshot().Length == 0 &&
+                pending.Length == 2 && pending.All(p => p.HasInvite && p.MountPoint is null) && notices is [true],
+                "Cold and warm protocol launches queue private confirmations without saving, connecting or repeatedly launching the console");
+            try { await management.ConfirmLinkAsync(pending[0].Id); throw new InvalidOperationException("Connected before setup."); }
+            catch (ArgumentException) { }
+            await management.UpdateDeviceAsync("Test device");
+            settings.AddDrive("N:");
+            try { await management.ConfirmLinkAsync(pending[0].Id); throw new InvalidOperationException("Retargeted a pending link."); }
+            catch (ArgumentException) { }
+            check(settings.Servers.Count == 0, "A pending link cannot silently move from no drive to a newly created drive");
         }
         finally
         {

@@ -17,6 +17,9 @@ public static class PerformanceBenchmarks
         var clock = new CryptoTestClock();
         var fixture = ServerSelfTests.CreateFixture(root, identityKem, clock);
         var (store, options, device, privateKey, publicKey) = fixture;
+        // The existing eight-way handshake measurement intentionally uses one loopback source.
+        const int parallelHandshakes = 8;
+        options.MaxPendingHandshakesPerAddress = parallelHandshakes;
         var export = Path.Combine(root, "share");
         var directory = Path.Combine(export, "many-files");
         Directory.CreateDirectory(directory);
@@ -251,7 +254,7 @@ public static class PerformanceBenchmarks
                     await writer.CallAsync(new() { Operation = "Close", Handle = opened.Handle, OutcomeId = ++outcome }, timeout.Token);
                     await writer.CallAsync(new() { Operation = "EndSession" }, timeout.Token);
                 }
-                await Measure("parallel-8-handshakes-and-pings", 0, 8, () => Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+                await Measure($"parallel-{parallelHandshakes}-handshakes-and-pings", 0, parallelHandshakes, () => Task.WhenAll(Enumerable.Range(0, parallelHandshakes).Select(async _ =>
                 {
                     var (client, rpc) = await Connect();
                     using (client)
@@ -272,6 +275,7 @@ public static class PerformanceBenchmarks
         File.WriteAllBytes(destination, Wire.Encode(new
         {
             environment = "same-machine encrypted TCP; warm OS file cache; isolated generated data",
+            options.MaxPendingHandshakesPerAddress,
             chunkBytes = Wire.MaxChunk,
             fixture = root,
             results

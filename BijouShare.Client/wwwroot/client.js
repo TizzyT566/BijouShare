@@ -12,7 +12,9 @@ if (launch.has('access')) {
   history.replaceState(null, '', location.pathname + location.search);
 }
 const descriptions = {
+  ServerBusy: ['Server busy', 'The server has reached its connection limit. Retrying automatically.', 'waiting'],
   PendingApproval: ['Awaiting approval', 'An administrator must approve this device and choose its groups.', 'waiting'],
+  EnrollmentReplaced: ['Request replaced', 'Too many enrollment requests came from this address. A newer request replaced yours. Try again later or use a valid invite link.', 'waiting'],
   InviteRequired: ['Invite only', 'This server is invite only. Ask its administrator for a valid invite link, then paste the complete link into Connect a server.', 'blocked'],
   DeviceRejected: ['Blocked', 'An administrator must explicitly approve this device before it can connect.', 'blocked'],
   DeviceBlocked: ['Blocked', 'An administrator must enable this device before it can connect.', 'blocked'],
@@ -187,7 +189,7 @@ function renderDrive(view, drive, servers) {
   panel.querySelector('.server-total').textContent = String(servers.length);
   const linkTarget = panel.querySelector('.link-target');
   linkTarget.hidden = state.drives.length < 2;
-  linkTarget.textContent = state.drives.length < 2 ? '' : 'Opening a wad:// link outside this page adds its server to drive ' + state.mountPoint.slice(0, 2) + '.';
+  linkTarget.textContent = state.drives.length < 2 ? '' : 'Links opened outside this page target drive ' + state.mountPoint.slice(0, 2) + ' after you confirm.';
   panel.querySelector('.remove-drive').disabled = servers.length > 0;
   panel.querySelector('.remove-help').textContent = servers.length ? 'Disconnect the servers on this drive before removing it.' : '';
   const list = panel.querySelector('.server-list');
@@ -261,6 +263,11 @@ function render(next) {
   $('#service-notice').hidden = true;
   $('#setup').hidden = state.setupComplete;
   $('#dashboard').hidden = !state.setupComplete;
+  const links = state.pendingLinks ?? [];
+  $('#setup-links').hidden = !links.length;
+  $('#link-review').hidden = !links.length;
+  $('#link-count').textContent = links.length === 1 ? 'Server link awaiting review' : links.length + ' server links awaiting review';
+  $('#link-next').textContent = links.length ? linkAddress(links[0]) : '';
   if (!state.setupComplete) {
     monitorTransfers(false);
     networkServiceView.show(false);
@@ -292,12 +299,43 @@ function render(next) {
   const preferredTab = document.getElementById('tab-' + preferred);
   const fallback = driveViews.values().next().value?.panel.id || 'add';
   selectView(preferredTab?.getAttribute('role') === 'tab' ? preferred : fallback, false);
+  if (links.length && !previous?.setupComplete) reviewLink();
   if (previous) {
     const rejected = state.servers.find(server => server.error === 'InviteRequired' &&
       !previous.servers.some(old => old.mountPoint === server.mountPoint && old.host === server.host &&
         old.port === server.port && old.error === 'InviteRequired'));
     if (rejected) toast(`${rejected.host}:${rejected.port} is invite only. Ask its administrator for a valid invite link.`);
   }
+}
+
+const linkDialog = $('#link-dialog');
+function linkAddress(link) {
+  return (link.host.includes(':') ? '[' + link.host + ']' : link.host) + ':' + link.port;
+}
+function reviewLink() {
+  const link = state.pendingLinks?.[0];
+  if (!link || linkDialog.open) return;
+  // Keep the exact selection for the lifetime of this dialog, including across polls in flight.
+  linkDialog.dataset.id = link.id;
+  $('#link-address').textContent = linkAddress(link);
+  $('#link-fingerprint').textContent = link.fingerprint;
+  $('#link-drive').textContent = link.mountPoint || 'No drive yet. Services and printers are available now. Files will appear on your first drive.';
+  $('#link-invite').textContent = link.hasInvite ? 'Included. Connecting replaces any saved invite for this server on this drive.' : 'None. Any saved invite will be kept.';
+  $('#link-expires').textContent = new Date(link.expiresAt).toLocaleTimeString();
+  $('#link-error').textContent = '';
+  linkDialog.showModal();
+}
+$('#review-link').addEventListener('click', reviewLink);
+$('#link-later').addEventListener('click', () => linkDialog.close());
+linkDialog.addEventListener('close', () => { if (!busy) pollState(); });
+for (const action of ['confirm', 'dismiss']) {
+  const button = $('#link-' + action);
+  button.addEventListener('click', () => submit(button, $('#link-error'), async () => {
+    const next = await api('/pending-links/' + action, 'POST', {id:linkDialog.dataset.id});
+    linkDialog.close();
+    render(next);
+    toast(action === 'confirm' ? 'Server saved. Connecting…' : 'Server link dismissed.');
+  }));
 }
 
 async function reload() {

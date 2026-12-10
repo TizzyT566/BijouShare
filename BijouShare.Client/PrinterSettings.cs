@@ -3,7 +3,12 @@ using BijouShare.Shared;
 
 namespace BijouShare.Client;
 
-internal sealed record PrinterSetting(string ServerId, Guid ShareId, string ServerName, string Name, int Port);
+internal sealed record PrinterSetting(string ServerId, Guid ShareId, string ServerName, string Name, int Port,
+    PrinterResolution? Resolution = null)
+{
+    // Changing the print preference must not replace a listener or interrupt a job.
+    internal (string ServerId, Guid ShareId) Key => (ServerId, ShareId);
+}
 
 public sealed partial class ClientSettings
 {
@@ -33,6 +38,8 @@ public sealed partial class ClientSettings
             ServerIdentityNaming.ValidateId(printer.ServerId);
             ValidateName(printer.ServerName, "server name");
             ValidateName(printer.Name, "printer name");
+            if (printer.Resolution is { IsValid: false })
+                throw new InvalidDataException("The saved printer resolution is invalid.");
         }
     }
 }

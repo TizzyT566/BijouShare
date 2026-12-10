@@ -1,0 +1,586 @@
+# BijouShare client protocol and security guide
+
+**Target: BijouShare 2.7.0 · wire version 7 · raster print version 2.** This guide describes how to implement a client against the server in this repository. The protocol runs over a TCP byte stream. A client can implement file access without a Windows drive, network services without a filesystem, or printing without either. All three use the same device identity, server pin, handshake and encrypted record layer.
+
+For the smallest useful client, implement these steps in order.
+
+1. [Import a trusted link](#onboarding-and-local-state) and create a persistent identity for the local user.
+2. [Authenticate both sides](#hybrid-authentication-and-encrypted-records). Reproduce the [test vectors](#interoperability-checks) before troubleshooting a live server.
+3. [Complete enrollment and check readiness](#enrollment-and-session-lifecycle). A valid proof alone grants no access.
+4. [Encode binary RPCs](#rpc-plaintext-and-dispatch) and run the [minimal file read](#minimal-file-read) one request at a time.
+5. Implement [renewal](#renewal-and-reconnection), [lost reply recovery](#lost-replies-and-mutations) and [file authorization](#file-namespace-authorization-and-operations) before enabling writes.
+6. Add [network services and printing](#network-services-and-shared-printers) only if the client can enforce their local security requirements. Run the [conformance checks](#conformance-checks) for every feature exposed.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as BijouShare file service
+    C->>S: ClientHello
+    S->>C: ServerHello with generation offer
+    Note over C: Validate keys and full server pin
+    C->>S: ClientKeyExchange
+    S->>C: ServerProof
+    Note over C: Verify transcript and server proof
+    C->>S: ClientProof
+    Note over C,S: All subsequent records use AES-256-GCM
+    opt ClientHello requested invite enrollment
+        C->>S: Enroll with invite code
+    end
+    S->>C: Ready or error
+    Note over C,S: Stop on error. Choose one role per successful socket.
+    alt Resumable files
+        C->>S: ResumeSession, then file RPCs
+    else Catalog only
+        C->>S: ListNetworkServices
+    else Dedicated network socket
+        C->>S: OpenNetworkService, then relay after acceptance
+    else Dedicated print socket
+        C->>S: OpenRasterPrintJobV2, then staged upload and commit
+    end
+```
+
+“Ready” is the name used here for the first encrypted response. There is no `Ready` operation. Use UTF-8 without a BOM, camelCase JSON properties, a maximum JSON depth of 32 and the exact enum names shown below. Each JSON Lines example shows independent objects. Newlines in the documentation never delimit packets. Multibyte lengths in the **outer** framing are big-endian. Lengths in the **inner** binary RPC and print manifest are little-endian.
+
+## Onboarding and local state
+
+WAD stands for **Web Attached Data**. Accept these two forms from a trusted administrator.
+
+```text
+wad://host:port/full-server-fingerprint
+wad://host:port/full-server-fingerprint#invite-code
+```
+
+- Match the scheme case-insensitively. Require a valid DNS name, IPv4 address or bracketed IPv6 literal. Normalize internationalized DNS names for connection. Require an explicit decimal port of 1–5 digits in 1–65535. Limit the full input to 2,048 UTF-16 code units. Reject user info, query parameters, whitespace, backslashes, extra path segments and trailing slashes.
+- Require exactly 64 lowercase hexadecimal fingerprint characters. The optional fragment is exactly 32 characters matching `[A-Za-z0-9_-]{32}`, the unpadded Base64url encoding of 24 random bytes. Send the original case-sensitive text without `#` only in the encrypted enrollment request. Never include it in logs, telemetry or a displayed endpoint.
+- Treat external links as untrusted input. Before DNS resolution or connection, show the host, port, complete fingerprint, target drive if applicable and whether an invite is present. Require explicit confirmation of that exact link. A changed invite invalidates earlier confirmation even if every visible field matches. The Windows client holds at most eight such links in memory for ten minutes, discarding the oldest when full. Pasting a link and pressing **Connect** is an explicit action.
+- Verify the fingerprint through a trusted channel. Anyone who can replace the entire link can substitute another server and pin. Store the expected full fingerprint before connecting. Check it on **every** connection, even after a DNS, address, port or server name change. Never let a new link silently replace an existing pin. A mismatched identity requires a deliberate new trust decision.
+- Keep keys, pins, per-user grants, queued jobs and any pending invite private to the local account. The Windows client uses `%USERPROFILE%\.bijoushare`, restricted file access and current-user DPAPI for secrets, including the P-256 PKCS#8 private key and ML-KEM seed. Use equivalent OS protections elsewhere. After authenticated success, save the verified identity keys and discard the matching pending invite. Protect concurrent updates so an old connection cannot clear a newer invitation.
+- The Windows mount displays `ServerName_` followed by the first 16 hex digits of `serverId`. Use the full fingerprint for security, storage and cache isolation. Changing a name preserves the identity. For a new device identity generate **both** keys again. The server rejects reuse of either public key under a conflicting identity. An internal device GUID cannot replace the full fingerprint.
+
+## Hybrid authentication and encrypted records
+
+These rules apply to **every TCP connection**, including additional sockets for files, relays and printing. A generation ID or a file lease never replaces mutual authentication. Use the file-service endpoint, normally TCP 7443. There is no HTTP, TLS, compression, cipher negotiation or plaintext application fallback on this socket.
+
+### Identities and encodings
+
+Generate and protect one persistent P-256 ECDH key pair and one persistent **ML-KEM-768** key pair per client identity. The Windows client uses a separate identity for each Windows user. Retain both across reconnects, reboots, device renames and server changes. The server also has a persistent pair of each type. Replacing either public key changes the identity. Use a cryptographic random generator and a vetted provider that implements the final ML-KEM standard and validates imported keys. Older Kyber encodings are incompatible.
+
+In the formulas, `||` concatenates raw bytes, `H` is SHA3-256, `hex` is lowercase hexadecimal and slices exclude the end index. `H` always produces 32 bytes. Preserve leading zero bytes.
+
+- A P-256 public key is canonical DER SubjectPublicKeyInfo, exactly 91 bytes. Use the hex prefix `3059301306072a8648ce3d020106082a8648ce3d03010703420004` followed by affine X and Y, each 32 unsigned big-endian bytes. Validate the curve, point, entire DER input and canonical re-encoding.
+- An ML-KEM-768 public key is the raw 1,184-byte encapsulation key. Each ciphertext is 1,088 bytes. Each shared secret is 32 bytes. Private keys and private seeds never go on the wire.
+- Both `deviceId` and `serverId` use `hex(H(persistentP256Spki || persistentMlKemPublic))`. Use all 64 characters. Display names, shortened folder suffixes, GUIDs, hostnames and IP addresses have no role in this calculation.
+- For each socket generate fresh ephemeral P-256 and ML-KEM key pairs and a fresh random 32-byte client nonce. The server generates its own fresh P-256 key pair, 32-byte nonce and two encapsulations. Ephemeral public keys must differ from their corresponding identity keys.
+
+### Plain handshake messages
+
+Each of the following five messages has a four-byte **signed big-endian** length followed by exactly that many bytes of UTF-8 JSON, no BOM or terminator. Reject lengths outside 2 through 16,384 before allocating. Read exactly the requested number of bytes even when TCP splits or coalesces writes. The server allows 3 seconds from acceptance for the complete first frame and 10 seconds total for authentication, including an invite if applicable. Start the client's monotonic lifetime clock just before sending ClientHello.
+
+1. Client sends `ClientHello`.
+2. Server sends `ServerHello`. Verify the expected fingerprint and every field before proceeding.
+3. Client sends `ClientKeyExchange` with a new encapsulation to the server's persistent ML-KEM key.
+4. Server sends `ServerProof`. Verify its 32 decoded bytes in constant time before sending the client proof.
+5. Client sends `ClientProof`. Switch immediately to encrypted records. An invite, if used, goes inside the encrypted `Enroll` request. Otherwise wait for the encrypted ready response. Neither proof is an enrollment or authorization decision.
+
+The type comes from the message position. No type field wraps the JSON. All five messages are **visible to passive observers**, including device and server names, fingerprints, public keys, generation offers and the fact that an invite is being used. Never put the invite code, a private key, file data or an administrator credential in this exchange.
+
+The tables give the exact **serialization order** used in the proof transcript. Bytes use standard padded Base64 (`+` and `/` alphabet). JSON strings and byte arrays differ in escaping as detailed below.
+
+| ClientHello property | Value |
+|---|---|
+| `version` | Number `7` |
+| `deviceId` | Client fingerprint string |
+| `nonce` | 32 random bytes |
+| `ephemeralPublicKey` | Client ephemeral P-256 SPKI bytes |
+| `allowGenerationRenewal` | `true` for the named primary connection. Use `false` for unnamed auxiliary connections. |
+| `cryptoSuite` | Exact string `P256-MLKEM768-SHA3-256-AES256GCM` |
+| `mlKemPublicKey` | Client ephemeral ML-KEM public bytes |
+| `identityMlKemPublicKey` | Client persistent ML-KEM public bytes |
+| `clientPublicKey` | **String** containing canonical, padded Base64 of client persistent P-256 SPKI |
+| `deviceName` | Name on the primary connection, including reconnects. Nonblank, trimmed, at most 100 UTF-16 code units, without control characters. Use JSON `null` for an already enrolled auxiliary connection. |
+| `inviteEnrollment` | `true` only when a named connection will present an invite |
+| `binaryPayloads` | Use `true` for the full protocol, including session resume, relays and printing |
+
+| ServerHello property | Required validation or use |
+|---|---|
+| `nonce` | 32 bytes |
+| `ephemeralPublicKey` | Valid server ephemeral P-256 SPKI, distinct from its identity SPKI |
+| `version` | Exactly `7` |
+| `cryptoSuite` | Exactly the ClientHello suite |
+| `serverId` | Equal to the full expected fingerprint from the trusted link or saved pin |
+| `serverName` | 1 to 100 ASCII letters, digits or hyphens |
+| `globalIdentityPublicKey` | Server persistent P-256 SPKI bytes |
+| `serverMlKemPublicKey` | Server persistent ML-KEM public bytes. Recompute the server fingerprint from these two persistent keys and require equality with the pin as well. |
+| `mlKemCiphertext` | Server encapsulation to client **ephemeral** ML-KEM key |
+| `identityMlKemCiphertext` | Server encapsulation to client **persistent** ML-KEM key |
+| `inviteEnrollment` | Exact echo of the client's flag |
+| `generation` | Required object below |
+| `pendingApproval` | Boolean. Reject `true` on an unnamed connection. A pending device can become approved via the encrypted invite exchange. |
+
+`generation` has properties `intent`, `previous`, `id`, `remainingMs`, `policy`, in that order. GUIDs are lowercase hyphenated strings in `8-4-4-4-12` form. The zero GUID is `00000000-0000-0000-0000-000000000000`. Reject a zero `id`. Require integer `remainingMs` in `1..policy.maxAgeSeconds * 1000`.
+
+| Intent string | Required relationship |
+|---|---|
+| `Create` | `previous` is the zero GUID |
+| `Attach` | `previous == id`. This socket shares the remaining lifetime of the generation and derives independent traffic keys. |
+| `Replace` | Client authorized renewal on a named connection, `previous` is nonzero and `previous != id` |
+
+`policy` must contain these JSON numbers in this order. Validate the ranges even if your implementation usually connects to a default installation.
+
+| Field | Default | Inclusive range |
+|---|---:|---:|
+| `maxAgeSeconds` | 60 | 5–3,600 |
+| `maxBytes` | 1,073,741,824 | 4,194,304–1,073,741,824 |
+| `maxFrames` | 1,048,576 | 64–1,048,576 |
+| `renewalPercent` | 70 | 50–90 |
+
+`ClientKeyExchange` is `{"mlKemCiphertext":"<base64>"}`. Both proof messages are `{"proof":"<base64>"}`, with the appropriate role's proof. Do not wrap these fields in additional objects or Base64-encode an already encoded string.
+
+### Transcript and key schedule
+
+The reference implementation hashes a **fresh serialization of the typed objects**. Build the following UTF-8 bytes by replacing the three placeholders with the JSON objects themselves. Do not include frame lengths, a trailing newline, proof messages or any spaces outside strings.
+
+```text
+{"protocol":"BijouShare-v7","client":CLIENT_HELLO,"server":SERVER_HELLO,"exchange":CLIENT_KEY_EXCHANGE}
+```
+
+Match `Shared/Models.cs` and `KeyAgreement.Transcript` in `Shared/Security.cs`. Emit the keys in the listed order, including `false` and `null` fields. Use lowercase JSON booleans, ordinary decimal integers, the exact enum spelling above and the original Unicode code points without normalization. Reject duplicate fields and ambiguous encodings. A serializer that sorts keys will fail proof verification.
+
+**Escaping affects authentication.** .NET 10 writes Base64 byte arrays directly, including literal `+`. In an ordinary string, including `clientPublicKey`, it writes `+` as `\u002B`. To reproduce the .NET default encoder for these strings, emit printable ASCII unchanged except for double quote, ampersand, apostrophe, plus, less-than, greater-than and grave accent, which use `\uXXXX` with uppercase hex digits. Emit a backslash as `\\`. Escape non-ASCII as `\uXXXX` per UTF-16 code unit, including both units for a supplementary character. The name validators exclude control characters. No escaping of `/` is needed.
+
+Use raw ECDH agreements, each the 32-byte big-endian X coordinate. Avoid APIs that implicitly run a KDF on ECDH output. The client computes the following, where `encapsulate` returns a ciphertext and a shared secret.
+
+```text
+staticEc       = ECDH(clientPersistentPrivate, server.globalIdentityPublicKey)
+ephemeralEc    = ECDH(clientEphemeralPrivate,  server.ephemeralPublicKey)
+clientKem      = decapsulate(clientPersistentKemPrivate, server.identityMlKemCiphertext)
+(ct, serverKem)= encapsulate(server.serverMlKemPublicKey)
+ephemeralKem   = decapsulate(clientEphemeralKemPrivate, server.mlKemCiphertext)
+exchange.mlKemCiphertext = ct
+
+T = H(transcriptBytes)
+Z = H(H(staticEc || ephemeralEc) || H(clientKem || serverKem || ephemeralKem))
+D(label) = H(00 00 00 01 || Z || ASCII("BijouShare-v7/key-schedule/") || ASCII(label) || T)
+```
+
+The counter is four literal bytes, big-endian one, for **each** output. No separators, lengths, NULs or extra time value enter `D`. Use the following purpose strings verbatim, including spaces and case.
+
+| Output | Derivation |
+|---|---|
+| Expected ServerProof | `D("server proof")` |
+| ClientProof | `D("client proof")` |
+| Client → server AES-256 key | `D("client traffic key")` |
+| Server → client AES-256 key | `D("server traffic key")` |
+| Client → server nonce prefix | `D("nonce prefixes")[0:4]` |
+| Server → client nonce prefix | `D("nonce prefixes")[4:8]` |
+| Diagnostic session fingerprint | `hex(D("session fingerprint"))`. This identifies a transport only. |
+
+ML-KEM decapsulation can return an unrelated secret for a malformed ciphertext. Always verify the proof. Close the socket on malformed input, failed validation, fingerprint mismatch, proof failure or an incomplete exchange. Never repin automatically, downgrade cryptography or interpret an unauthenticated disconnect as approval or rejection. Erase ephemeral private keys, shared secrets and temporary key material on success and failure. Dispose of traffic keys on retirement.
+
+### AES-256-GCM record layer
+
+Maintain distinct send and receive keys, prefixes, counters and byte totals. Both sequence numbers start at **zero on each new socket**. Serialize sends in wire order and consume incoming frames in wire order. One send and one receive can run concurrently. For each record use the following construction.
+
+```text
+P = encoded application message
+N = directionPrefix[4] || uint64_big_endian(directionSequence)
+(C, tag) = AES_256_GCM_encrypt(directionKey, nonce=N, plaintext=P, associatedData=N)
+wire = int32_big_endian(len(C) + 16) || C || tag[16]
+```
+
+The nonce is exactly 12 bytes and doubles as the entire associated data. The length prefix is outside the ciphertext. No nonce, direction byte, sequence number or generation ID travels in the clear record. Verify the tag before parsing or acting on any plaintext. Increment the appropriate sequence once per record. Never reuse a sequence with the same key, including after a canceled write, partial I/O, failed authentication or reconnect. Discard the whole transport on any such error.
+
+Reject a declared encrypted body size outside `16..2,097,152` before allocation. When receiving relay or raster data frames, enforce the smaller ceiling of `65,554` bytes including the tag. Track `len(P)`, including the application envelope and excluding the four-byte length and tag. Count encrypted enrollment and ready messages too. With no invite the server's ready is its record 0 and the first client RPC is client record 0. With an invite, `Enroll` consumes client record 0 and the first application RPC uses client record 1.
+
+Before each operation check elapsed monotonic time against `remainingMs` from the start of negotiation and enforce both frame and byte budgets **per direction**. Receiving a frame must not extend the deadline. Never process a record that exceeds a budget. Reaching either hard count exactly exhausts that transport in both directions. Renew early so a reply and subsequent work can complete. A server generation change or authorization change may close the connection earlier.
+
+### Interoperability checks
+
+For a fingerprint-only check, use the 91-byte SPKI below with 1,184 zero bytes as the synthetic ML-KEM input. The expected fingerprint is `709c897923c6641ab9fc76a96723b4515e884c41a8a563d24391d08030a50140`. Never use these inputs as a real identity.
+
+```text
+3059301306072a8648ce3d020106082a8648ce3d03010703420004
+6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+```
+
+These vectors intentionally isolate serializer and primitive mistakes. The shortened fields below form a **serialization-only** fixture and cannot authenticate. Place each of the following three lines, in order, into the transcript wrapper above. Exclude line breaks. In `deviceName` the original text contains `A+B` followed by less-than, ampersand, é and a double quote. A byte array `FB FF` encodes as `+/8=`, while the string with the same value escapes its plus sign.
+
+```jsonl
+{"version":7,"deviceId":"dev","nonce":"+/8=","ephemeralPublicKey":"+/8=","allowGenerationRenewal":true,"cryptoSuite":"P256-MLKEM768-SHA3-256-AES256GCM","mlKemPublicKey":"+/8=","identityMlKemPublicKey":"+/8=","clientPublicKey":"\u002B/8=","deviceName":"A\u002BB\u003C\u0026\u00E9\u0022","inviteEnrollment":false,"binaryPayloads":true}
+{"nonce":"+/8=","ephemeralPublicKey":"+/8=","version":7,"cryptoSuite":"P256-MLKEM768-SHA3-256-AES256GCM","serverId":"srv","serverName":"Box","globalIdentityPublicKey":"+/8=","serverMlKemPublicKey":"+/8=","mlKemCiphertext":"+/8=","identityMlKemCiphertext":"+/8=","inviteEnrollment":false,"generation":{"intent":"Create","previous":"00000000-0000-0000-0000-000000000000","id":"01234567-89ab-cdef-0123-456789abcdef","remainingMs":60000,"policy":{"maxAgeSeconds":60,"maxBytes":1073741824,"maxFrames":1048576,"renewalPercent":70}},"pendingApproval":false}
+{"mlKemCiphertext":"+/8="}
+```
+
+Expected transcript digest `496abe91fc07f7ce85b1e96fb869c206dfaadc3ea9168085adb58bf14479a565`.
+
+For a separate KDF check, let `V` be the 192 consecutive bytes `00 01 … BE BF`. Assign its six consecutive 32-byte blocks to `staticEc`, `ephemeralEc`, `clientKem`, `serverKem`, `ephemeralKem` and `T`, respectively. Here `T` is already a digest. These values correspond to `Shared/HybridSelfTests.cs`.
+
+```text
+Z                   872c95f69e4e254ee0d0580c20693063903f42e0c9cd3d14f8e397a937b28757
+server proof        b0fc73835f741f0a27e8a8f819e10057e8d328e65d4929d2a74e64e9a099d6e3
+client proof        50f36a5728d4ada479a907d871a95e6f7b5395bf506e5d9419480ec48bf159e3
+client traffic key  9ea12841d0cc6bd462d3324c899cef6f6c61a87dd6949ea0a45b1ad444ddc062
+server traffic key  e3a1d1ae0ff8aa36f5bf8e3fd0f56ba424ded8b5942ed347b060028f6b53a769
+client nonce prefix d74bb5d7
+server nonce prefix 6c2c3bd0
+session fingerprint 7d0427529054e53bed4a708d08766474b6f98aad859267cba4dca932352264c5
+```
+
+### Encrypted frame examples
+
+Use the traffic keys and nonce prefixes in the preceding KDF fixture. These are complete records including their four-byte lengths and 16-byte tags. Each example gives the exact JSON metadata followed by the full wire bytes in hex. Use the [binary RPC header](#rpc-plaintext-and-dispatch) with absent payload. These minimal objects are valid decoder inputs. A writer that serializes extra default properties will produce different bytes.
+
+Assume no invite and a connection without a file lease. The first client request starts with plaintext `01 22 00 00 00 ff ff ff ff` followed by the JSON. Its nonce and associated data both equal `d74bb5d70000000000000000`. The next client nonce ends in `01`. The opposite direction uses its own prefix and sequence.
+
+```text
+Server record 0 (kind 02)
+{"deviceName":"Desk","supportsSessionResume":true,"supportsNetworkServices":true}
+0000006a3227a675915d24b43e5cb9554075a10aa4ba6c939bfe0dc43284c9ba4993bb9c65fb741eb0faa3d6c1e3fda3baba7c44cb0c275d5b1d31fd6acbcc66afa4ce6a443ddb1689d6ee7ce2c294c64ba088611a74a27808402ab2fe66197804ab810b290fc5ae84beea352a57
+
+Client record 0 (kind 01)
+{"requestId":1,"operation":"Ping"}
+0000003b3ebe796ba6b5f04b8d1f2f878f1394386494b82ae58230f95cddbfd8295134df69b66fab4fe46d27b0480030560bea86301a20cbe019cdf1ed7e87
+
+Client record 1 (kind 01)
+{"requestId":2,"operation":"List","path":"/","searchPattern":"*"}
+0000005a80cf743a993719e9ed099cf6850dcdc76374a056a0b7e5a9b7ef030441a3bb90c1bec6103a7fe34613bd59306adf81852c9a31575a9548deb4c7fd65002fdbd6155b077bb58cca43d0053126874a05be4ba7aa00f21a3ed472d3
+```
+
+## Enrollment and session lifecycle
+
+After `ClientProof`, if `inviteEnrollment` was true, immediately send a binary [request](#rpc-plaintext-and-dispatch) with absent data (`D = -1`) and no request ID. Do this even if `pendingApproval` was false. Here is a synthetic example.
+
+```json
+{"operation":"Enroll","inviteCode":"0123456789abcdef0123456789abcdef"}
+```
+
+Without an invite, send nothing yet. In both cases read an encrypted kind-2 response with no ordinary request ID. Check `error` **first**. This is a success excerpt.
+
+```json
+{"supportsNetworkServices":true,"supportsSessionResume":true,"error":null,"userName":null,"deviceName":"Desk"}
+```
+
+Reject success when the server indicated `pendingApproval:true` and no invite was presented. Require a nonblank `deviceName` of at most 100 UTF-16 code units, falling back to `userName` if the former is null. The latter is a compatibility field. BijouShare authorizes devices through groups. The primary connection sends the current device name on each handshake and can update that label after authentication. An unnamed auxiliary connection requires an existing enrollment. Use a feature only when its capability is true and the required encoding is active.
+
+New installations default to invite-only enrollment. An invite assigns the administrator-selected groups and cannot grant the built-in Administrator group. The server looks up the SHA3-256 digest of the ASCII code, checks revocation, UTC expiry and use count, then persists enrollment and consumption together. An enrolled device does not consume another use or change groups by presenting a code again. If the reply is lost, reconnect using the **same identity**. An invite cannot override a rejection or block.
+
+| Authenticated pre-Ready `error` | Client action |
+|---|---|
+| `PendingApproval` | The request is queued. Show pending status and reconnect later with the same keys. Approval takes effect on a new connection. |
+| `InviteRequired` | Explain that the server is invite-only. Request a valid link. This also covers unusable invites in this mode. |
+| `InvalidInvite` | Stop retrying that code. Ask for a fresh invitation. |
+| `EnrollmentReplaced` | Another request displaced this one. Stop automatic resubmission and let the user initiate a new attempt later. |
+| `DeviceRejected`, `DeviceBlocked` | Stop automatic access, remove active exposure and require administrator action. A forgotten device starts fresh under the current policy. |
+| `Disconnected` | Approval may have raced the handshake. Retry with a fresh challenge. |
+| `GenerationChanged` | A concurrent handshake won. Discard the offer and socket. Retry at most twice with fresh handshakes. The reference delays each by a random 25–99 ms multiplied by the retry number. |
+| `ServerBusy` | Use bounded exponential backoff with jitter. Avoid parallel reconnect storms. |
+| `ConfigurationError` or unknown error | Fail closed, retain non-secret diagnostic context and surface the failure. |
+
+A close or timeout before an authenticated response conveys no reliable policy decision. Distinguish a transient outage from authenticated revocation. Keep trusted configuration through outages, suspend unavailable access and retry within bounded deadlines. Never downgrade authentication to work around a failure.
+
+### Admission and pending requests
+
+The defaults allow 32 pending handshakes overall, four per source, eight concurrent cryptographic workers and 128 established transports. One extra slot is reserved for handover when replacing a live generation at capacity. The server may drop a connection before it can send an authenticated error. These limits are configurable and separate from the approval queue.
+
+When manual enrollment is enabled, only a proven identity can enter the queue. It has no global count limit. By default **one pending request per source** survives, for **1,440 minutes from first contact**. Both settings are configurable. A new request at capacity displaces the oldest pending request from that source. Repeated contact does not extend the original lifetime. Recently displaced identities can be temporarily suppressed. A rejected record stays blocked until administrator action. IPv4 and IPv4-mapped IPv6 share a bucket. Native IPv6 uses the /64 prefix. Clients behind a common NAT may compete for a slot.
+
+### Renewal and reconnection
+
+Keep three separate pieces of state.
+
+| Scope | What survives a new socket |
+|---|---|
+| Device generation on a particular server | An `Attach` shares the remaining lifetime. `Replace` retires **all** members of the previous generation for that device, including other drives, relays and print uploads. `Create` starts a generation when none is live. |
+| Transport | Nothing cryptographic is reused. Run the complete handshake with fresh randomness, keys, proofs and counters on every socket. |
+| Logical file lease | A successful resume of the **same ticket** can preserve handles, locks and receipts. A new ticket loses that continuity. |
+
+The server commits a proposed generation only after verifying possession, enrollment, current device status, generation consistency and capacity. A proposal alone does not invalidate the previous generation. Coordinate renewal per server and device. Request time-based replacement through the named primary connection. Auxiliary sockets may attach or create but cannot replace. Reconnecting early due to traffic limits can yield `Attach` with new byte and frame budgets and the old generation deadline.
+
+The reference implementation starts renewal as soon as **any** of these conditions holds. Use integer division rounded down. Bytes and frames refer to a single transport.
+
+```text
+remainingMilliseconds <= maxAgeSeconds * (100 - renewalPercent) * 10
+max(sentBytes, receivedBytes) >= min(floor(maxBytes * 4 / 5), maxBytes - 2097152)
+max(sentFrames, receivedFrames) >= min(floor(maxFrames * 4 / 5), maxFrames - 16)
+```
+
+At default settings a full generation becomes eligible after 42 seconds. An attachment can have much less time. Stop new work on the old socket, drain if possible, authenticate a replacement and wait for its encrypted success. Resume each affected file lease before dispatching more work. After sleep, recheck elapsed time and connection health before serving queued operations. Keep retries finite for callers even when background reconnection continues. Expiry, revocation or socket loss cannot undo an already executed write, forwarded datagram or submitted print job.
+
+## RPC plaintext and dispatch
+
+Negotiate `binaryPayloads: true`. After the plaintext handshake, the following structures are the **entire plaintext inside one authenticated record**, including an optional `Enroll` request and the server’s ready/error response. Wait for successful readiness before sending an ordinary operation. The key confirmation packets do not use this encoding.
+
+| Offset | Width | Meaning |
+|---|---:|---|
+| 0 | 1 | `01` request or `02` response |
+| 1 | 4 | Signed little-endian UTF-8 JSON byte count `J`, at least 2 |
+| 5 | 4 | Signed little-endian payload byte count `D`, `-1` for absent, `0` for present but empty, otherwise 1 to 1,048,576 |
+| 9 | J | One JSON metadata object with `data` omitted or null |
+| 9 + J | max(0, D) | Raw bytes with no extra length or padding |
+
+Reject unexpected kinds, inline non-null `data`, invalid lengths, trailing bytes and integer overflow before allocating. Require exactly `9 + J + max(0, D)` plaintext bytes, at most 2,097,136 including the header. Dedicated relay streams switch to `03 || end:u8 || bytes`. Here `end` is 0 for data or 1 with no data for end, and at most 65,536 bytes may follow the two-byte header. The negotiated service can impose tighter bounds.
+
+Minimal binary test vectors, before encryption. Concatenate each hex header, the following ASCII JSON without a line break, and the optional hex payload.
+
+```text
+01 2b 00 00 00 ff ff ff ff
+{"requestId":1,"operation":"ResumeSession"}
+
+01 6c 00 00 00 03 00 00 00
+{"requestId":5,"outcomeId":2,"operation":"Write","handle":"22222222-2222-2222-2222-222222222222","offset":0}
+61 62 63
+```
+
+With `binaryPayloads: false`, only serial file RPCs are available. Their record plaintext is the JSON object itself, with `data` encoded as standard Base64 or null. The reference client uses 256 KiB chunks in this mode. Leave request IDs and outcome tracking unset. There is no file lease resumption, dedicated relay or printer session in this mode. Never switch encodings midstream.
+
+### Ordering and session ownership
+
+1. The optional `Enroll` and the ready response have no ordinary RPC ID. After readiness, assign strictly increasing positive signed 64-bit `requestId` values **in send order**, starting at 1 for each binary transport. Keep at most 16 outstanding. Serialize record writes. Match replies by ID and discard the connection on an unexpected or duplicate ID. Reads, stats, security queries, space queries and pings can finish out of order. Other file operations form barriers. An application error is a correlated reply. A broken record stream invalidates the transport.
+2. On a file transport with `supportsSessionResume`, send `ResumeSession` **first**. Omit `handle` for a new lease or pass the previous ticket as `handle`. The response’s nonzero GUID `handle` is the ticket. A later `ResumeSession` is invalid. Without this first request a binary file session ends when the connection closes. Service and printer streams start with their own open operations instead.
+3. Keep the ticket scoped to the exact server fingerprint, authenticated device enrollment and logical connection. It is neither an authentication credential nor a file handle. Before renewing, stop admitting requests to the old transport, drain pending work when possible, authenticate afresh, then resume using the ticket. A matching lease fences and drains its previous owner. A returned **different ticket** means a new lease. Invalidate all old handles, locks, cached content, directory continuations and pending outcome lookups. Never translate an old file handle to a pathname and perform the operation on a replacement.
+4. Unexpected disconnects can leave an in-memory lease detached for up to 24 hours. The server retains at most eight detached leases per device and 128 overall, evicting older ones. Restart, revocation, expiry and eviction can discard state sooner. On deliberate teardown, drain work, send `EndSession` with the lease ticket, await the reply and close. The server also accepts an omitted ticket on the currently attached lease. Keep application timeouts bounded. A 90-second server RPC idle timeout never extends the negotiated cryptographic lifetime.
+
+### Lost replies and mutations
+
+Use a second positive signed 64-bit `outcomeId` sequence per lease. Keep increasing it across transport changes. Assign a unique ID to each `Open`, `Write`, `Flush`, `Resize`, `Allocate`, `Attributes`, `Times`, `Move`, `Lock`, `Unlock`, `Cleanup` and `Close`. Leave it zero or absent for ordinary reads and queries. Keep each original request, including exact payload bytes, until resolved.
+
+- If a tracked reply is lost, first resume the **same** lease. Send `{"operation":"GetOutcome","requestId":2,"outcomeId":42}` with no handle or data. A stored result carries the lookup's current request ID and the original success fields or error.
+- Only `OutcomeNotExecuted` permits a recovery attempt. Resend the exact original operation with the same `outcomeId`, fresh `requestId` and `recoveryAttempt:true`. The server atomically rechecks the receipt. A repeated normal dispatch with a retained ID is invalid. The server can refuse late operations that would reorder mutations or address a potentially replaced path, including moves, timestamps, attributes, destructive creates/truncates and delete-on-close.
+- The cache holds the last 128 tracked attempts with their state revision. `OutcomeUnknown`, an unresolvable disconnect or loss of the lease means completion is uncertain. Surface the uncertainty and reconcile independently. Never replay blindly, especially appends and deletes. An open whose result will never be delivered can be released on the same lease using `AbandonOpen` with its original `outcomeId` and no handle or data. This releases a handle without undoing any file creation or truncation.
+- A read-only retry still requires the same lease for handles and in-progress pagination. Restart a fresh directory scan at offset zero after a lease change.
+
+## File namespace, authorization and operations
+
+Use virtual server-relative paths such as `/Team/Project/a.txt`. Strip the local drive and server folder. The server accepts slash or backslash separators. The server root `/` lists exports and is read-only. Either a directory, drive or individual file may be an export. The built-in All permission target never produces an extra folder. A real share named All is independent.
+
+Limit paths and destinations to 2,048 UTF-16 code units, components to 255. Reject traversal, interior empty components, UNC and device paths, drive prefixes, alternate streams, Windows reserved names, invalid characters and trailing spaces or periods. Treat names received from the server as untrusted components, including before joining them to a local extraction destination.
+
+### Authorization and non-disclosure
+
+- Device names are labels. The verified identity and current enrollment determine group membership. Permissions apply to exact paths or inherited descendants, case-insensitively, with matching group and All rules combined as `allow & ~deny`. Administrator supplies full allow on enabled shares. Explicit denies still win. Filesystem ACLs under the server’s Windows account can independently deny operations.
+- The `Permission` bits are `ListDirectory=1`, `ReadData=2`, `WriteData=4`, `CreateFiles=8`, `CreateDirectories=16`, `Delete=32`, `Rename=64`, `ReadAttributes=128`, `WriteAttributes=256`, `ReadPermissions=512`, `FullControl=1023` and `None=0`. Service and printer grants are separate. Treat returned masks as hints. Permissions can change on open handles.
+- Version 2.7 checks actual Windows objects along the path, including file identity and normalized long names. It blocks reparse points, junctions, symbolic links, short aliases that change the authorized spelling, files with multiple hard links (even inside a share), protected server storage and private client profiles. External moves and replacements can invalidate live operations. Never retry a denied path via another spelling, raw device path or parent handle.
+- Unknown and inaccessible shares return `AccessDenied`. Fully denied subtrees do not disclose whether a child exists. Hidden entries do not advance directory offsets. Do not interpret a denial as proof of existence or absence. `NotFound` remains meaningful for authorized lookups. Invalidate stale metadata after a denial, disconnect or change of identity. Never display a cached listing as evidence of current access.
+
+### Request and response reference
+
+Use the exact operation names below. Omitted request fields default to zero, false or null, except `operation` defaults to `Ping`, `path` to one backslash and `mode` to `Open`. GUIDs are hyphenated strings, with all zeros meaning no handle. Use signed 64-bit integers for `offset`, `length` and IDs, signed 32-bit `count`, and unsigned 32-bit `access`. Preserve integer precision. Use JSON strings for .NET enum names and comma-space separated flags such as `"ReadWrite, Delete"`. Numeric enum values are also accepted. Send timestamps as ISO 8601 UTC with `Z`. Omit unused fields, particularly `inviteCode` and `networkProtocol`. On success `error` is null or absent. Response fields unrelated to the operation may be present at default values.
+
+| `operation` | Inputs and behavior | Successful response |
+|---|---|---|
+| `Ping`, `Space` | No arguments. Space counts distinct visible volumes. | Empty success or `freeBytes` and `totalBytes`, signed 64-bit |
+| `Stat`, `Security` | `path` or file `handle`. Require ReadAttributes or ReadPermissions respectively. | `entry` or `permissions` |
+| `List` | Directory `path` or `handle`, `offset`, `count`, optional `searchPattern` and `basicDirectoryInfo`. Requires ListDirectory. | `entries` or `items`, `length` as next offset, `more` |
+| `Open` | `path`, `access`, `share`, `mode`, `directory`, `attributes`, `writeThrough`, optional `archiveReadAhead`. Create folders with `directory:true` and `mode:"CreateNew"`. | `handle`, `entry`, `existed`, optional `archiveReadAhead`. Virtual root has an empty handle. Use `Stat` for authoritative size and timestamps. |
+| `Read` | `handle`, byte `offset`, `count` up to 1 MiB, optional `pagingIo` and `archiveReadAhead`. | Raw payload, possibly short or empty at EOF. Use payload size. |
+| `Write` | `handle`, byte `offset` and non-null raw payload up to 1 MiB. `append:true` or append-only access writes at EOF. `writeThrough:true` flushes. Paging writes never extend EOF. | `length` is bytes written. Check it against the submitted size. |
+| `Flush`, `Resize`, `Allocate` | `handle`. Resize sets byte `length`. Allocate shrinks when smaller and does not guarantee physical reservation when larger. | Empty success |
+| `Attributes`, `Times` | `path` or `handle`. Supply `attributes` or any of `creationTime`, `lastAccessTime`, `lastWriteTime`. Writable flags are ReadOnly, Hidden, System, Archive, Temporary and NotContentIndexed. | Empty success |
+| `Move` | Source `path` or `handle`, full virtual `destination` and optional `replace`. Same share only. Checks source, descendants, destination parent, overwrite rights and overlapping export policies. | Empty success. Update local paths and invalidate both parent listings. |
+| `Lock`, `Unlock` | `handle`, `offset` and positive `length`. Use an exact matching range for unlock. | Empty success |
+| `CanDelete` | `path` or `handle`. Checks permissions, sharing, read-only state and directory contents. | Empty success. No deletion yet. |
+| `Cleanup`, `Close` | `handle`. Set `deleteOnClose:true` at cleanup to commit a pending deletion, or on final close if skipping cleanup. Cleanup releases range locks and ordinary sharing reservations. Only late paging I/O and limited queries remain valid. Send Close once even after cleanup. | Empty success. Close releases the handle. |
+
+`access` uses Windows desired-access flags, distinct from the permission mask. Read data/list is `0x1`, write data/add file `0x2`, append/add directory `0x4`, read/write extended attributes `0x8/0x10`, execute `0x20`, delete child `0x40`, read/write attributes `0x80/0x100`, delete `0x10000`, read control `0x20000`. Generic read/write/execute/all are `0x80000000/0x40000000/0x20000000/0x10000000`. Generic rights can request several grants at once. Prefer the narrowest access. Setting owner or ACL is forbidden. A DELETE open can be admitted for rename alone, with the final operation checked separately.
+
+`share` uses `None=0`, `Read=1`, `Write=2`, `ReadWrite=3` and `Delete=4`. Compatibility works both ways. There is at most one writable open per physical file, even if sharing flags allow more. `mode` accepts `CreateNew`, `Create`, `Open`, `OpenOrCreate`, `Truncate` and `Append`. Creating requires the appropriate parent grant in addition to requested handle access. Never create unchecked intermediate directories.
+
+A full `entry` contains `name`, `attributes`, `length`, `creationTime`, `lastAccessTime`, `lastWriteTime`, `permissions` and `isDirectory`. For `List` start at offset 0, keep the pattern stable, use `count` 1–256 or 0 for defaults, and continue with the returned `length` while `more` is true. Reject non-advancing continuations. The root can yield empty filtered pages with more results. The Win32 case-insensitive pattern is limited to 255 UTF-16 units. A supplied `"*"` and zero count allow up to 4,096 entries per non-root page, subject to the frame budget. With `basicDirectoryInfo:true` parse `items` instead of `entries`. Compact keys are `n` name, `a` integer Windows attributes (directory bit 16), `m` last-written UTC ticks, `s` size (default 0), `c` created and `r` accessed (both default to `m`). Ticks are 100 ns since 0001-01-01 UTC.
+
+Leave archive read-ahead disabled for a first implementation. For a read-only existing ZIP, request it at Open and check the reply. On a later small sequential non-paging Read with the flag set, accept up to 262,144 bytes **only** if the response also sets it. Return only the requested range to the application. Any surplus cache is private to that exact live open for at most 400 ms from the start of the request. Drop it on cleanup, close, disconnection, invalidation or expiry.
+
+### Minimal file read
+
+Each line is a separate request metadata object. Wait for each response. Replace the sample file GUID with the one returned by `Open`. The sample path assumes the server actually listed that share and file.
+
+```jsonl
+{"requestId":1,"operation":"ResumeSession"}
+{"requestId":2,"operation":"List","path":"/"}
+{"requestId":3,"operation":"List","path":"/Team","searchPattern":"*"}
+{"requestId":4,"operation":"Open","outcomeId":1,"path":"/Team/example.txt","access":1,"share":"ReadWrite, Delete","mode":"Open"}
+{"requestId":5,"operation":"Read","handle":"11111111-1111-1111-1111-111111111111","offset":0,"count":4096}
+{"requestId":6,"operation":"Cleanup","outcomeId":2,"handle":"11111111-1111-1111-1111-111111111111"}
+{"requestId":7,"operation":"Close","outcomeId":3,"handle":"11111111-1111-1111-1111-111111111111"}
+{"requestId":8,"operation":"EndSession"}
+```
+
+Handle `AccessDenied`, `NotFound`, `Exists`, `NotADirectory`, `IsDirectory`, `NotEmpty`, `SharingViolation`, `LockViolation`, `InvalidHandle`, `TooManyOpenFiles`, `DiskFull`, `InvalidParameter`, `Unsupported` and `IOError` as operation failures. Do not convert unknown errors into success. An invalid handle requires a new authorized open. Receipt recovery has its own rules above.
+
+### Worked example of a write across renewal
+
+Start a fresh lease on a disposable, writable share. Save the ticket from response 1 and the file handle from response 2. Replace the example GUIDs below with those returned values. Send each request after checking the previous reply. For request 3 only, set `D = 3` and append the three bytes `61 62 63` after the JSON. Require `length:3` in its reply.
+
+```jsonl
+{"requestId":1,"operation":"ResumeSession"}
+{"requestId":2,"operation":"Open","outcomeId":1,"path":"/Team/probe.txt","access":3,"share":"Read","mode":"CreateNew"}
+{"requestId":3,"operation":"Write","outcomeId":2,"handle":"22222222-2222-2222-2222-222222222222","offset":0}
+{"requestId":4,"operation":"Flush","outcomeId":3,"handle":"22222222-2222-2222-2222-222222222222"}
+```
+
+Now reconnect with fresh keys. The first request ID resets to 1. The lease ticket below starts with `aaaa`. Continue past response 1 only if it returns the same ticket. Response 2 should return the stored write result with `length:3`. Response 3 should contain the three original bytes. The next mutation ID is 4 because the earlier flush used 3.
+
+```jsonl
+{"requestId":1,"operation":"ResumeSession","handle":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+{"requestId":2,"operation":"GetOutcome","outcomeId":2}
+{"requestId":3,"operation":"Read","handle":"22222222-2222-2222-2222-222222222222","offset":0,"count":3}
+{"requestId":4,"operation":"Cleanup","outcomeId":4,"handle":"22222222-2222-2222-2222-222222222222"}
+{"requestId":5,"operation":"Close","outcomeId":5,"handle":"22222222-2222-2222-2222-222222222222"}
+{"requestId":6,"operation":"EndSession"}
+```
+
+This example intentionally looks up a known completed write. If the original write reply is lost, stop before sending the flush, resume and resolve the write as described under [lost replies](#lost-replies-and-mutations). Only then proceed to flush. Closing the handle leaves the new file in the test share.
+
+## Network services and shared printers
+
+### Discover shares on an authenticated RPC channel
+
+Send a normal binary request with `dataLength = -1`. Use the next increasing request ID on that channel. This example assumes discovery is its first request.
+
+```json
+{"requestId":1,"operation":"ListNetworkServices","rasterPrintVersion":2}
+```
+
+Require a successful response with the matching ID. The following is an excerpt showing the two independent catalogs.
+
+```json
+{
+  "requestId": 1,
+  "networkServices": [
+    {"id":"257ade0a-fdeb-420a-b710-483db6839d90","name":"Lab","protocol":"Both","port":7788,"access":"Both"}
+  ],
+  "rasterPrintVersion": 2,
+  "printers": [
+    {"id":"5ca7e65c-322a-414a-b527-12fc20bc579e","name":"Office",
+     "defaultResolution":{"x":600,"y":600},
+     "resolutions":[{"x":600,"y":600},{"x":300,"y":300},{"x":600,"y":1200}]}
+  ]
+}
+```
+
+- `networkServices` contains authorized, enabled services. `protocol` is `Tcp`, `Udp` or `Both`. `access` is `Send` (client to service), `Receive` (service to client) or `Both`. Treat a missing catalog as unsupported. The server supplies the target port as a suggestion for the local port. It keeps the target host private.
+- Require version 2 on **both** sides for print discovery. Only a matching request gets `printers`. A matching reply version alone does not guarantee a compatible catalog. An empty list means no authorized entries. A missing printer list disables printing. Do not fall back to raster v1 or PDF upload.
+- Validate nonzero GUIDs unique within each catalog, nonblank display names of at most 100 UTF-16 code units without control characters, valid enums and ports in 1–65535. Treat names as untrusted display text. Key local preferences by Windows user, full server fingerprint and share GUID. A drive mount is unnecessary.
+- File permissions, network directions and `Print` are independent. Grants come from the authenticated device's groups, including applicable built-in All rules. An explicit deny wins even for Administrator. Discovery is a snapshot. The server authorizes again on open and can terminate active work when the device, share, target or rights change.
+
+### Switch a new connection to relay mode
+
+For **each TCP connection, UDP peer association or print job**, open a separate TCP connection, repeat the full authenticated handshake and wait for encrypted success. Use the enrolled identity with `binaryPayloads = true`, `deviceName = null`, `allowGenerationRenewal = false` and `inviteEnrollment = false`. Check `supportsNetworkServices` for network relays. Send the relevant open as **the first application RPC**, `requestId = 1`. Never precede it with `ResumeSession`, a ping or discovery. The server dispatches the first request specially and closes the connection when that operation finishes. No file-session ticket or mutation receipt applies.
+
+This transport has independent keys and counters but may attach to a nearly expired device generation. Respect the remaining lifetime and negotiated budgets. Generation replacement, expiry or revocation can interrupt the channel even while data is flowing. There is no midstream resume. The default per-device cap is 16 combined network and print transports across generations.
+
+Every relay frame is an authenticated encrypted record whose **plaintext** is exactly one of the following byte sequences. The ordinary nine-byte binary RPC header is absent inside this frame kind.
+
+| Hex plaintext | Meaning |
+|---|---|
+| `03 00` followed by payload | Data, up to 65,536 payload bytes. The operation may impose tighter bounds. |
+| `03 01` exactly | End marker. Any payload is invalid. |
+
+Reject an unexpected kind, flag, oversized frame or data after an end marker in the same direction. The enclosing record provides the length, counter and GCM tag. An unverified socket EOF cannot substitute for an authenticated end marker or print acknowledgement.
+
+### TCP and UDP
+
+Use the selected service ID as the `handle`. Specify one advertised protocol per connection, even for `Both`. Keep all other fields at their defaults, including `path` equal to a single backslash and `dataLength = -1`. Only the server chooses and resolves the destination.
+
+```json
+{"requestId":1,"operation":"OpenNetworkService","handle":"257ade0a-fdeb-420a-b710-483db6839d90","networkProtocol":"Tcp"}
+```
+
+Wait for a kind-2 RPC reply with ID 1. Check `error` first. Possible setup failures include `InvalidParameter`, `AccessDenied`, `NetworkServiceUnavailable` and `NetworkServiceBusy`. On success interpret `networkAccess` as the latest grant. Intersect it with the cached directions, reject an empty or unknown grant, and forward only permitted directions. After success the channel carries only kind-3 frames. An access change may close the socket without a final RPC.
+
+| Mode | Data and shutdown |
+|---|---|
+| `Tcp` | Stream ordered chunks of 1–65,536 bytes. Handle partial writes. Send `03 01` on local send EOF. On a received end marker, half-close the local socket's send direction and continue the other direction. With no receive grant the server immediately ends its direction. Reset the local stream on truncation or authentication failure. Never replay bytes on another connection. |
+| `Udp` | Carry exactly one datagram per frame, including zero-length datagrams, up to 65,507 bytes. The frame contains no source or destination address. Keep one association per local source IP and port and return replies only to that peer. An end marker terminates the association as a unit. The server connects one UDP socket to its configured target. |
+
+The service uses a 10-second target-connect timeout and idle limits of two hours for TCP and two minutes for UDP. The cryptographic lifetime often expires sooner. The UDP hop between client and server still uses the encrypted TCP transport. The server-to-target hop uses the target's native protocol, so an application that needs end-to-end security must supply it.
+
+**Local listener security.** Require explicit opt-in per service, persist the chosen port, validate it and acquire per-user protection **before** binding. Bind exclusively on `127.0.0.1`, reserve the same port for both protocols when advertised together, and roll back all reservations on failure. Loopback alone is shared by local accounts. The Windows client uses Windows Filtering Platform rules scoped to the user's SID and holds protection through listener shutdown. If equivalent isolation is unavailable, keep the listener closed. Bound simultaneous peers and buffered datagrams. Disable forwarding when a confirmed catalog removes access. A transient discovery failure alone does not revoke a live independent connection. On startup, wait for a confirmed grant before forwarding.
+
+### Raster print protocol v2
+
+**Choose the mode before rasterizing.** A usable printer has 1–128 unique `{x,y}` pairs, each axis an integer in 1–32,767 DPI, and a default pair in that list. A missing default and missing or empty list mean unavailable driver capabilities. Wait for refreshed capabilities. Treat inconsistent catalogs as invalid. Offer only the reported pairs, preserving asymmetric modes. Never combine independently chosen axes. The server verifies the effective driver settings and may cache discovery for 60 seconds, or 10 seconds when unavailable.
+
+Snapshot the user's preference when capturing a job. An explicit pair must still be available when delivering it. Otherwise require a new selection. In Automatic mode use an identifiable supported local job DPI, then fall back to the server queue default. The Windows client uses its own Printers tab for the remote choices, a private Windows queue and a verified spooler peer. It accepts a local PDF up to 32 MiB, renders it locally and keeps staging files private. Other clients can use a different local renderer. No PDF, image container, driver settings blob, print language or raw spooler command belongs on the wire.
+
+Render each page to tightly packed, top-down, left-to-right **BGRX32** pixels. The reference client composites onto white and writes bytes `B G R FF`. Convert physical dimensions independently on each axis using `round(inches × dpi)` with positive half values rounded up. A Windows device-independent pixel is 1/96 inch. Keep one DPI pair for the entire job. Reject out-of-budget jobs before allocating large buffers. Render in strips if needed. Avoid spending the short transport lifetime on rendering by staging before connecting.
+
+The first kind-1 request uses the following metadata. Put the manifest alone in the binary data tail. Omit `data` from JSON or set it to null. Omit unrelated fields. The server checks all parsed RPC options against the expected defaults.
+
+```json
+{"requestId":1,"operation":"OpenRasterPrintJobV2","rasterPrintVersion":2,"handle":"5ca7e65c-322a-414a-b527-12fc20bc579e","length":65560}
+```
+
+| Manifest byte offset | Encoding | Field |
+|---|---|---|
+| 0 | 8 ASCII bytes | `BSBGRX02`, no terminator |
+| 8 | signed int32 LE | Page count `N` from 1 to 100 |
+| 12, 16 | two signed int32 LE | Horizontal and vertical DPI |
+| `20 + 8i`, `24 + 8i` | two signed int32 LE | Pixel width and height for page `i`, zero-based, each 1–65,535 |
+
+Require exactly `20 + 8N` manifest bytes. Use checked 64-bit arithmetic for `P = sum(width × height)`, with `P ≤ 256,000,000`. Metadata `length = 4P` counts only the complete document's pixel bytes. For the example above, the two pages are 3 × 2 and 128 × 128 at 600 × 1200 DPI. The manifest has 36 bytes.
+
+```text
+42 53 42 47 52 58 30 32  02 00 00 00  58 02 00 00  B0 04 00 00
+03 00 00 00  02 00 00 00  80 00 00 00  80 00 00 00
+```
+
+**Use this three-stage exchange.** Each acknowledgement is an ordinary kind-2 RPC response. Require the expected `requestId` and no `error` before advancing.
+
+1. Wait for acknowledgement **1** after the manifest. The server checks authorization, availability, DPI and budget. For `L = length` and `F = ceil(L / 65536) + 1`, the client’s outgoing counters **after sending the manifest** must satisfy `framesSent + F < maxFrames` and `bytesSent + L + 2F < maxBytes`. The extra frame is the commit. The byte counts are encoded plaintext bytes.
+2. Concatenate the page rasters in manifest order, with no separators. Send kind-3 data frames of exactly `min(65536, remaining)` payload bytes, crossing page boundaries when necessary. In this example the two payload lengths are 65,536 and 24. Wait for acknowledgement **2**. No job has been committed yet.
+3. Recheck transport validity. Durably mark the job as committing **before** emitting exactly one `03 01` record. Wait for acknowledgement **3**. Success means submission to the Windows spooler, with no guarantee of physical output. Close this dedicated transport.
+
+One device may submit one print job at a time, with four concurrent jobs across the server. A five-minute server deadline also applies, subject to earlier transport expiry. Before commit, transient failures such as `PrinterBusy`, `PrinterUnavailable` or an interrupted upload can be retried from the beginning on a fresh authenticated connection with backoff. Refresh stale capabilities. Surface `ResolutionUnavailable`, `PrintBudgetExceeded`, `InvalidPrintDocument`, `AccessDenied` and `Unsupported` for corrective action. After a commit may have been sent, a lost final acknowledgement or process restart means **outcome unknown**. Never automatically replay this job. A `PrintFailed` result can follow partial output. Ask the user to check the queue and printer.
+
+## Local security and recent changes
+
+The file and network protocol remains v7. Do not infer optional features from the application version or from a successful handshake. The following changes since 2.3.1 affect what a compatible client should expect.
+
+| Area | Behavior in 2.7.0 |
+|---|---|
+| Link handling and connection limits | Opening a WAD link prompts for review. The server limits incomplete handshakes, cryptographic work and established sockets independently. The manual queue expires requests per source. |
+| Identity and accounting | Names can collide or change. Authenticated activity records carry the full device fingerprint alongside the label. Administrator actions and unverified attempts do not establish a device identity. The server retains daily UTC logs for one calendar month by default, configurable in days or months. A client should assume accessed paths, times, failures and transfer summaries can be logged. |
+| Printer compatibility | The client renders documents locally. Raster v2 carries a validated page manifest, one advertised DPI pair and bounded pixel data. Older print protocols and arbitrary spool formats are refused. A missing compatible catalog means printing is unavailable. |
+| File confinement | Version 2.7 enforces object and path checks on the server, including existing handles and both sides of moves. Treat denied and hidden paths as opaque. A privileged service account can widen Windows access but does not give a client permission to bypass share policy. |
+| Server administration | Version 2.7 restricts the management site to `127.0.0.1` (default port 5080). Remote clients use the WAD port exclusively. They never need a management password, browser session or Windows administrator credential. |
+
+On Windows the installed server records the console owner's SID at first installation or the first upgrade supporting ownership. A different elevation account can designate the signed-in desktop user during setup. The owner and local administrators may open the console. A SYSTEM install without an owner, or a missing or invalid owner record, allows only local administrators. Ordinary upgrades preserve the existing owner. A portable run uses the launching account.
+
+The tray authenticates the local caller over a named pipe. An authorized caller receives a single-use, port-bound launch ticket valid for 60 seconds, passed in a URL fragment. The browser exchanges it for a per-tab secret and a browser cookie bound to the session for up to four hours. Protected requests need both. The Windows check protects initial setup and subsequent access in addition to application login and anti-forgery checks. A port change uses a fresh handoff. Reopen from the tray after a restart. Never implement enrollment by automating this interface.
+
+**Local exposure is a separate security decision.** Scope mounts, handles, listeners, print queues, caches and settings to the local user who enabled them. Windows drive visibility in a user's elevated session requires explicit consent. A network interruption alone must not broaden visibility or revoke the user's saved preferences. Stop exposing resources on confirmed revocation. Do not treat a local-looking drive as trusted content. BijouShare does not automatically mark remote files with Windows Mark of the Web. Never automatically execute a file or interpret a remote path as a command.
+
+**Limits of the security model.** The handshake exposes persistent identifiers and permits traffic correlation. Encryption protects the client-to-server hop. It cannot protect data after delivery to a compromised endpoint, a printer or an unencrypted destination service. A trusted pin must come from outside the connection. Resource limits reduce exposure to overload but do not guarantee availability. This guide specifies interoperability with the implementation and makes no independent cryptographic certification claim.
+
+## Conformance checks
+
+Use isolated identities and disposable shares. Test malformed input against your own decoder. Use a controlled test server for failure injection.
+
+- [ ] Reproduce the fingerprint, transcript, key schedule, binary headers and encrypted records exactly. Include Base64 plus signs, a non-ASCII device name, null auxiliary name, fragmented reads and several records in one TCP read.
+- [ ] Change a pin, ciphertext, proof, generation field and authentication tag separately. Reject tampering, replayed or reordered records, impossible lengths and truncated frames. Never release an invite before validating the server proof.
+- [ ] Test invite-only rejection, one-use enrollment, reconnect with the same identity, manual approval, block and forget. Verify that renames preserve both pins and that a new identity inherits no permissions.
+- [ ] Exercise `Create`, `Attach`, `Replace` and a losing concurrent proposal. Check time, byte and frame retirement in both directions. Simulate power loss, resume a detached lease, then repeat after server restart with a different ticket.
+- [ ] Compare the bytes from a known file. Test paging through filtered directories, explicit deny with Administrator, removal of access on an open handle, invalid paths and link escapes. Query a lost mutation result and verify an append occurs at most once.
+- [ ] For network relays, verify both one-way grants, TCP half-close, empty UDP datagrams, revocation and rejection of a second local account. For printing, check asymmetric DPI, invalid manifests, exact chunk boundaries and lost acknowledgement after commit. Verify no duplicate submission.
+- [ ] Check that diagnostics never contain invitation secrets, private keys, session keys, browser tickets or raw file and print payloads.
+
+### Reference code and tests
+
+| Concern | Repository sources |
+|---|---|
+| Link and per-user trust | [WadUri](../BijouShare.Client/WadUri.cs), [PendingServerLinks](../BijouShare.Client/PendingServerLinks.cs), [ClientSettings](../BijouShare.Client/ClientSettings.cs) |
+| Message schemas and proofs | [Models](../Shared/Models.cs), [AuthenticatedClient](../Shared/AuthenticatedClient.cs), [Security](../Shared/Security.cs), [HybridSelfTests](../Shared/HybridSelfTests.cs) |
+| Framing and renewal | [Transport](../Shared/Transport.cs), [CryptoSessionPolicy](../Shared/CryptoSessionPolicy.cs), [CryptoSessionRegistry](../BijouShare.Server/CryptoSessionRegistry.cs), [v7 implementation record](crypto-sessions.md) |
+| Enrollment and dispatch | [FileServer](../BijouShare.Server/FileServer.cs), [Invites](../BijouShare.Server/Invites.cs), [ConnectionAdmission](../BijouShare.Server/ConnectionAdmission.cs), [State](../BijouShare.Server/State.cs) |
+| Files and recovery | [RpcEncoding](../Shared/RpcEncoding.cs), [RemoteConnection](../BijouShare.Client/RemoteConnection.cs), [FileSessionLeases](../BijouShare.Server/FileSessionLeases.cs), [OperationReceipts](../BijouShare.Server/OperationReceipts.cs), [FileService](../BijouShare.Server/FileService.cs), [ExportPathGuard](../BijouShare.Server/ExportPathGuard.cs) |
+| Services and printing | [NetworkRelayServer](../BijouShare.Server/NetworkRelayServer.cs), [PrinterProtocol](../Shared/PrinterProtocol.cs), [PrinterProtocolSelfTests](../Shared/PrinterProtocolSelfTests.cs), [PrinterJobServer](../BijouShare.Server/PrinterJobServer.cs), [PrinterListener](../BijouShare.Client/PrinterListener.cs) |
+| Local administration and activity | [ServerConsoleAccess](../BijouShare.Server/ServerConsoleAccess.cs), [ServerTrayEndpoint](../BijouShare.Server/ServerTrayEndpoint.cs), [AuditLog](../BijouShare.Server/AuditLog.cs) |
+
+To run the reference checks from the repository root on Windows with the [build prerequisites](../README.md#build-from-source), use PowerShell.
+
+```powershell
+dotnet build BijouShare.slnx -c Release
+.\BijouShare.Server\bin\Release\net10.0-windows\BijouShare.Server.exe --self-test
+.\BijouShare.Client\bin\Release\net10.0-windows10.0.17763.0\BijouShare.Client.exe --self-test
+```

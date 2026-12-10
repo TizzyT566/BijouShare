@@ -16,6 +16,7 @@ public static class ProtocolSelfTests
             Console.WriteLine("PASS: " + label);
         }
         await TransportLimitSelfTests.RunAsync(Check);
+        PrinterProtocolSelfTests.Run(Check);
         using var client = KeyAgreement.NewKey();
         using var server = KeyAgreement.NewKey();
         var a = KeyAgreement.Agree(client, server.ExportSubjectPublicKeyInfo());

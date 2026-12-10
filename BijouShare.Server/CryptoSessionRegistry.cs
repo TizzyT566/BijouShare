@@ -34,7 +34,7 @@ internal sealed class CryptoSessionRegistry(TimeProvider clock)
         }
     }
 
-    internal IDisposable Commit(Device device, SecureTransport transport)
+    internal IDisposable Commit(Device device, SecureTransport transport, ConnectionAdmission.Ticket? ticket = null)
     {
         var offer = transport.Offer;
         lock (gate)
@@ -52,6 +52,10 @@ internal sealed class CryptoSessionRegistry(TimeProvider clock)
             var next = offer.Intent == GenerationIntent.Attach ? previous! :
                 new Generation(device, new GenerationFence(offer.Id, clock, transport.Remaining));
             transport.Bind(next.Fence);
+            // Capacity must be secured before adding the member or fencing a
+            // previous generation. The registry lock stabilizes its membership.
+            if (ticket is not null && !ticket.TryPromote(next != previous && previous?.Members.Count > 0))
+                throw new RemoteException("ServerBusy");
             next.Members.Add(transport);
             if (next != previous)
             {

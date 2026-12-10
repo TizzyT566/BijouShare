@@ -3,10 +3,78 @@ using System.ComponentModel;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 
 public static class PackageInspection
 {
+    public static void CheckConsoleOwner(Assembly setup, string role)
+    {
+        var type = setup.GetType("BijouShare.Installer.ServerConsoleOwner");
+        if (role == "Client")
+        {
+            if (type != null) throw new InvalidOperationException("Client setup must not claim the server console.");
+            return;
+        }
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var registry = setup.GetType("BijouShare.Shared.ConsoleOwnerRegistry", true);
+        if (type == null || !Equals(registry.GetField("Product", flags).GetRawConstantValue(), "BijouShare") ||
+            !Equals(registry.GetField("Server", flags).GetRawConstantValue(), "Server") ||
+            !Equals(registry.GetField("ValueName", flags).GetRawConstantValue(), "ConsoleOwnerSid"))
+            throw new InvalidOperationException("Missing server console owner binding.");
+        var sddl = (string)registry.GetField("Protection", flags).GetRawConstantValue();
+        var security = new RawSecurityDescriptor(sddl);
+        var acl = security.DiscretionaryAcl;
+        if (!security.Owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || acl == null ||
+            (security.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || acl.Count != 4)
+            throw new InvalidOperationException("Console ownership must be protected from inherited writes.");
+        foreach (CommonAce rule in acl)
+        {
+            bool privileged = rule.SecurityIdentifier.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                rule.SecurityIdentifier.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            if (rule.AceType != AceType.AccessAllowed || rule.AccessMask != (privileged ? 0xf003f : 0x20019))
+                throw new InvalidOperationException("Unexpected write access to the console owner key.");
+        }
+        var protection = registry.GetMethod("IsProtected", flags);
+        foreach (var policy in new[] { sddl, sddl + "(A;;KW;;;BU)", sddl + "(A;ID;WD;;;AU)",
+            sddl + "(A;;0x20;;;BU)", sddl.Replace("O:BA", "O:BU"), "O:BAG:BAD:NO_ACCESS_CONTROL" })
+        {
+            var descriptor = new RegistrySecurity();
+            descriptor.SetSecurityDescriptorSddlForm(policy);
+            if ((bool)protection.Invoke(null, new object[] { descriptor }) != (policy == sddl))
+                throw new InvalidOperationException("Unsafe owner key accepted or protected key refused.");
+        }
+
+        // Execute the actual install/rollback policy with an in-memory registry.
+        var bind = type.GetMethod("InstallOnce", flags);
+        foreach (var initial in new string[] { null, "S-1-5-21-1-2-3-1000" })
+        foreach (var result in new[] { 0, 1602, 1603, 1641, 3010 })
+        {
+            const string installing = "S-1-5-21-1-2-3-1001";
+            string stored = initial;
+            int prompts = 0, transactions = 0;
+            Func<object> read = () => stored;
+            Func<string> choose = () => { prompts++; return installing; };
+            Action<string> write = sid => stored = sid;
+            Action undo = () => stored = null;
+            Func<int> run = () =>
+            {
+                if (stored != (initial ?? installing)) throw new InvalidOperationException("Wrong owner before service start.");
+                transactions++;
+                return result;
+            };
+            int code = (int)bind.Invoke(null, new object[] { read, choose, write, undo, run });
+            bool success = result == 0 || result == 3010 || result == 1641;
+            if (transactions != 1 || prompts != (initial == null ? 1 : 0) || code != result ||
+                stored != (initial ?? (success ? installing : null)))
+                throw new InvalidOperationException("Console owner changed unexpectedly during setup.");
+        }
+        using (var current = WindowsIdentity.GetCurrent())
+            if (!Equals(type.GetMethod("Capture", flags).Invoke(null, new object[] { true }), current.User.Value))
+                throw new InvalidOperationException("Unattended setup must use its own token.");
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)]

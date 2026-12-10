@@ -32,6 +32,7 @@ public sealed class ClientDriveState
 public sealed class ClientManagement(ClientSettings settings, DriveConnections connections, ClientDriveState drive)
 {
     private readonly SemaphoreSlim changes = new(1, 1);
+    internal PendingServerLinks PendingLinks { get; } = new(TimeProvider.System);
 
     public object Snapshot()
     {
@@ -42,6 +43,7 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
             settings.DeviceId,
             settings.DeviceName,
             settings.SetupComplete,
+            pendingLinks = PendingLinks.Snapshot(),
             mountPoint = primary,
             canOfferElevatedAccess = MountAliasPipe.CanOfferElevatedAccess,
             drives = drives.Select(mountPoint =>
@@ -93,19 +95,42 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
     public async Task AddServerAsync(WadUri link, string? mountPoint, CancellationToken token = default)
     {
         await changes.WaitAsync(token);
+        try { Connect(link, mountPoint, preserveInvite: false); }
+        finally { changes.Release(); }
+    }
+
+    internal async Task QueueLinkAsync(WadUri link, CancellationToken token = default)
+    {
+        ClientSettings.ValidateHost(link.Host);
+        await changes.WaitAsync(token);
+        try { PendingLinks.Queue(link, settings.DriveSnapshot().FirstOrDefault()); }
+        finally { changes.Release(); }
+    }
+
+    internal async Task ConfirmLinkAsync(Guid id, CancellationToken token = default)
+    {
+        await changes.WaitAsync(token);
         try
         {
-            var endpoint = settings.AddServer(link.Host, link.Port, link.InviteCode, mountPoint, link.TrustedServerId);
-            if (settings.SetupComplete)
-            {
-                var connected = connections.StatusFor(endpoint).Connected;
-                connections.Synchronize(reconnect: connected ? null : endpoint);
-                if (connected)
-                    settings.ForServer(endpoint).ClearInviteCode(link.InviteCode);
-                connections.RequestRefresh();
-            }
+            if (!settings.SetupComplete)
+                throw new ArgumentException("Finish device setup before connecting.");
+            var (link, mountPoint) = PendingLinks.Take(id);
+            if (mountPoint != settings.DriveSnapshot().FirstOrDefault())
+                throw new ArgumentException("Your primary drive changed. Open the link again to review its new destination.");
+            Connect(link, mountPoint, preserveInvite: true);
         }
         finally { changes.Release(); }
+    }
+
+    private void Connect(WadUri link, string? mountPoint, bool preserveInvite)
+    {
+        var endpoint = settings.AddServer(link.Host, link.Port, link.InviteCode, mountPoint, link.TrustedServerId, preserveInvite);
+        if (!settings.SetupComplete) return;
+        var connected = connections.StatusFor(endpoint).Connected;
+        connections.Synchronize(reconnect: connected ? null : endpoint);
+        if (connected)
+            settings.ForServer(endpoint).ClearInviteCode(link.InviteCode);
+        connections.RequestRefresh();
     }
 
     public async Task RemoveServerAsync(string host, int port, string? mountPoint = null, CancellationToken token = default)

@@ -10,10 +10,11 @@ namespace BijouShare.Server;
 public static class AdminApi
 {
     public sealed record ServerNameUpdate(string Name);
-    public sealed record EnrollmentSettings(bool InviteOnly);
+    public sealed record EnrollmentSettings(bool InviteOnly, int? PendingLifetimeMinutes = null,
+        int? MaxPendingPerAddress = null);
     public sealed record Login(string Name, string Password);
     public sealed record PasswordChange(string CurrentPassword, string NewPassword);
-    public sealed record DeviceApproval(Guid[] GroupIds, string Fingerprint);
+    public sealed record DeviceApproval(Guid[] GroupIds, string Fingerprint, DateTime? FirstSeenUtc = null);
     public sealed record DeviceUpdate(bool Enabled, Guid[] GroupIds);
     public sealed record InviteCreation(string Name, Guid[] GroupIds, int? MaxUses, DateTimeOffset? ExpiresUtc);
     private sealed record ShareSummary(Guid Id, string Name, string? LocalPath, bool Enabled, bool IsAggregate,
@@ -57,7 +58,7 @@ public static class AdminApi
                     {
                         error = "Server setup is already complete. Sign in to manage it."
                     });
-                audit.Write(setup.AdminName, "ServerSetup", setup.ServerName);
+                audit.WriteAdmin(setup.AdminName, "ServerSetup", setup.ServerName);
                 return Results.Ok();
             }
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
@@ -74,7 +75,7 @@ public static class AdminApi
             var verified = store.AuthenticateAdmin(login.Name, login.Password);
             if (verified is null)
             {
-                audit.Write(login.Name, "AdminLogin", "Web UI", "Denied");
+                audit.WriteUnverified(login.Name, "AdminLogin", "Web UI", "Denied");
                 return Results.Unauthorized();
             }
             // Bind the cookie to the credential actually verified, not a later password-reset snapshot.
@@ -82,7 +83,7 @@ public static class AdminApi
             await context.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
                 new ClaimsPrincipal(new ClaimsIdentity([new(ClaimTypes.Name, login.Name), new("credential", version)],
                     CookieAuthenticationDefaults.AuthenticationScheme)));
-            audit.Write(login.Name, "AdminLogin", "Web UI");
+            audit.WriteAdmin(login.Name, "AdminLogin", "Web UI");
             return Results.Ok();
         }).RequireRateLimiting("login");
         var api = app.MapGroup("/api").RequireAuthorization();
@@ -93,10 +94,29 @@ public static class AdminApi
         api.MapPost("/server/enrollment", (EnrollmentSettings settings, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "ChangeEnrollment", settings.InviteOnly ? "Invite only" : "Manual approval and invites", () =>
             {
-                store.SetInviteOnly(settings.InviteOnly);
-                return settings;
+                // An older console can still change the mode without resetting queue policy.
+                if (settings is { PendingLifetimeMinutes: null, MaxPendingPerAddress: null })
+                {
+                    store.SetInviteOnly(settings.InviteOnly);
+                    return new { settings.InviteOnly, replaced = 0 };
+                }
+                if (settings.PendingLifetimeMinutes is not int lifetime || settings.MaxPendingPerAddress is not int limit)
+                    throw new ArgumentException("Specify both the request lifetime and pending requests per address.");
+                var replaced = store.SetEnrollmentPolicy(settings.InviteOnly, lifetime, limit);
+                return new { settings.InviteOnly, replaced };
             }));
         api.MapPost("/logout", async (HttpContext context) => { await context.SignOutAsync(); return Results.Ok(); });
+        api.MapPost("/server/audit-retention", (AuditRetention settings, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "ChangeAuditRetention", $"{settings.Count} {settings.Unit}", () => audit.SetRetention(settings)));
+        api.MapGet("/activity", (DateOnly day, long? before, AuditLog audit) =>
+        {
+            try { return Results.Ok(audit.ReadDay(day, before)); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return Results.Problem("Cannot read activity history.", statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        });
         api.MapGet("/crypto-sessions", (StateStore store) => Results.Ok(store.Sessions.Snapshot()));
         api.MapGet("/transfers", (StateStore store, ServerTransfers transfers) => Results.Ok(transfers.Snapshot(store)));
         api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context) => store.Read(s => Results.Ok(new
@@ -104,6 +124,11 @@ public static class AdminApi
             s.ServerName,
             s.ServerId,
             s.InviteOnly,
+            s.PendingLifetimeMinutes,
+            s.MaxPendingPerAddress,
+            s.AuditRetention,
+            activityFrom = DateOnly.FromDateTime(s.AuditRetention.Cutoff(DateTime.UtcNow)),
+            activityThrough = DateOnly.FromDateTime(DateTime.UtcNow),
             s.ServerPublicKey,
             s.ServerMlKemPublicKey,
             filePort = options.Port,
@@ -135,7 +160,7 @@ public static class AdminApi
                 d.PublicIdentity,
                 fingerprint = d.PublicIdentity
             }),
-            pendingDevices = s.PendingDevices.Select(d => new
+            pendingDevices = store.ActiveRequests(s).Select(d => new
             {
                 d.Id,
                 d.Name,
@@ -144,7 +169,7 @@ public static class AdminApi
                 d.Rejected,
                 d.PublicIdentity,
                 fingerprint = d.PublicIdentity
-            }),
+            }).ToArray(),
             invites = s.Invites.Select(invite => new
             {
                 invite.Id,
@@ -288,19 +313,19 @@ public static class AdminApi
         api.MapDelete("/rules/{id:guid}", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "DeletePermissionRule", id.ToString(), () => store.Update(s => { s.Rules.RemoveAll(x => x.Id == id); return true; })));
         api.MapPost("/pending-devices/{id:guid}/approve", (Guid id, DeviceApproval approval, StateStore store,
-            AuditLog audit, HttpContext context) => Save(context, audit, "ApproveDevice", id.ToString(), () =>
+            AuditLog audit, HttpContext context) => Save(context, audit, "ApproveDevice", DeviceTarget(store, id), () =>
             {
-                store.ApproveDevice(id, approval.GroupIds, approval.Fingerprint);
+                store.ApproveDevice(id, approval.GroupIds, approval.Fingerprint, approval.FirstSeenUtc);
                 return true;
             }));
         api.MapDelete("/pending-devices/{id:guid}", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "RejectDevice", id.ToString(), () => { store.RejectDevice(id); return true; }));
+            Save(context, audit, "RejectDevice", DeviceTarget(store, id), () => { store.RejectDevice(id); return true; }));
         api.MapDelete("/pending-devices/{id:guid}/record", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "RemoveRejectedRequest", id.ToString(), () => store.RemoveRejectedRequest(id)));
+            Save(context, audit, "RemoveRejectedRequest", DeviceTarget(store, id), () => store.RemoveRejectedRequest(id)));
         api.MapDelete("/devices/{id:guid}/record", (Guid id, StateStore store, ServerTransfers transfers, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "RemoveBlockedDevice", id.ToString(), () => store.RemoveBlockedDevice(id, transfers.Forget)));
+            Save(context, audit, "RemoveBlockedDevice", DeviceTarget(store, id), () => store.RemoveBlockedDevice(id, transfers.Forget)));
         api.MapPut("/devices/{id:guid}", (Guid id, DeviceUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "Device", id.ToString(), () => store.Update(s =>
+            Save(context, audit, "Device", DeviceTarget(store, id), () => store.Update(s =>
             {
                 var device = s.Devices.SingleOrDefault(x => x.Id == id) ?? throw new ArgumentException("Unknown device.");
                 Upsert(s.Devices, device with
@@ -311,7 +336,7 @@ public static class AdminApi
                 return true;
             })));
         api.MapDelete("/devices/{id:guid}", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "BlockDevice", id.ToString(), () => store.Update(s =>
+            Save(context, audit, "BlockDevice", DeviceTarget(store, id), () => store.Update(s =>
             {
                 var device = s.Devices.SingleOrDefault(x => x.Id == id) ?? throw new ArgumentException("Unknown device.");
                 Upsert(s.Devices, device with
@@ -338,12 +363,16 @@ public static class AdminApi
     private static string ValidateExportPath(string path, string dataDirectory)
     {
         var local = StateStore.NormalizeLocalSharePath(path);
-        if (!File.Exists(local) && !Directory.Exists(local))
-            throw new ArgumentException("The local path does not exist.");
-        for (var ancestor = local; !string.IsNullOrEmpty(ancestor); ancestor = Path.GetDirectoryName(ancestor))
-            if (WindowsPaths.TryGetAttributes(ancestor, out var attributes) && (attributes & FileAttributes.ReparsePoint) != 0)
-                throw new ArgumentException("Choose the actual local path. Reparse points, symbolic links, and junctions cannot be exported.");
-        var canonical = WindowsPaths.Canonical(local);
+        var canonical = Path.TrimEndingDirectorySeparator(local);
+        try
+        {
+            using var pathGuard = ExportPathGuard.Acquire(canonical);
+            if (!pathGuard.Exists) throw new ArgumentException("The local path does not exist.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new ArgumentException("Choose an accessible local path. Hard links, reparse points, symbolic links and junctions cannot be exported.");
+        }
         if (FileService.IsProtectedExportPath(canonical, FileService.ProtectedRoots(dataDirectory)))
             throw new ArgumentException("BijouShare data, client profiles and executable directories cannot be exported.");
         return canonical;
@@ -357,12 +386,21 @@ public static class AdminApi
         }
     }
 
+    // Administrative actions keep the administrator as actor, including when the target is forgotten.
+    private static string DeviceTarget(StateStore store, Guid id) => store.Read(s =>
+    {
+        if (s.Devices.FirstOrDefault(d => d.Id == id) is { } device)
+            return $"{device.Name} [{device.PublicIdentity}]";
+        var request = store.ActiveRequests(s).FirstOrDefault(d => d.Id == id);
+        return request is null ? id.ToString() : $"{request.Name} [{request.PublicIdentity}]";
+    });
+
     private static IResult Save<T>(HttpContext context, AuditLog audit, string action, string target, Func<T> save)
     {
         try
         {
             var result = save();
-            audit.Write(context.User.Identity!.Name!, action, target);
+            audit.WriteAdmin(context.User.Identity!.Name!, action, target);
             return Results.Ok(result);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or System.Security.Cryptography.CryptographicException)

@@ -28,6 +28,13 @@ internal static class ClientWorkerHost
         ClientManagementWeb.Map(host);
         using var tray = commandLine.NoBrowser ? null : ClientTray.StartForSession(directory, Environment.ProcessId,
             access.LaunchUrl, commandLine.SessionWorker ? null : host.Lifetime.StopApplication);
+        if (!commandLine.NoBrowser)
+            host.Services.GetRequiredService<ClientManagement>().PendingLinks.ReviewRequested += openConsole =>
+            {
+                tray?.ShowWarning("A server link is waiting for review. Check the address and fingerprint in the client console before connecting.");
+                if (openConsole)
+                    _ = OpenReviewAsync(access, host.Lifetime.ApplicationStopping);
+            };
         if (tray is not null)
             host.Services.GetRequiredService<DriveConnections>().InviteRequired += (drive, address) =>
                 tray.ShowWarning(ClientTray.InviteRequiredNotice(drive, address));
@@ -43,5 +50,15 @@ internal static class ClientWorkerHost
             ClientTray.OpenFromShortcut(await access.LaunchUrl(cancellationToken));
         await host.WaitForShutdownAsync(cancellationToken);
         return Environment.ExitCode;
+    }
+
+    private static async Task OpenReviewAsync(ClientManagementAccess access, CancellationToken stopping)
+    {
+        // A cold launch can reach the activation pipe before Kestrel publishes its URL.
+        // Do not wait on the shell while acknowledging the link or holding the settings lock.
+        await Task.Yield();
+        try { ClientTray.OpenBrowser(await access.LaunchUrl(stopping)); }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (IOException) { Console.Error.WriteLine("Open the client console from the tray to review the pending server link."); }
     }
 }

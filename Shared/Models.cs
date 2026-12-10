@@ -90,6 +90,8 @@ public sealed record RelayFrame(byte[] Data, bool End = false)
 // The server derives group permissions from the authenticated device. RPCs cannot select an identity.
 public sealed record RpcRequest
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RasterPrintVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? InviteCode
     {
@@ -264,6 +266,8 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RasterPrintVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PrinterDescriptor[]? Printers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

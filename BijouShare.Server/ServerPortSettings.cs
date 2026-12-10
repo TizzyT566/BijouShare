@@ -6,7 +6,7 @@ internal sealed record ServerPorts(int FilePort, int? WebPort);
 internal sealed record PortUpdate(int FilePort, int? WebPort, int ExpectedFilePort, int? ExpectedWebPort);
 
 internal sealed class ServerPortSettings(ServerOptions options, FileServer files, WebPortListener web,
-    StateStore store, AuditLog audit)
+    StateStore store, AuditLog audit, ServerConsoleAccess console)
 {
     private readonly SemaphoreSlim changes = new(1, 1);
     public ServerPorts Current => new(options.Port, web.CurrentPort);
@@ -68,9 +68,14 @@ internal sealed class ServerPortSettings(ServerOptions options, FileServer files
             }
             fileChange?.Commit();
             webChange?.Commit(context.Response);
-            audit.Write(context.User.Identity!.Name!, "ChangePorts",
+            audit.WriteAdmin(context.User.Identity!.Name!, "ChangePorts",
                 $"File {current.FilePort} → {update.FilePort}, web {current.WebPort} → {update.WebPort}");
-            return Results.Ok(Current);
+            var saved = Current;
+            return Results.Ok(new
+            {
+                saved.FilePort, saved.WebPort,
+                launchTicket = webChanged ? console.ChangePort(context, saved.WebPort!.Value) : null
+            });
         }
         catch (SocketException)
         {

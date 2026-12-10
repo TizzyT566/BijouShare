@@ -25,7 +25,7 @@ internal static class WindowsPrinterQueue
     internal const byte ListenerRequest = 0x40;
     private const int MinPort = 49152;
 
-    private static string IdentityKey(SecurityIdentifier sid, string serverId, Guid share)
+    internal static string IdentityKey(SecurityIdentifier sid, string serverId, Guid share)
     {
         ServerIdentityNaming.ValidateId(serverId);
         if (share == Guid.Empty) throw new ArgumentException("Invalid printer share ID.");

@@ -31,7 +31,8 @@ internal static class WebPortSelfTests
         {
             var builder = WebApplication.CreateBuilder();
             builder.Logging.ClearProviders();
-            builder.WebHost.UseUrls($"{scheme}://127.0.0.1:0");
+            builder.WebHost.UseUrls($"{scheme}://0.0.0.0:0").PreferHostingUrls(true);
+            builder.Configuration["Kestrel:Endpoints:Other:Url"] = "http://127.0.0.2:0";
             builder.WebHost.ConfigureKestrel(options => options.ConfigureHttpsDefaults(https => https.ServerCertificate = certificate));
             var listener = WebPortListener.Configure(builder, null);
             await using var app = builder.Build();
@@ -47,6 +48,8 @@ internal static class WebPortSelfTests
             try
             {
                 var previous = listener.CurrentPort!.Value;
+                check(app.Urls.Count == 1 && app.Urls.Single() == $"{scheme}://127.0.0.1:{previous}",
+                    "A wildcard hosting URL and an additional Kestrel endpoint cannot expose the console");
                 string Url(int port) => $"{scheme}://127.0.0.1:{port}/";
                 using var reservation = new TcpListener(IPAddress.Loopback, 0);
                 reservation.Start();

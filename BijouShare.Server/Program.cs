@@ -18,11 +18,13 @@ try
         throw new PlatformNotSupportedException("BijouShare requires Windows.");
     if (args.Contains("--open-management", StringComparer.Ordinal))
     {
-        if (args.Length != 1)
-            throw new ArgumentException("Use --open-management by itself to open the installed server's web UI.");
+        var pid = args is ["--open-management", "--server-pid", var value] && uint.TryParse(value, out var parsed) ? parsed : 0;
+        if (args.Length != 1 && pid == 0)
+            throw new ArgumentException("Use --open-management alone or with --server-pid <portable-server-pid>.");
         if (!Environment.UserInteractive || WindowsServiceHelpers.IsWindowsService())
             throw new InvalidOperationException("Open server management from a signed-in Windows session.");
-        await ServerTray.OpenInstalledManagementAsync();
+        if (pid == 0) await ServerTray.OpenInstalledManagementAsync();
+        else await ServerTray.OpenPortableManagementAsync(pid);
         return 0;
     }
     if (args.Contains("--prepare-service-storage", StringComparer.Ordinal))
@@ -49,7 +51,7 @@ try
             BijouShare.Server.exe [--data-dir <absolute-directory>] [configuration options]
             BijouShare.Server.exe --init-admin [--data-dir <absolute-directory>]
             BijouShare.Server.exe --tray-only
-            BijouShare.Server.exe --open-management
+            BijouShare.Server.exe --open-management [--server-pid <portable-server-pid>]
             BijouShare.Server.exe --self-test
             BijouShare.Server.exe --benchmark [--benchmark-output <report.json>]
             BijouShare.Server.exe --create-test-fixture <new-directory>
@@ -59,7 +61,7 @@ try
             --tray-only shows the icon for the installed server service in your Windows session.
             --open-management opens the installed server's web UI once in your default browser.
             --no-browser runs the server headlessly for services and diagnostics.
-            Administration defaults to http://127.0.0.1:5080; encrypted file traffic uses TCP 7443.
+            Administration is restricted to 127.0.0.1 and defaults to port 5080. Encrypted file traffic uses TCP 7443.
             Configuration examples: --Server:Port 7443 --Server:ListenAddress 0.0.0.0 --urls http://127.0.0.1:5080
             """);
         return 0;
@@ -118,12 +120,14 @@ try
         sp.GetRequiredService<ILogger<TransferLedger>>()));
     builder.Services.AddSingleton(sp => new ServerTransfers(sp.GetRequiredService<TransferLedger>()));
     builder.Services.AddHostedService<TransferCheckpointService>();
+    builder.Services.AddHostedService<PendingEnrollmentExpiry>();
     builder.Services.AddSingleton<FileService>();
     builder.Services.AddSingleton<FileServer>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<FileServer>());
     builder.Services.AddSingleton<ServerPortSettings>();
-    if (isService)
-        builder.Services.AddHostedService<ServerTrayEndpoint>();
+    var console = ServerConsoleAccess.Create(isService || ServerTray.IsInstalledExecutable());
+    builder.Services.AddSingleton(console);
+    builder.Services.AddHostedService<ServerTrayEndpoint>();
     builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(store.DataDirectory, "web-keys")))
         .ProtectKeysWithDpapi(true).SetApplicationName("BijouShare.Server");
     builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(o =>
@@ -194,29 +198,13 @@ try
         context.Response.Headers.ContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
         context.Response.Headers.CacheControl = "no-cache, no-store";
         context.Response.Headers.Pragma = "no-cache";
-        var address = context.Connection.RemoteIpAddress;
-        if (address?.IsIPv4MappedToIPv6 == true)
-            address = address.MapToIPv4();
-        if ((!store.IsInitialized || context.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)) &&
-            !ServerSetupSecurity.IsLocalRequest(context))
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                error = "Complete server setup from a browser on this computer."
-            });
-            return;
-        }
-        if (address is not null && !IPAddress.IsLoopback(address) && !context.Request.IsHttps)
-        {
-            context.Response.StatusCode = 403;
-            await context.Response.WriteAsync("Remote administration requires HTTPS.");
-            return;
-        }
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
         await next();
     });
+    app.Use(console.GuardAsync);
     app.UseDefaultFiles();
     app.UseStaticFiles();
+    app.Use(console.GuardApiAsync);
     app.UseRouting();
     app.UseRateLimiter();
     app.UseAuthentication();
@@ -235,6 +223,8 @@ try
     });
     app.MapAdminApi();
     await app.StartAsync();
+    if (!isService && !interactive)
+        Console.WriteLine($"Open management locally with BijouShare.Server.exe --open-management --server-pid {Environment.ProcessId}");
     using var tray = interactive ? ServerTray.StartForHost(app) : null;
     await app.WaitForShutdownAsync();
     return Environment.ExitCode;

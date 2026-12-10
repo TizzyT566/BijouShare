@@ -22,7 +22,7 @@ internal static class AdministratorFileSelfTests
         {
             store.Update(state => { state.Groups.Add(new(groupId, "Restricted writers")); return true; });
             store.SetInviteOnly(false);
-            store.QueueRegistration(registration);
+            store.QueueRegistration(registration, "127.0.0.1");
             var device = store.ApproveDevice(deviceId, [StateStore.AdministratorGroupId, groupId], registration.DeviceId);
             store.Update(state => { state.Shares.Add(new(shareId, "NewShare", directory, true)); return true; });
             RpcResponse Call(RpcRequest request) => files.Execute(session, deviceId, request, device);

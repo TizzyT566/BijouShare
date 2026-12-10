@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace BijouShare.Client;
 
-internal static class PrinterSpoolerQueue
+internal static partial class PrinterSpoolerQueue
 {
     private const string Driver = "Microsoft Print To PDF";
     private const string Monitor = "Standard TCP/IP Port";

@@ -14,7 +14,7 @@ internal static class ServerTray
 {
     private const string ServiceName = "BijouShare.Server";
     private const string Title = "BijouShare Server";
-    private const string NoLocalAddress = "The server has not published a local web address. Check that startup completed and a loopback HTTP or HTTPS management endpoint is configured.";
+    private const string NoLocalAddress = "The server has not published a local web address. Check that startup completed.";
     private const string ChannelUnavailable = "The server management channel did not respond. Check BijouShare.Server in Event Viewer under Windows Logs > Application, then try again.";
     private sealed class ServiceUnavailableException(string message) : IOException(message);
 
@@ -34,7 +34,8 @@ internal static class ServerTray
     internal static WindowsTrayIcon StartForHost(WebApplication app)
     {
         var tray = WindowsTrayIcon.Start(Title,
-            () => OpenBrowser(LocalAddress(app.Urls, app.Services.GetRequiredService<WebPortListener>().CurrentPort)),
+            () => OpenBrowser(LocalAddress(app.Urls, app.Services.GetRequiredService<WebPortListener>().CurrentPort) is { } address
+                ? app.Services.GetRequiredService<ServerConsoleAccess>().LaunchForHost(address) : null),
             error => app.Logger.LogWarning(error, "Could not open server management from the notification area."),
             app.Lifetime.StopApplication);
         WindowsTrayIcon.DetachPrivateConsole();
@@ -46,6 +47,12 @@ internal static class ServerTray
         var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)).ToUpperInvariant();
         var key = Convert.ToHexString(SHA3_256.HashData(Encoding.UTF8.GetBytes(path)));
         return new Mutex(false, @"Local\BijouShare.Server.Tray." + key, out first);
+    }
+
+    internal static async Task OpenPortableManagementAsync(uint pid)
+    {
+        var address = await ServerTrayEndpoint.ReadAsync(pid);
+        OpenBrowser(address);
     }
 
     internal static async Task OpenInstalledManagementAsync()
@@ -68,7 +75,7 @@ internal static class ServerTray
         }
         catch (UnauthorizedAccessException)
         {
-            throw new TrayOpenException("Windows denied access to the server management channel or its owner could not be verified. Restart BijouShare Server from Services and try again.");
+            throw new TrayOpenException("Only the Windows account that installed BijouShare Server or a local administrator can open this console. Check the signed-in account and the running service.");
         }
     }
 
@@ -152,25 +159,10 @@ internal static class ServerTray
     {
         foreach (var address in addresses)
         {
-            // Kestrel accepts + and * as wildcard hosts, which Uri does not parse.
-            var value = address.Replace("://*:", "://0.0.0.0:", StringComparison.Ordinal)
-                .Replace("://+:", "://0.0.0.0:", StringComparison.Ordinal);
-            if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-                uri.Scheme is not ("http" or "https") || uri.Port < 1 || (port.HasValue && uri.Port != port) || uri.UserInfo.Length != 0 ||
-                uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0)
-                continue;
-            if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" &&
+                uri.Host == "127.0.0.1" && uri.Port > 0 && (!port.HasValue || uri.Port == port) &&
+                uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" && uri.Query.Length == 0 && uri.Fragment.Length == 0)
                 return uri;
-            if (!IPAddress.TryParse(uri.Host.Trim('[', ']'), out var ip))
-                continue;
-            if (IPAddress.IsLoopback(ip))
-                return uri;
-            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
-            {
-                var host = uri.Scheme == "https" ? "localhost" :
-                    ip.Equals(IPAddress.Any) ? IPAddress.Loopback.ToString() : IPAddress.IPv6Loopback.ToString();
-                return new UriBuilder(uri) { Host = host }.Uri;
-            }
         }
         return null;
     }

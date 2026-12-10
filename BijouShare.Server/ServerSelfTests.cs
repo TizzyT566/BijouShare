@@ -28,6 +28,7 @@ public static class ServerSelfTests
         await HybridSelfTests.RunAsync();
         await HybridNetworkSelfTests.RunAsync();
         await CryptoSessionSelfTests.RunAsync();
+        await AdmissionSelfTests.RunAsync();
         BackendSelfTests.Run();
         await ServerSetupSelfTests.RunAsync();
         await DeviceApprovalSelfTests.RunAsync();
@@ -46,9 +47,17 @@ public static class ServerSelfTests
             count++;
             Console.WriteLine("PASS: " + label);
         }
+        PrinterResolutionSelfTests.Run(Check);
+        Check(SourceAddress.Key(IPAddress.Parse("::ffff:192.0.2.1")) == "192.0.2.1" &&
+            SourceAddress.Key(IPAddress.Parse("2001:db8:ab:cd::1%5")) == "2001:db8:ab:cd::" &&
+            SourceAddress.Key(IPAddress.Parse("2001:db8:ab:cd:ffff::2")) == "2001:db8:ab:cd::" &&
+            SourceAddress.Key(IPAddress.Parse("2001:db8:ab:ce::1")) != "2001:db8:ab:cd::" &&
+            !SourceAddress.IsCanonical("::ffff:192.0.2.1") && !SourceAddress.IsCanonical("2001:db8::1"),
+            "Handshake and enrollment limits use canonical IPv4 and IPv6 /64 sources");
         await TransferMeterSelfTests.RunAsync(root, Check);
         await PrinterTransportSelfTests.RunAsync(store, audit, device, Check);
         AdministratorFileSelfTests.Run(root, store, files, Check);
+        FileConfinementSelfTests.Run(store, files, device, root, Check);
         var session = Guid.NewGuid();
         var second = Guid.NewGuid();
         RpcResponse Call(RpcRequest r, Guid? s = null) => files.Execute(s ?? session, device.Id, r);
@@ -1138,6 +1147,19 @@ public static class ServerSelfTests
         {
             Directory.CreateDirectory(outsideDirectory);
             CreateTestJunction(directoryLink, outsideDirectory);
+            var secret = Path.Combine(outsideDirectory, "secret.txt");
+            File.WriteAllText(secret, "protected");
+            foreach (var name in new[] { "secret.txt", "absent.txt" })
+            {
+                var path = "/Team/dangling-directory/" + name;
+                Reject("AccessDenied", new() { Operation = "Stat", Path = path },
+                    "A live junction cannot reveal whether an external file exists");
+                Reject("AccessDenied", new() { Operation = "Open", Path = path, Mode = FileMode.Create, Access = full, Share = sharing },
+                    "A live junction cannot redirect a create or truncate request");
+            }
+            check(File.ReadAllText(secret) == "protected" && !File.Exists(Path.Combine(outsideDirectory, "absent.txt")),
+                "Junction probes leave external storage unchanged");
+            File.Delete(secret);
             Directory.Delete(outsideDirectory);
             Reject("AccessDenied", new()
             {
@@ -1338,6 +1360,13 @@ public static class ServerSelfTests
             check(denied.Error == "AccessDenied" && audit.Recent().Any(entry => entry.Target == deniedPath &&
                 entry.Result == denied.Error && entry.Detail?.Contains(nameof(Permission.ReadAttributes), StringComparison.Ordinal) == true),
                 "A denied RPC returns AccessDenied and names the missing group permission in the server activity log");
+            foreach (var path in new[] { "/Team/restricted/not-present.txt", "/UnknownShare/secret.txt" })
+            {
+                await transport.SendAsync(new RpcRequest { Operation = "Stat", Path = path }, deadline.Token);
+                var hidden = await transport.ReceiveAsync<RpcResponse>(deadline.Token);
+                check(Wire.Encode(hidden).SequenceEqual(Wire.Encode(denied)),
+                    "Encrypted RPCs disclose identical response fields for unavailable and forbidden paths");
+            }
             using var other = KeyAgreement.NewKey();
             using var badSocket = new TcpClient();
             try

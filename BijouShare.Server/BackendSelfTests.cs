@@ -66,6 +66,7 @@ public static class BackendSelfTests
         NetworkServicePolicySelfTests.Run(store, group, device, Check, Reject);
         PrinterPolicySelfTests.Run(store, group.Id, device, Check, Reject);
         DeviceStateSelfTests.Run(root, Check);
+        PendingEnrollmentSelfTests.Run(root, Check, Reject);
 
         using var replacement = KeyAgreement.NewKey();
         var badRoot = Path.Combine(root, "mismatched-state");
@@ -82,6 +83,7 @@ public static class BackendSelfTests
         using var reloadedAudit = new AuditLog(store, NullLogger<AuditLog>.Instance);
         Check(reloadedAudit.Recent().Any(x => x.Action == "Regression"), "Recent audit history survives a server restart");
         AuditLifecycleRegressions(root, Check);
+        AuditHistoryRegressions(root, device, Check, Reject);
 
         Reject(() => Wire.Decode<ClientHello>("{\"version\":1,\"deviceId\":\"test\",\"nonce\":null,\"ephemeralPublicKey\":\"AA==\"}"u8.ToArray()), "Handshake JSON rejects null nonnullable values");
         Reject(() => Wire.Decode<ClientHello>("{\"version\":1}"u8.ToArray()), "Handshake JSON rejects missing identity fields");
@@ -190,6 +192,51 @@ public static class BackendSelfTests
             check(rejected == 2, "Disposed audit logs reject both synchronous and queued writes");
         }
         finally { audit.Dispose(); }
+    }
+
+    private static void AuditHistoryRegressions(string root, Device device, Action<bool, string> check, Action<Action, string> reject)
+    {
+        var options = new ServerOptions { DataDirectory = Path.Combine(root, "audit-retention") };
+        var store = new StateStore(options);
+        var directory = Directory.CreateDirectory(Path.Combine(store.DataDirectory, "audit")).FullName;
+        var clock = new AuditClock(new DateTimeOffset(2032, 3, 31, 12, 0, 0, TimeSpan.Zero));
+        var expired = Path.Combine(directory, "2032-02-28.jsonl");
+        var boundary = Path.Combine(directory, "2032-02-29.jsonl");
+        var other = Path.Combine(directory, "2020-01-01.backup.jsonl");
+        var old = Wire.Encode(new { time = clock.UtcNow.UtcDateTime.Date.AddMonths(-1), actor = device.Name,
+            action = "Old", target = "same name", result = "OK" });
+        foreach (var path in new[] { expired, boundary, other }) File.WriteAllBytes(path, old);
+        using var audit = new AuditLog(store, NullLogger<AuditLog>.Instance, clock);
+        check(!File.Exists(expired) && File.Exists(boundary) && File.Exists(other) &&
+            audit.Recent().Single() is { ActorType: "Legacy", Fingerprint: null },
+            "Calendar retention honors leap days and reloads old records without guessing an identity from a name");
+        reject(() => audit.SetRetention(new(0, "days")), "Activity history requires a positive lifetime");
+        reject(() => audit.SetRetention(new(1, "garbage")), "Unknown retention units are refused");
+        reject(() => audit.ReadDay(new(2032, 2, 28), null), "A historical query cannot exceed retention");
+        audit.Write(device, "First", "target");
+        audit.Write(device with { Name = "Renamed" }, "Second", "target");
+        audit.WriteAdmin(device.Name, "AdminAction", "target");
+        var recent = audit.Recent();
+        check(recent[0] is { ActorType: "Administrator", Fingerprint: null } &&
+            recent.Skip(1).Take(2).All(e => e.Fingerprint == device.PublicIdentity && e.ActorType == "Device") &&
+            recent[1].Actor != recent[2].Actor, "Device fingerprints survive renames and distinguish same-named administrators");
+        var day = new DateOnly(2032, 3, 31);
+        for (int i = 0; i < 400; i++) audit.Write(device, "History", $"item-{i}");
+        var page = audit.ReadDay(day, null);
+        var next = audit.ReadDay(day, page.Before);
+        var last = audit.ReadDay(day, next.Before);
+        check(page.Events.Count == 200 && next.Events.Count == 200 && last.Events.Count == 3 && last.Before is null &&
+            page.Events.Concat(next.Events).Select(e => e.Target).SequenceEqual(Enumerable.Range(0, 400).Reverse().Select(i => $"item-{i}")) &&
+            last.Events.Last().Fingerprint == device.PublicIdentity, "Daily history pages return complete records without gaps or duplicate rows");
+        audit.SetRetention(new(1, "days"));
+        check(!File.Exists(boundary) && File.Exists(other) && new StateStore(options).Read(s => s.AuditRetention == new AuditRetention(1, "days")),
+            "Shorter activity retention survives restart and only prunes expired daily logs");
+        audit.WriteFrequent(device, "Queued", "target");
+        clock.UtcNow = clock.UtcNow.AddDays(2);
+        audit.PruneHistory();
+        audit.Dispose();
+        check(!File.Exists(Path.Combine(directory, "2032-03-31.jsonl")) && audit.Recent().Length == 0,
+            "Expiry clears recent records and queued writes cannot recreate removed logs");
     }
 
     private sealed class AuditClock(DateTimeOffset now) : TimeProvider

@@ -45,7 +45,7 @@ public sealed class ClientActivation(ClientSettings settings, ClientManagement m
             startClient(options);
 
         // A concurrent launcher or service may win the profile lease and become the pipe
-        // owner. Deliver to whichever authenticated instance acknowledges the saved link.
+        // owner. Deliver to whichever authenticated instance acknowledges the pending link.
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(token);
         startup.CancelAfter(TimeSpan.FromSeconds(30));
         try
@@ -88,7 +88,7 @@ public sealed class ClientActivation(ClientSettings settings, ClientManagement m
         var reply = new byte[1];
         await pipe.ReadExactlyAsync(reply, timeout.Token);
         if (reply[0] != 1)
-            throw new IOException("The running client could not add this server. Open its management page to check the configuration.");
+            throw new IOException("The running client could not queue this link. Check the connection link and try again.");
         return true;
     }
 
@@ -161,6 +161,7 @@ public sealed class ClientActivation(ClientSettings settings, ClientManagement m
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var directory = Path.GetDirectoryName(settings.SettingsPath ?? throw new InvalidOperationException("Client settings path is missing."))!;
+        using var expiry = new Timer(_ => management.PendingLinks.Expire(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
         while (!stoppingToken.IsCancellationRequested)
         {
             using var pipe = CreatePipe(PipeName(directory));
@@ -186,7 +187,7 @@ public sealed class ClientActivation(ClientSettings settings, ClientManagement m
                 try
                 {
                     var uri = WadUri.Parse(new UTF8Encoding(false, true).GetString(bytes));
-                    await management.AddServerAsync(uri, timeout.Token);
+                    await management.QueueLinkAsync(uri, timeout.Token);
                     await pipe.WriteAsync(new byte[] { 1 }, timeout.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(bytes); }

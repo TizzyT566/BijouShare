@@ -40,7 +40,7 @@ internal static class MultiServerSelfTests
             await Probe(code);
         check(revoked == 0, "A new registration that has never been admitted cannot revoke drive access");
         await Probe(null);
-        foreach (var code in new[] { "Disconnected", "Timeout", "ConfigurationError", "AccessDenied", "InvalidInvite" })
+        foreach (var code in new[] { "Disconnected", "Timeout", "ConfigurationError", "AccessDenied", "InvalidInvite", "ServerBusy", "EnrollmentReplaced" })
             await Probe(code);
         check(revoked == 0, "Transport loss, file permission denials, and transient enrollment errors preserve elevated access");
         await Probe("PendingApproval");

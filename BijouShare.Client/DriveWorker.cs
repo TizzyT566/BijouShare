@@ -330,6 +330,7 @@ public sealed class DriveWorker(ClientSettings settings, DriveConnections connec
             {
                 "Connected" => "Connected",
                 "PendingApproval" => "Awaiting administrator approval",
+                "EnrollmentReplaced" => ClientTray.EnrollmentReplacedNotice,
                 "InvalidInvite" => "The invitation is invalid, expired, revoked, or has no uses remaining; obtain a new invitation",
                 "InviteUnsupported" => "This server does not support invitation enrollment; upgrade it or request manual approval",
                 "DeviceRejected" or "DeviceBlocked" => "Blocked until an administrator approves or enables this device",

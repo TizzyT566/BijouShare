@@ -9,9 +9,9 @@ using Microsoft.Win32.SafeHandles;
 
 namespace BijouShare.Server;
 
-// Session zero supplies only Kestrel's current loopback address. The interactive helper
-// never needs the service's private directory or access to an administrator session.
-internal sealed class ServerTrayEndpoint(IServer server, IHostApplicationLifetime lifetime, ILogger<ServerTrayEndpoint> logger,
+// Session zero verifies the caller's Windows token before issuing a one-use
+// console launch ticket. The helper never reads private server files.
+internal sealed class ServerTrayEndpoint(ServerConsoleAccess console, IServer server, IHostApplicationLifetime lifetime, ILogger<ServerTrayEndpoint> logger,
     WebPortListener? webPorts = null) : BackgroundService
 {
     // Windows also checks FILE_READ_ATTRIBUTES when opening the local pipe for the desktop client.
@@ -37,10 +37,19 @@ internal sealed class ServerTrayEndpoint(IServer server, IHostApplicationLifetim
                 var addresses = server.Features.Get<IServerAddressesFeature>()?.Addresses;
                 var uri = lifetime.ApplicationStarted.IsCancellationRequested && !lifetime.ApplicationStopping.IsCancellationRequested &&
                     addresses is not null ? ServerTray.LocalAddress(addresses, webPorts?.CurrentPort) : null;
+                if (uri != null)
+                {
+                    uri = console.LaunchForPipe(pipe, uri);
+                    if (uri == null)
+                    {
+                        await pipe.WriteAsync(new byte[] { 255 }, request.Token);
+                        continue;
+                    }
+                }
                 await WriteAsync(pipe, uri, request.Token);
             }
             catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested) { }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or System.ComponentModel.Win32Exception)
             {
                 logger.LogDebug(ex, "The server tray endpoint is temporarily unavailable.");
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
@@ -78,7 +87,7 @@ internal sealed class ServerTrayEndpoint(IServer server, IHostApplicationLifetim
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
         using var pipe = new NamedPipeClientStream(".", PipeName(serviceProcessId), ClientRights,
-            PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous, HandleInheritability.None);
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
         await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var actualId) || actualId != serviceProcessId)
             throw new UnauthorizedAccessException("The tray endpoint does not belong to the running Windows service.");
@@ -87,9 +96,14 @@ internal sealed class ServerTrayEndpoint(IServer server, IHostApplicationLifetim
         await pipe.ReadExactlyAsync(size, timeout.Token).ConfigureAwait(false);
         if (size[0] == 0)
             return null;
+        if (size[0] == 255) throw new UnauthorizedAccessException("This account cannot open the server console.");
         var reply = new byte[size[0]];
         await pipe.ReadExactlyAsync(reply, timeout.Token).ConfigureAwait(false);
-        return ServerTray.LocalAddress([Encoding.ASCII.GetString(reply)]);
+        if (!Uri.TryCreate(Encoding.ASCII.GetString(reply), UriKind.Absolute, out var uri) ||
+            uri.AbsolutePath != "/launch" || uri.Query.Length != 0 || uri.Fragment.Length != 65 ||
+            !uri.Fragment.Skip(1).All(char.IsAsciiHexDigit) || ServerTray.LocalAddress([uri.GetLeftPart(UriPartial.Authority)]) == null)
+            throw new UnauthorizedAccessException("The service did not provide a valid local console address.");
+        return uri;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

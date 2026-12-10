@@ -219,6 +219,7 @@ try {
         Confirm-Check ($architecture -eq [Reflection.ImageFileMachine]::AMD64) "$role bootstrapper is x64"
         [PackageInspection]::CheckPostInstall($assembly, $role)
         [PackageInspection]::CheckStorageDiagnostics($assembly, $role)
+        [PackageInspection]::CheckConsoleOwner($assembly, $role)
         [PackageInspection]::CheckUnattendedArguments($assembly)
         foreach ($switch in '/quiet','/passive') {
             $accountArgs = [object[]]::new(1)

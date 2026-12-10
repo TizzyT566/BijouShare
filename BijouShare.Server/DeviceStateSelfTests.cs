@@ -36,39 +36,39 @@ internal static class DeviceStateSelfTests
         using var key = KeyAgreement.NewKey();
         using var otherKey = KeyAgreement.NewKey();
         var request = TestRegistration.Create("Pending workstation", Convert.ToBase64String(key.ExportSubjectPublicKeyInfo()));
-        check(!store.QueueRegistration(request) && store.Read(state => state.Devices.Count == 0 && state.PendingDevices.Count == 1),
+        check(!store.QueueRegistration(request, "127.0.0.1") && store.Read(state => state.Devices.Count == 0 && state.PendingDevices.Count == 1),
             "An unknown identity queues public approval information without gaining file access");
         var id = TestRegistration.RecordId(request.DeviceId);
         Denied(() => store.Identity(id), "A pending device cannot authenticate as an approved device");
         var revision = store.Revision;
-        check(!store.QueueRegistration(request) && store.Revision == revision,
+        check(!store.QueueRegistration(request, "127.0.0.1") && store.Revision == revision,
             "Unchanged pending registrations do not continuously rewrite state");
         var firstSeen = store.FindPendingDevice(id)!.FirstSeenUtc;
         request = request with
         {
             DeviceName = "Personal laptop"
         };
-        check(!store.QueueRegistration(request) && store.Revision > revision &&
+        check(!store.QueueRegistration(request, "127.0.0.1") && store.Revision > revision &&
             store.FindPendingDevice(id) is { } renamedPending && renamedPending.Name == request.DeviceName &&
             renamedPending.FirstSeenUtc == firstSeen && renamedPending.ClientPublicKey == request.ClientPublicKey &&
             new StateStore(options).FindPendingDevice(id)!.Name == request.DeviceName,
             "A proven pending device can persist its chosen name while retaining its identity and first-seen time");
-        Denied(() => store.QueueRegistration(request with { ClientPublicKey = Convert.ToBase64String(otherKey.ExportSubjectPublicKeyInfo()) }),
+        Denied(() => store.QueueRegistration(request with { ClientPublicKey = Convert.ToBase64String(otherKey.ExportSubjectPublicKeyInfo()) }, "127.0.0.1"),
             "A pending device ID cannot be replaced by a different public key");
-        Denied(() => store.QueueRegistration(request with { DeviceId = Guid.NewGuid().ToString() }),
+        Denied(() => store.QueueRegistration(request with { DeviceId = Guid.NewGuid().ToString() }, "127.0.0.1"),
             "A public key cannot be queued under a second device ID");
         var replacement = TestRegistration.Create("Replaced identity key", request.ClientPublicKey);
-        Denied(() => store.QueueRegistration(replacement), "A new ML-KEM key cannot replace one bound to a pending ECDH key");
+        Denied(() => store.QueueRegistration(replacement, "127.0.0.1"), "A new ML-KEM key cannot replace one bound to a pending ECDH key");
         var otherEc = otherKey.ExportSubjectPublicKeyInfo();
         var reusedKemId = DeviceIdentity.Id(otherEc, Convert.FromBase64String(request.ClientMlKemPublicKey!));
-        Denied(() => store.QueueRegistration(request with { DeviceId = reusedKemId, ClientPublicKey = Convert.ToBase64String(otherEc) }),
+        Denied(() => store.QueueRegistration(request with { DeviceId = reusedKemId, ClientPublicKey = Convert.ToBase64String(otherEc) }, "127.0.0.1"),
             "A new ECDH key cannot claim an already-bound ML-KEM key");
         var samePrefix = request.DeviceId[..32] + new string(request.DeviceId[32] == '0' ? '1' : '0', 32);
         check(store.FindPendingDevice(samePrefix) is null, "Pending lookups require the entire client identity digest");
         store.RejectDevice(id);
         store = new StateStore(options);
         revision = store.Revision;
-        Denied(() => store.QueueRegistration(request with { DeviceName = "Rejected rename" }),
+        Denied(() => store.QueueRegistration(request with { DeviceName = "Rejected rename" }, "127.0.0.1"),
             "Rejected registrations remain blocked after a server restart");
         check(store.Revision == revision && store.FindPendingDevice(id) is { Rejected: true } rejected && rejected.Name == request.DeviceName,
             "A rejected request cannot change its name or clear the administrator's decision");
@@ -89,7 +89,7 @@ internal static class DeviceStateSelfTests
         }, share.Id, "child.txt") == Permission.None,
             "A device with no group grants has no access");
         revision = store.Revision;
-        check(store.QueueRegistration(request) && store.Revision == revision && store.FindRegisteredDevice(id)!.HasSameIdentity(device),
+        check(store.QueueRegistration(request, "127.0.0.1") && store.Revision == revision && store.FindRegisteredDevice(id)!.HasSameIdentity(device),
             "Known devices reuse their approved hybrid identity");
         var renamedDevice = store.UpdateAuthenticatedDeviceName(device, "Home laptop");
         check(renamedDevice.Name == "Home laptop" && renamedDevice.GroupIds.SequenceEqual(device.GroupIds) &&
@@ -111,37 +111,19 @@ internal static class DeviceStateSelfTests
         Denied(() => store.UpdateAuthenticatedDeviceName(device, "Blocked rename"), "A blocked approved device cannot rename itself");
         check(store.Revision == revision && store.FindRegisteredDevice(id)!.Name == device.Name,
             "A blocked device rename leaves the stored name and authorization unchanged");
-        check(store.QueueRegistration(request) && store.FindPendingDevice(id) is null,
+        check(store.QueueRegistration(request, "127.0.0.1") && store.FindPendingDevice(id) is null,
             "Blocking an approved device preserves its identity without creating a new approval request");
         store.Update(state => { state.Devices[0] = device; return true; });
 
         var refreshRequest = TestRegistration.Create("Seen again", Convert.ToBase64String(otherKey.ExportSubjectPublicKeyInfo()));
-        store.QueueRegistration(refreshRequest);
+        store.QueueRegistration(refreshRequest, "127.0.0.1");
         var refreshId = TestRegistration.RecordId(refreshRequest.DeviceId);
         var old = DateTime.UtcNow.AddMinutes(-10);
         store.Update(state => { state.PendingDevices[0] = state.PendingDevices[0] with { FirstSeenUtc = old, LastSeenUtc = old }; return true; });
-        store.QueueRegistration(refreshRequest);
+        store.QueueRegistration(refreshRequest, "127.0.0.1");
         check(store.FindPendingDevice(refreshId) is { } refreshed && refreshed.FirstSeenUtc == old && refreshed.LastSeenUtc > old,
             "A returning pending device refreshes last-seen at a bounded persistence interval");
 
-        var queue = new StateStore(new ServerOptions { DataDirectory = Path.Combine(root, "queue-bound") });
-        queue.SetInviteOnly(false);
-        queue.Update(state =>
-        {
-            for (var index = 0; index < 256; index++)
-            {
-                using var identity = KeyAgreement.NewKey();
-                var now = DateTime.UtcNow;
-                var fixture = TestRegistration.Create("Fixture " + index, Convert.ToBase64String(identity.ExportSubjectPublicKeyInfo()));
-                state.PendingDevices.Add(new(TestRegistration.RecordId(fixture.DeviceId), fixture.DeviceName, fixture.ClientPublicKey,
-                    now, now, false, fixture.DeviceId, fixture.ClientMlKemPublicKey!));
-            }
-            return true;
-        });
-        Denied(() => queue.QueueRegistration(request), "The approval queue has a bounded number of identities");
-        queue.Update(state => { state.PendingDevices = state.PendingDevices.Select(device => device with { Rejected = true }).ToList(); return true; });
-        check(!queue.QueueRegistration(request) && queue.FindPendingDevice(id) is { Rejected: false },
-            "Blocked identity records do not consume the waiting-for-approval capacity");
         Denied(() => store.Update(s => s.Groups.RemoveAll(group => group.Id == StateStore.AdministratorGroupId)),
             "The permanent Administrator group cannot be deleted");
         Denied(() => store.Update(s =>

@@ -71,6 +71,9 @@ internal static class ClientTray
     internal static string InviteRequiredNotice(string drive, string address) =>
         $"This server is invite only. Ask its administrator for a valid invite link.\n{drive} · {address}";
 
+    internal const string EnrollmentReplacedNotice =
+        "Too many enrollment requests came from this address. A newer request replaced yours. Try again later or use a valid invite link.";
+
     internal static async Task AttachAsync(string directory, ClientActivation.RunningClient running, ClientCommandLine options,
         Action<string>? openConsole = null)
     {

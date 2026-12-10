@@ -46,16 +46,18 @@ public static class ServerSetupSecurity
 {
     public static bool IsLocalRequest(HttpContext context)
     {
-        var remote = context.Connection.RemoteIpAddress;
-        if (remote?.IsIPv4MappedToIPv6 == true)
-            remote = remote.MapToIPv4();
-        var host = context.Request.Host.Host;
-        var localHost = host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-            IPAddress.TryParse(host.Trim('[', ']'), out var hostAddress) && IPAddress.IsLoopback(hostAddress);
-        var origin = context.Request.Headers.Origin.ToString();
-        var ownOrigin = context.Request.Scheme + "://" + context.Request.Host;
-        return remote is not null && IPAddress.IsLoopback(remote) && localHost &&
-            (origin.Length == 0 || origin.Equals(ownOrigin, StringComparison.OrdinalIgnoreCase)) &&
-            context.Request.Headers["Sec-Fetch-Site"] != "cross-site";
+        var request = context.Request;
+        if (!IPAddress.Loopback.Equals(context.Connection.RemoteIpAddress) ||
+            !IPAddress.Loopback.Equals(context.Connection.LocalIpAddress) || request.Host.Host != "127.0.0.1" ||
+            (request.Host.Port ?? (request.IsHttps ? 443 : 80)) != context.Connection.LocalPort ||
+            request.Headers.Keys.Any(name => name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("X-Original-", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        var origin = request.Headers.Origin.ToString();
+        var source = request.Headers["Sec-Fetch-Site"].ToString();
+        return (origin.Length == 0 || origin.Equals(request.Scheme + "://" + request.Host, StringComparison.OrdinalIgnoreCase)) &&
+            source is "" or "none" or "same-origin" or "same-site";
     }
 }

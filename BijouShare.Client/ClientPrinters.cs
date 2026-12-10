@@ -13,15 +13,16 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
         internal long NextCheck = Environment.TickCount64 + 30_000;
     }
     private readonly ConcurrentDictionary<string, Catalog> catalogs = new();
-    private readonly ConcurrentDictionary<PrinterSetting, Running> workers = new();
-    private readonly ConcurrentDictionary<PrinterSetting, string> errors = new();
+    private readonly ConcurrentDictionary<(string ServerId, Guid ShareId), Running> workers = new();
+    private readonly ConcurrentDictionary<(string ServerId, Guid ShareId), string> errors = new();
     private readonly SemaphoreSlim changes = new(1, 1);
 
     internal void Update(ServerEndpoint endpoint, PrinterDescriptor[]? printers, string? error)
     {
         if (!settings.ServerSnapshot().Contains(endpoint)) return;
         if (printers != null && (printers.Length > 1024 || printers.Any(p => p is null || p.Id == Guid.Empty ||
-            string.IsNullOrWhiteSpace(p.Name) || p.Name.Length > 100 || p.Name.Any(char.IsControl)) ||
+            string.IsNullOrWhiteSpace(p.Name) || p.Name.Length > 100 || p.Name.Any(char.IsControl) ||
+            ((p.DefaultResolution != null || p.Resolutions is { Length: > 0 }) && !p.HasValidResolutions())) ||
             printers.DistinctBy(p => p.Id).Count() != printers.Length))
             error = "The server returned an invalid printer list.";
         catalogs[endpoint.TrustedServerId!] = new(endpoint, error == null ? printers ?? [] : [],
@@ -39,15 +40,15 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
             .DistinctBy(p => (p.ServerId, p.ShareId)).OrderBy(p => p.ServerName).ThenBy(p => p.Name).Select(p =>
             {
                 var pref = saved.FirstOrDefault(s => s.ServerId == p.ServerId && s.ShareId == p.ShareId);
-                var available = online.Any(c => c.Endpoint.TrustedServerId == p.ServerId && c.Printers.Any(s => s.Id == p.ShareId));
+                var printer = online.FirstOrDefault(c => c.Endpoint.TrustedServerId == p.ServerId)?.Printers.FirstOrDefault(s => s.Id == p.ShareId);
                 string? error = null;
                 bool listening = false;
                 int queued = 0, attention = 0;
                 if (pref != null)
                 {
-                    workers.TryGetValue(pref, out var worker);
+                    workers.TryGetValue(pref.Key, out var worker);
                     listening = worker is { Task.IsCompleted: false };
-                    error = errors.GetValueOrDefault(pref) ?? worker?.Listener.Error;
+                    error = errors.GetValueOrDefault(pref.Key) ?? worker?.Listener.Error;
                     var dir = PrinterListener.SpoolDirectory(settings, pref);
                     if (Directory.Exists(dir))
                         foreach (var file in Directory.EnumerateFiles(dir))
@@ -58,13 +59,15 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
                             }
                 }
                 return new { p.ServerId, p.ShareId, p.Name, p.ServerName, windowsName = pref == null ? null : WindowsPrinterQueue.DisplayName(pref),
-                    added = pref != null, available, listening, queued, attention, error };
+                    added = pref != null, available = printer != null, listening, queued, attention, error,
+                    defaultResolution = printer?.DefaultResolution, resolutions = printer?.Resolutions ?? [], selectedResolution = pref?.Resolution };
             }).ToArray();
         return new { printers = rows, checking = endpoints.Any(e => !catalogs.ContainsKey(e.TrustedServerId!)), warnings = online.Where(c => c.Error != null)
             .Select(c => (c.Endpoint.PresentedServerName ?? c.Endpoint.Name) + " · " + c.Error).ToArray() };
     }
 
-    internal async Task ChangeAsync(string serverId, Guid shareId, string action, CancellationToken token)
+    internal async Task ChangeAsync(string serverId, Guid shareId, string action, CancellationToken token,
+        PrinterResolution? resolution = null)
     {
         ServerIdentityNaming.ValidateId(serverId);
         await changes.WaitAsync(token);
@@ -72,24 +75,35 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
         {
             var saved = settings.PrinterSnapshot();
             var pref = saved.FirstOrDefault(p => p.ServerId == serverId && p.ShareId == shareId);
-            if (action == "add")
+            if (action == "add" || (action == "resolution" && pref != null))
             {
                 if (!catalogs.TryGetValue(serverId, out var catalog) || !settings.ServerSnapshot().Contains(catalog.Endpoint) ||
                     catalog.Printers.FirstOrDefault(p => p.Id == shareId) is not { } printer)
                     throw new ArgumentException("This printer is unavailable. Refresh the printer list and check its Print permission.");
+                if (printer.Resolutions is not { Length: > 0 } choices || printer.DefaultResolution == null)
+                    throw new ArgumentException("The server did not report any usable printer resolutions. Check the printer driver on the server.");
+                // Repair keeps the existing choice. Only a deliberate preference change can clear it.
+                if (action == "add" && pref != null) resolution = pref.Resolution;
+                if (resolution is { } dpi && !choices.Contains(dpi))
+                    throw new ArgumentException("This resolution is unavailable. Select one currently offered by the printer.");
+                if (action == "resolution" && pref != null)
+                {
+                    if (pref.Resolution != resolution) settings.ChangePrinter(pref with { Resolution = resolution }, true);
+                    return;
+                }
                 if (!MountAliasPipe.IsInstalledClient)
                     throw new InvalidOperationException("Install BijouShare Client to add a Windows printer.");
                 bool newSelection = pref == null;
                 if (pref == null)
                 {
                     var port = FindPort(saved);
-                    pref = new(serverId, shareId, catalog.Endpoint.PresentedServerName ?? catalog.Endpoint.Name, printer.Name, port);
+                    pref = new(serverId, shareId, catalog.Endpoint.PresentedServerName ?? catalog.Endpoint.Name, printer.Name, port, resolution);
                     // Persist intent first so a crash following UAC leaves a recoverable entry.
                     settings.ChangePrinter(pref, true);
                 }
                 if (!WindowsPrinterQueue.IsProtected(serverId, shareId, pref.Port))
                 {
-                    await StopAsync(pref);
+                    await StopAsync(pref.Key);
                     try { await WindowsPrinterQueue.ConfigureAsync(true, serverId, shareId, pref.Name, pref.Port, token); }
                     catch (System.ComponentModel.Win32Exception ex) when (newSelection && ex.NativeErrorCode == 1223)
                     {
@@ -101,16 +115,16 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
             }
             else if (action == "remove" && pref != null)
             {
-                await StopAsync(pref);
+                await StopAsync(pref.Key);
                 await WindowsPrinterQueue.ConfigureAsync(false, serverId, shareId, pref.Name, pref.Port, token);
                 ClearJobs(pref, removeAll: true);
                 settings.ChangePrinter(pref, false);
-                errors.TryRemove(pref, out _);
+                errors.TryRemove(pref.Key, out _);
             }
             else if (action == "clear" && pref != null)
             {
                 ClearJobs(pref, removeAll: false);
-                if (workers.TryGetValue(pref, out var active)) active.Listener.ClearFinishedError();
+                if (workers.TryGetValue(pref.Key, out var active)) active.Listener.ClearFinishedError();
             }
             else throw new ArgumentException("Select a printer and a supported action.");
         }
@@ -141,7 +155,7 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
 
     private async Task StartAsync(PrinterSetting pref, CancellationToken token)
     {
-        if (workers.TryGetValue(pref, out var current))
+        if (workers.TryGetValue(pref.Key, out var current))
         {
             if (!current.Task.IsCompleted)
             {
@@ -150,25 +164,36 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
                 current.NextCheck = now + 30_000;
                 if (WindowsPrinterQueue.IsProtected(pref.ServerId, pref.ShareId, pref.Port)) return;
             }
-            await StopAsync(pref);
+            await StopAsync(pref.Key);
         }
         if (!WindowsPrinterQueue.IsProtected(pref.ServerId, pref.ShareId, pref.Port))
             throw new IOException("Windows printer setup is incomplete. Choose Repair printer.");
         var socket = await WindowsPrinterQueue.OpenListenerAsync(pref.ServerId, pref.ShareId, pref.Port, token);
         var stop = new CancellationTokenSource();
-        var worker = new PrinterListener(pref, socket, settings, PrinterListener.SpoolDirectory(settings, pref));
-        workers[pref] = new(worker, worker.RunAsync(stop.Token), stop);
-        errors.TryRemove(pref, out _);
+        var worker = new PrinterListener(pref, socket, settings, PrinterListener.SpoolDirectory(settings, pref))
+        {
+            SelectedResolution = () => settings.PrinterSnapshot().FirstOrDefault(p => p.Key == pref.Key)?.Resolution,
+            CurrentPrinter = () => catalogs.TryGetValue(pref.ServerId, out var currentCatalog) &&
+                settings.ServerSnapshot().Contains(currentCatalog.Endpoint)
+                ? currentCatalog.Printers.FirstOrDefault(p => p.Id == pref.ShareId) : null,
+            // Keep the local queue available offline. Wait for a compatible
+            // server catalog before spending CPU and disk on rasterization.
+            CanUpload = endpoint => catalogs.TryGetValue(pref.ServerId, out var catalog) &&
+                catalog.Error == null && settings.ServerSnapshot().Contains(catalog.Endpoint) &&
+                catalog.Endpoint.TrustedServerId == endpoint.TrustedServerId
+        };
+        workers[pref.Key] = new(worker, worker.RunAsync(stop.Token), stop);
+        errors.TryRemove(pref.Key, out _);
     }
 
-    private async Task StopAsync(PrinterSetting pref)
+    private async Task StopAsync((string ServerId, Guid ShareId) key)
     {
-        if (!workers.TryRemove(pref, out var running)) return;
+        if (!workers.TryRemove(key, out var running)) return;
         using var stop = running.Stop;
         await stop.CancelAsync();
         try { await running.Task; }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        catch (Exception ex) { log.LogWarning(ex, "Printer listener stopped for {Printer}", pref.Name); }
+        catch (Exception ex) { log.LogWarning(ex, "Printer listener stopped for {Printer}", key.ShareId); }
     }
 
     protected override async Task ExecuteAsync(CancellationToken token)
@@ -185,7 +210,7 @@ internal sealed class ClientPrinters(ClientSettings settings, ILogger<ClientPrin
                         try { await StartAsync(pref, token); }
                         catch (Exception ex) when (!token.IsCancellationRequested)
                         {
-                            errors[pref] = ex.Message;
+                            errors[pref.Key] = ex.Message;
                         }
                     }
                     var endpoints = settings.ServerSnapshot();

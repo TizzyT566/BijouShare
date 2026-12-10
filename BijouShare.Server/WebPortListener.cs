@@ -44,21 +44,17 @@ internal sealed class WebPortListener
     {
         var listener = new WebPortListener();
         builder.Services.AddSingleton(listener);
-        var settings = builder.Configuration.GetSection("Kestrel");
+        // Own the complete endpoint set, including hot reload. In particular,
+        // never merge Kestrel:Endpoints from configuration into the console.
         var urls = builder.Configuration["urls"]?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        // Keep externally defined endpoints (including per-endpoint certificates, HTTP/3 and multiple
-        // ports) under their original configuration. A single URLs binding has one editable port.
-        if (urls is not [var url] || settings.GetSection("Endpoints").GetChildren().Any() ||
-            builder.Configuration.GetValue<bool>("preferHostingUrls"))
-            return listener;
-
-        var binding = BindingAddress.Parse(url);
+        var binding = BindingAddress.Parse(urls is [var url] ? url : "http://127.0.0.1:5080");
         if (binding.Scheme is not ("http" or "https") || binding.PathBase.Length != 0 || binding.IsUnixPipe || binding.IsNamedPipe)
-            return listener;
+            throw new ArgumentException("Use one HTTP or HTTPS URL for the local server console.");
 
-        listener.activeUrl = savedPort is { } port ? WithPort(url, port) : url;
+        listener.activeUrl = $"{binding.Scheme}://127.0.0.1:{savedPort ?? binding.Port}";
         listener.endpoints.SetUrls(listener.activeUrl);
-        var configuration = new ConfigurationBuilder().AddConfiguration(settings).Add(listener.endpoints).Build();
+        var configuration = new ConfigurationBuilder().Add(listener.endpoints).Build();
+        builder.WebHost.PreferHostingUrls(false).UseUrls(listener.activeUrl);
         builder.WebHost.ConfigureKestrel(options => options.Configure(configuration, reloadOnChange: true));
         return listener;
     }
