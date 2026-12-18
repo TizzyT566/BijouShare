@@ -37,11 +37,19 @@ internal static class VpnBroker
         // shared worker pool and never free the borrowed event until it returns.
         var outgoing = Task.Factory.StartNew(() =>
         {
-            while (true)
+            var frame = new byte[VpnPacket.Mtu + 2];
+            var waits = adapter.ReadWaits(token);
+            try
             {
-                var packet = adapter.Read(token);
-                WritePacketAsync(pipe, packet, token).GetAwaiter().GetResult();
+                while (true)
+                {
+                    var count = adapter.Read(frame, waits, token);
+                    var write = WritePacketAsync(pipe, frame, count, token);
+                    if (!write.IsCompletedSuccessfully) write.AsTask().GetAwaiter().GetResult();
+                    else write.GetAwaiter().GetResult();
+                }
             }
+            finally { Array.Clear(frame); }
         }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         var incoming = DeliverAsync();
         var watcher = WatchAsync();
@@ -51,10 +59,11 @@ internal static class VpnBroker
 
         async Task DeliverAsync()
         {
+            var reader = new PacketReader();
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                adapter.Write(await ReadPacketAsync(pipe, token));
+                adapter.Write(await reader.ReadAsync(pipe, token));
             }
         }
 
@@ -69,23 +78,46 @@ internal static class VpnBroker
         }
     }
 
-    internal static async Task<byte[]> ReadPacketAsync(Stream pipe, CancellationToken token)
+    // Byte-mode pipes can split a frame or return several complete frames.
+    // Read whatever is available now, never wait to form a batch. The slice
+    // remains valid until the sole consumer requests the next packet.
+    internal sealed class PacketReader
     {
-        var header = new byte[2];
-        await pipe.ReadExactlyAsync(header, token);
-        int count = BinaryPrimitives.ReadUInt16BigEndian(header);
-        if (count is < 28 or > VpnPacket.Mtu) throw new InvalidDataException("Invalid Wintun packet length.");
-        var packet = new byte[count];
-        await pipe.ReadExactlyAsync(packet, token);
-        return packet;
+        private readonly byte[] buffer = new byte[4096];
+        private int start, end;
+
+        internal async ValueTask<ArraySegment<byte>> ReadAsync(Stream pipe, CancellationToken token)
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (end - start >= 2)
+                {
+                    int count = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(start));
+                    if (count is < 28 or > VpnPacket.Mtu) throw new InvalidDataException("Invalid Wintun packet length.");
+                    if (end - start >= count + 2)
+                    {
+                        start += count + 2;
+                        return new(buffer, start - count, count);
+                    }
+                }
+                if (start > 0)
+                {
+                    buffer.AsSpan(start, end - start).CopyTo(buffer);
+                    end -= start;
+                    start = 0;
+                }
+                var read = await pipe.ReadAsync(buffer.AsMemory(end), token);
+                if (read == 0) throw new EndOfStreamException();
+                end += read;
+            }
+        }
     }
 
-    internal static Task WritePacketAsync(Stream pipe, byte[] packet, CancellationToken token)
+    internal static ValueTask WritePacketAsync(Stream pipe, byte[] frame, int count, CancellationToken token)
     {
-        if (packet.Length is < 28 or > VpnPacket.Mtu) throw new InvalidDataException("Invalid Wintun packet length.");
-        var frame = new byte[packet.Length + 2];
-        BinaryPrimitives.WriteUInt16BigEndian(frame, (ushort)packet.Length);
-        packet.CopyTo(frame, 2);
-        return pipe.WriteAsync(frame, token).AsTask();
+        if (count is < 28 or > VpnPacket.Mtu) throw new InvalidDataException("Invalid Wintun packet length.");
+        BinaryPrimitives.WriteUInt16BigEndian(frame, (ushort)count);
+        return pipe.WriteAsync(frame.AsMemory(0, count + 2), token);
     }
 }

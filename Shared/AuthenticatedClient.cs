@@ -52,6 +52,7 @@ public static class AuthenticatedClient
         var negotiationStart = TimeProvider.System.GetTimestamp();
         ServerHello server;
         byte[] material;
+        byte[] vpnRoot;
         string fingerprint;
         using (var ephemeral = KeyAgreement.NewKey())
         using (var kem = HybridKem.Generate())
@@ -100,10 +101,12 @@ public static class AuthenticatedClient
             await SecureTransport.WritePlainAsync(stream, new ClientProof(KeyAgreement.Proof(secret, transcript, "client")), token);
             fingerprint = KeyAgreement.SessionFingerprint(secret, transcript);
             material = KeyAgreement.SessionMaterial(secret, transcript);
+            vpnRoot = KeyAgreement.VpnRoot(secret, transcript);
         }
 
         SecureTransport transport;
-        try { transport = new SecureTransport(stream, material, false, binaryPayloads, server.Generation, fingerprint, deviceId, startTimestamp: negotiationStart); }
+        try { transport = new SecureTransport(stream, material, false, binaryPayloads, server.Generation, fingerprint, deviceId, startTimestamp: negotiationStart, vpnRoot: vpnRoot); }
+        catch { CryptographicOperations.ZeroMemory(vpnRoot); throw; }
         finally { CryptographicOperations.ZeroMemory(material); }
         try
         {
@@ -121,6 +124,8 @@ public static class AuthenticatedClient
             transport.SupportsSessionResume = binaryPayloads && ready.SupportsSessionResume;
             transport.SupportsNetworkServices = binaryPayloads && ready.SupportsNetworkServices;
             transport.SupportsRelayResume = transport.SupportsNetworkServices && ready.SupportsRelayResume;
+            transport.SupportsVpnDatagrams = binaryPayloads && ready.SupportsVpnDatagrams;
+            transport.ClientUpdateVersion = ready.ClientUpdateVersion;
             transport.RemoteUserName = ready.UserName ?? name;
             transport.RemoteIdentityPublicKey = server.GlobalIdentityPublicKey;
             transport.RemoteServerId = expectedServerId;

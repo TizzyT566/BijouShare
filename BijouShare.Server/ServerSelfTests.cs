@@ -1341,7 +1341,15 @@ public static class ServerSelfTests
         var totalsPath = Path.Combine(store.DataDirectory, "transfer-totals.json");
         var ledger = new TransferLedger(totalsPath, NullLogger.Instance);
         var transfers = new ServerTransfers(ledger);
-        using var service = new FileServer(options, store, files, audit, NullLogger<FileServer>.Instance, transfers);
+        var update = new ClientReleaseFixture();
+        var updateDir = Directory.CreateDirectory(Path.Combine(store.DataDirectory, "update-test")).FullName;
+        File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.KeyFile), update.PublicKey);
+        File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.ManifestFile), update.Manifest);
+        File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.PackageFile), update.Package);
+        using var service = new FileServer(options, store, files, audit, NullLogger<FileServer>.Instance, transfers)
+        {
+            Updates = new(() => ClientUpdateSource.Load(updateDir, NullLogger.Instance))
+        };
         await service.StartAsync(CancellationToken.None);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         try
@@ -1392,6 +1400,32 @@ public static class ServerSelfTests
             {
                 check(binary.BinaryPayloads, "Modern peers authenticate the optimized binary transfer mode");
                 Task<RpcResponse> Call(RpcRequest request) => rpc.CallAsync(request, deadline.Token);
+                var metadata = (await Call(new() { Operation = "GetClientUpdate" })).Data;
+                var release = ClientRelease.Verify(metadata, update.PublicKey);
+                check(binary.ClientUpdateVersion == ClientRelease.Current.ToString() && release.Version == ClientRelease.Current,
+                    "Encrypted Ready and signed client update match the server version");
+                using (var received = new MemoryStream())
+                {
+                    while (received.Length < release.Size)
+                    {
+                        var amount = Math.Min(Wire.MaxChunk, release.Size - (int)received.Length);
+                        var data = (await Call(new() { Operation = "ReadClientUpdate", Offset = received.Length, Count = amount })).Data;
+                        if (data?.Length != amount) throw new InvalidDataException();
+                        received.Write(data);
+                    }
+                    received.Position = 0;
+                    check(release.Matches(received), "Authenticated client package transfer preserves all blocks");
+                }
+                foreach (var invalid in new RpcRequest[] {
+                    new() { Operation = "GetClientUpdate", Path = "/Team/private" },
+                    new() { Operation = "ReadClientUpdate", Offset = release.Size, Count = 1 },
+                    new() { Operation = "ReadClientUpdate", Offset = long.MaxValue, Count = 10 },
+                    new() { Operation = "ReadClientUpdate", Count = 1, Data = [1] } })
+                {
+                    try { await Call(invalid); throw new Exception("Accepted invalid client update request."); }
+                    catch (RemoteException e) when (e.Code == "InvalidParameter") { }
+                }
+                check(true, "Update RPCs reject alternate paths, payloads and invalid ranges");
                 var handle = (await Call(new()
                 {
                     Operation = "Open",

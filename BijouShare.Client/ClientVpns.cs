@@ -21,6 +21,7 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
         internal Task Worker = Task.CompletedTask;
         internal string Status = restore ? "Restoring" : "Joining";
         internal string? Address;
+        internal VpnGameClient? Games;
     }
     private readonly Lock gate = new();
     private readonly Dictionary<string, Catalog> catalogs = [];
@@ -138,6 +139,7 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                     rows.Add(new { serverId = id, serverName = name, shareId = vpn.Id, vpn.Name, vpn.Subnet,
                         mask = VpnSubnet.Format(subnet.Mask), address = running?.Address,
                         status = running?.Status ?? (remembered ? "Waiting to reconnect" : null), remembered,
+                        gameTransport = running?.Status == "Connected" ? running.Games?.Active == true ? "UDP" : "TCP" : null,
                         gateway = running is { Status: "Connected", GatewayStatus: true } && !running.Stop.IsCancellationRequested
                             ? VpnSubnet.Format(running.Subnet.Gateway) : null,
                         joined = running != null || remembered, available = !conflict && catalog is { Warning: null },
@@ -236,6 +238,7 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
         uint address = 0;
         long interrupted = 0;
         int backoff = 100;
+        long connectedAt = 0;
         try
         {
             while (!stop.IsCancellationRequested)
@@ -247,7 +250,9 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                     var connected = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, view, timeout.Token), timeout.Token);
                     using var socket = connected.Socket;
                     using var remote = connected.Transport;
-                    var offered = await VpnDhcp.JoinAsync(remote, key.ShareId, membership.Subnet, view.DeviceId, timeout.Token, membership.GatewayStatus);
+                    var (offered, datagramId) = await VpnDhcp.LeaseAsync(remote, key.ShareId, membership.Subnet, view.DeviceId,
+                        timeout.Token, membership.GatewayStatus);
+                    var endpoint = (IPEndPoint)socket.Client.RemoteEndPoint!;
                     try
                     {
                         if (adapter != null && address != offered)
@@ -261,9 +266,8 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                         {
                             lock (gate) membership.Status = membership.Saved ? "Restoring" : "Creating adapter";
                             address = offered;
-                            var server = ((IPEndPoint)socket.Client.RemoteEndPoint!).Address;
                             adapter = await VpnAdapter.OpenAsync(key.ServerId, key.ShareId, membership.Subnet, address,
-                                server, membership.Setting.Grant, membership.Saved, stop);
+                                endpoint.Address, membership.Setting.Grant, membership.Saved, stop);
                             lock (gate)
                             {
                                 stop.ThrowIfCancellationRequested();
@@ -280,14 +284,17 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                         await ReleaseAsync(remote);
                         throw;
                     }
+                    using var games = VpnGameClient.Open(endpoint, remote, key.ShareId, datagramId, membership.Subnet, address);
                     lock (gate)
                     {
+                        membership.Games = games;
                         membership.Status = "Connected";
                         membership.Address = VpnSubnet.Format(address);
                     }
                     interrupted = 0;
                     backoff = 100;
-                    await PumpAsync(remote, adapter, membership, address, stop);
+                    connectedAt = Environment.TickCount64;
+                    await PumpAsync(remote, adapter, membership, address, games, stop);
                 }
                 catch (Exception ex) when (adapter != null && membership.Saved && !stop.IsCancellationRequested && Transient(ex))
                 {
@@ -295,6 +302,14 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                     if (Environment.TickCount64 - interrupted > 120_000)
                         throw new IOException("The VPN server did not reconnect.");
                     lock (gate) membership.Status = "Reconnecting";
+                    // Reattach immediately after a stable session rotates. Repeated
+                    // failures still back off to avoid a tight handshake loop.
+                    if (connectedAt != 0 && Environment.TickCount64 - connectedAt >= 4000)
+                    {
+                        connectedAt = 0;
+                        continue;
+                    }
+                    connectedAt = 0;
                     await Task.Delay(backoff, stop);
                     backoff = Math.Min(5000, backoff * 2);
                 }
@@ -369,7 +384,8 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
         _ => "Could not start the VPN. Check Wintun and the BijouShare Client service."
     };
 
-    private static async Task PumpAsync(SecureTransport remote, VpnAdapter adapter, Membership membership, uint address, CancellationToken stop)
+    private static async Task PumpAsync(SecureTransport remote, VpnAdapter adapter, Membership membership, uint address,
+        VpnGameClient? games, CancellationToken stop)
     {
         // Canceling ReceiveAsync also closes the encrypted transport. Keep the
         // reader alive long enough to explicitly release a lease on Leave.
@@ -380,12 +396,13 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
         {
             while (true)
             {
-                byte[] bytes;
+                ArraySegment<byte> bytes;
                 try { bytes = await adapter.ReadAsync(life.Token); }
                 catch (IOException ex) when (!life.IsCancellationRequested) { throw new InvalidOperationException("The VPN adapter closed. Join again.", ex); }
-                if (!VpnPacket.AllowedAtAdapter(bytes, membership.Subnet, address, inbound: false, membership.GatewayStatus)) continue;
+                if (!VpnPacket.AllowedAtAdapter(bytes.AsSpan(), membership.Subnet, address, inbound: false, membership.GatewayStatus)) continue;
                 if (stop.IsCancellationRequested) return;
-                await remote.SendAsync(new RelayFrame(bytes), life.Token);
+                if (games?.TrySend(bytes.AsSpan()) == true) continue;
+                await remote.SendAsync(new RelayFrame(bytes.ToArray()), life.Token);
             }
         }
         async Task Download()
@@ -396,17 +413,22 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                 if (frame.End) throw new InvalidDataException("The server ended this VPN connection.");
                 if (!VpnPacket.AllowedAtAdapter(frame.Data, membership.Subnet, address, inbound: true, membership.GatewayStatus))
                     throw new InvalidDataException("The server returned an invalid VPN packet.");
-                try { await adapter.WriteAsync(frame.Data, life.Token); }
-                catch (IOException ex) when (!life.IsCancellationRequested) { throw new InvalidOperationException("The VPN adapter closed. Join again.", ex); }
+                await Deliver(frame.Data, life.Token);
             }
         }
+        async ValueTask Deliver(ReadOnlyMemory<byte> packet, CancellationToken cancellation)
+        {
+            try { await adapter.WriteAsync(packet, cancellation); }
+            catch (IOException ex) when (!life.IsCancellationRequested) { throw new InvalidOperationException("The VPN adapter closed. Join again.", ex); }
+        }
+        var gameTraffic = games?.RunAsync(Deliver, life.Token) ?? Task.Delay(Timeout.Infinite, life.Token);
         var up = Upload();
         var down = Download();
-        var first = await Task.WhenAny(up, down, leaving.Task);
+        var first = await Task.WhenAny(up, down, gameTraffic, leaving.Task);
         if (stop.IsCancellationRequested || first.Exception?.GetBaseException() is InvalidOperationException)
             await ReleaseAsync(remote);
         await life.CancelAsync();
-        try { await Task.WhenAll(up, down); }
+        try { await Task.WhenAll(up, down, gameTraffic); }
         catch { await first; throw; }
     }
 }

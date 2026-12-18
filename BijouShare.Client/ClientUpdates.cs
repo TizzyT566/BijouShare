@@ -1,0 +1,174 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using BijouShare.Shared;
+using Microsoft.Win32;
+
+namespace BijouShare.Client;
+
+// The MSI owns one machine-wide service. No per-user profile can change policy,
+// choose an installer path or supply arguments to Windows Installer.
+internal static class UpdatePolicy
+{
+    private const string Key = @"SOFTWARE\BijouShare\Client\Updates";
+    internal static bool Installed => MountAliasPipe.IsInstalledClient && MLDsa.IsSupported &&
+        File.Exists(Path.Combine(AppContext.BaseDirectory, ClientRelease.KeyFile));
+    internal static bool Enabled => Read("Enabled") is null or 1;
+    internal static Version? Pending => Version.TryParse(Read("Pending") as string, out var version) &&
+        version > ClientRelease.Current ? version : null;
+    internal static string? Status => Read("Status") as string;
+    internal static object? Read(string name)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Key);
+        return key?.GetValue(name);
+    }
+    internal static void Write(string name, object value)
+    {
+        using var key = Registry.LocalMachine.CreateSubKey(Key);
+        key.SetValue(name, value);
+    }
+
+    // The volatile subkey survives service restarts and MSI rollback, but is
+    // discarded when Windows unloads the machine hive on a full restart.
+    internal static bool BeginBoot()
+    {
+        using var root = Registry.LocalMachine.CreateSubKey(Key);
+        return BeginBoot(root);
+    }
+
+    internal static bool BeginBoot(RegistryKey root)
+    {
+        using var boot = root.CreateSubKey("Boot", true, RegistryOptions.Volatile);
+        if (boot.GetValue("Started") is 1) return false;
+        boot.SetValue("Started", 1);
+        return true;
+    }
+
+    internal static bool ValidAction(string action) => action is "enable" or "disable" or "install";
+    internal static int Configure(string action)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!Installed || !ValidAction(action) ||
+            !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return 1;
+        if (action == "install")
+        {
+            if (!Enabled || Pending is not { } pending) return 1;
+            Write("InstallNow", pending.ToString());
+        }
+        else
+        {
+            Write("InstallNow", "");
+            Write("Enabled", action == "enable" ? 1 : 0);
+        }
+        return 0;
+    }
+
+    internal static async Task<bool> RequestAsync(string action, CancellationToken token)
+    {
+        if (!Installed || !ValidAction(action)) return false;
+        var info = new ProcessStartInfo(MountAliasPipe.InstalledClient)
+        {
+            UseShellExecute = true, Verb = "runas", WorkingDirectory = AppContext.BaseDirectory,
+            Arguments = "--client-updates " + action, WindowStyle = ProcessWindowStyle.Hidden
+        };
+        using var process = Process.Start(info) ?? throw new IOException("Windows could not open update settings.");
+        await process.WaitForExitAsync(token);
+        return process.ExitCode == 0;
+    }
+}
+
+internal sealed class ClientUpdates(ClientSettings settings, ILoggerFactory loggers) : BackgroundService
+{
+    private volatile string? progress;
+    private volatile string? failure;
+    internal object Snapshot() => new
+    {
+        available = UpdatePolicy.Installed, enabled = UpdatePolicy.Enabled,
+        pending = UpdatePolicy.Pending?.ToString(), progress, error = failure, status = UpdatePolicy.Status
+    };
+
+    protected override async Task ExecuteAsync(CancellationToken token)
+    {
+        if (!UpdatePolicy.Installed) return;
+        var retry = new Dictionary<ServerEndpoint, long>();
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        while (await timer.WaitForNextTickAsync(token))
+        {
+            if (!UpdatePolicy.Enabled) { failure = null; continue; }
+            var servers = settings.ServerSnapshot();
+            var minimum = UpdatePolicy.Pending ?? ClientRelease.Current;
+            foreach (var gone in retry.Keys.Except(servers).ToArray()) retry.Remove(gone);
+            if (!servers.Any(s => s.OfferedUpdate > minimum)) failure = null;
+            foreach (var endpoint in servers.OrderByDescending(s => s.OfferedUpdate))
+            {
+                if (endpoint.OfferedUpdate is not { } version || version <= minimum ||
+                    retry.GetValueOrDefault(endpoint) > Environment.TickCount64) continue;
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, endpoint.VerificationToken);
+                    timeout.CancelAfter(TimeSpan.FromMinutes(15));
+                    using var remote = new RemoteConnection(settings.ForServer(endpoint), loggers.CreateLogger<RemoteConnection>());
+                    failure = null;
+                    await DownloadAsync(remote, version, timeout.Token);
+                    break;
+                }
+                catch (Exception e) when (e is IOException or SocketException or CryptographicException or
+                    OperationCanceledException or UnauthorizedAccessException or InvalidDataException or ArgumentException or
+                    InvalidOperationException or Win32Exception or NotSupportedException or System.Text.Json.JsonException)
+                {
+                    if (token.IsCancellationRequested) return;
+                    retry[endpoint] = Environment.TickCount64 + 300_000;
+                    failure = e is CryptographicException or InvalidDataException
+                        ? "Could not verify the update from this server. The installed client is unchanged."
+                        : "Update download interrupted. Retrying automatically.";
+                    loggers.CreateLogger<ClientUpdates>().LogWarning("Client update was not staged ({Error}).", e.GetType().Name);
+                }
+                finally { progress = null; }
+            }
+        }
+    }
+
+    private async Task DownloadAsync(IRemoteConnection remote, Version offered, CancellationToken token)
+    {
+        var signature = (await remote.CallAsync(new() { Operation = "GetClientUpdate" }, token: token)).Response.Data;
+        var release = ClientRelease.Verify(signature, ClientRelease.InstalledKey());
+        if (release.Version != offered || release.Version <= ClientRelease.Current) throw new InvalidDataException();
+        using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
+        connect.CancelAfter(TimeSpan.FromSeconds(10));
+        await using var pipe = await ElevatedDriveRestoreService.OpenVerifiedPipeAsync(ClientUpdateService.PipeName, connect.Token);
+        await pipe.WriteAsync(signature!, connect.Token);
+        var ack = new byte[1];
+        await pipe.ReadExactlyAsync(ack, connect.Token);
+        if (ack[0] == 0) return; // Already staged by another session, or disabled.
+        if (ack[0] != 1) throw new IOException("Update service unavailable.");
+        await CopyAsync(remote, release, pipe, done =>
+        {
+            if (!UpdatePolicy.Enabled) throw new OperationCanceledException();
+            progress = $"Downloading {offered} · {done * 100L / release.Size}%";
+        }, token);
+        await pipe.ReadExactlyAsync(ack, token);
+        if (ack[0] != 2) throw new IOException("Update was not staged.");
+    }
+
+    internal static async Task CopyAsync(IRemoteConnection remote, ClientRelease release, Stream destination,
+        Action<int> progress, CancellationToken token)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA3_256);
+        for (var offset = 0; offset < release.Size;)
+        {
+            progress(offset);
+            var count = Math.Min(Wire.MaxChunk, release.Size - offset);
+            var chunk = (await remote.CallAsync(new() { Operation = "ReadClientUpdate", Offset = offset, Count = count },
+                token: token)).Response.Data;
+            if (chunk?.Length != count) throw new InvalidDataException("Invalid update block.");
+            hash.AppendData(chunk);
+            offset += count;
+            if (offset == release.Size && !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), release.Digest))
+                throw new CryptographicException("Incorrect update digest.");
+            await destination.WriteAsync(chunk, token);
+        }
+    }
+}

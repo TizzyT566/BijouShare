@@ -1,6 +1,6 @@
 # BijouShare client protocol and security guide
 
-**Target: BijouShare 2.9.1 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over a TCP byte stream. Clients can implement file access, network services, printing and VPNs independently. All four use the same device identity, server pin, handshake and encrypted record layer.
+**Target: BijouShare 2.11.1 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over TCP with optional encrypted UDP for VPN game traffic. Clients can implement file access, network services, printing and VPNs independently. All four use the same device identity, server pin, handshake and encrypted record layer.
 
 For the smallest useful client, implement these steps in order.
 
@@ -72,7 +72,7 @@ In the formulas, `||` concatenates raw bytes, `H` is SHA3-256, `hex` is lowercas
 - A P-256 public key is canonical DER SubjectPublicKeyInfo, exactly 91 bytes. Use the hex prefix `3059301306072a8648ce3d020106082a8648ce3d03010703420004` followed by affine X and Y, each 32 unsigned big-endian bytes. Validate the curve, point, entire DER input and canonical re-encoding.
 - An ML-KEM-768 public key is the raw 1,184-byte encapsulation key. Each ciphertext is 1,088 bytes. Each shared secret is 32 bytes. Private keys and private seeds never go on the wire.
 - Both `deviceId` and `serverId` use `hex(H(persistentP256Spki || persistentMlKemPublic))`. Use all 64 characters. Display names, shortened folder suffixes, GUIDs, hostnames and IP addresses have no role in this calculation.
-- For each socket generate fresh ephemeral P-256 and ML-KEM key pairs and a fresh random 32-byte client nonce. The server generates its own fresh P-256 key pair, 32-byte nonce and two encapsulations. Ephemeral public keys must differ from their corresponding identity keys.
+- For each TCP socket generate fresh ephemeral P-256 and ML-KEM key pairs and a fresh random 32-byte client nonce. The server generates its own fresh P-256 key pair, 32-byte nonce and two encapsulations. Ephemeral public keys must differ from their corresponding identity keys.
 
 ### Plain handshake messages
 
@@ -181,7 +181,7 @@ ML-KEM decapsulation can return an unrelated secret for a malformed ciphertext. 
 
 ### AES-256-GCM record layer
 
-Maintain distinct send and receive keys, prefixes, counters and byte totals. Both sequence numbers start at **zero on each new socket**. Serialize sends in wire order and consume incoming frames in wire order. One send and one receive can run concurrently. For each record use the following construction.
+Maintain distinct send and receive keys, prefixes, counters and byte totals. Both sequence numbers start at **zero on each new TCP socket**. Serialize sends in wire order and consume incoming frames in wire order. One send and one receive can run concurrently. For each record use the following construction.
 
 ```text
 P = encoded application message
@@ -294,7 +294,7 @@ Keep three separate pieces of state.
 | Scope | What survives a new socket |
 |---|---|
 | Device generation on a particular server | An `Attach` shares the remaining lifetime. `Replace` retires **all** members of the previous generation for that device, including other drives, relays and print uploads. `Create` starts a generation when none is live. |
-| Transport | Nothing cryptographic is reused. Run the complete handshake with fresh randomness, keys, proofs and counters on every socket. |
+| Transport | Nothing cryptographic is reused. Run the complete handshake with fresh randomness, keys, proofs and counters on every TCP socket. A negotiated VPN datagram path is bound to that handshake and has its own keys and counters. |
 | Logical file lease | A successful resume of the **same ticket** can preserve handles, locks and receipts. A new ticket loses that continuity. |
 
 The server commits a proposed generation only after verifying possession, enrollment, current device status, generation consistency and capacity. A proposal alone does not invalidate the previous generation. Coordinate renewal per server and device. Request time-based replacement through the named primary connection. Auxiliary sockets may attach or create but cannot replace. Reconnecting early due to traffic limits can yield `Attach` with new byte and frame budgets and the old generation deadline.
@@ -351,6 +351,22 @@ Use a second positive signed 64-bit `outcomeId` sequence per lease. Keep increas
 - Only `OutcomeNotExecuted` permits a recovery attempt. Resend the exact original operation with the same `outcomeId`, fresh `requestId` and `recoveryAttempt:true`. The server atomically rechecks the receipt. A repeated normal dispatch with a retained ID is invalid. The server can refuse late operations that would reorder mutations or address a potentially replaced path, including moves, timestamps, attributes, destructive creates/truncates and delete-on-close.
 - The cache holds the last 128 tracked attempts with their state revision. `OutcomeUnknown`, an unresolvable disconnect or loss of the lease means completion is uncertain. Surface the uncertainty and reconcile independently. Never replay blindly, especially appends and deletes. An open whose result will never be delivered can be released on the same lease using `AbandonOpen` with its original `outcomeId` and no handle or data. This releases a handle without undoing any file creation or truncation.
 - A read-only retry still requires the same lease for handles and in-progress pagination. Restart a fresh directory scan at offset zero after a lease change.
+
+## Optional client updates
+
+From 2.11.0 the encrypted Ready may advertise `clientUpdateVersion` as a canonical three-part version. Ignore missing, malformed, equal or older offers. The Windows client checks for newer versions across connected servers when automatic updates are enabled. Other clients can ignore this extension entirely.
+
+Use an authenticated binary connection. Send `GetClientUpdate` with only the operation and request ID. The response data contains exactly 3,359 bytes. For the package send `ReadClientUpdate` with the request ID, byte `offset` and `count` from 1 through 1,048,576. Each response contains exactly the requested bytes. Never request past the signed end. Both RPCs require an active enrolled device. The server chooses one fixed file and rejects paths, handles, payloads or additional options. Normal connection renewal and authentication apply.
+
+| Offset | Bytes | Contents |
+| ---: | ---: | --- |
+| 0 | 8 | ASCII `BSCU0001`, the BijouShare Windows x64 client MSI format |
+| 8 | 6 | Major, minor and build, three unsigned 16-bit big-endian numbers |
+| 14 | 4 | Positive big-endian byte length up to 128 MiB |
+| 18 | 32 | SHA3-256 of the complete MSI |
+| 50 | 3,309 | ML-DSA-65 signature over bytes 0–49 with empty context |
+
+Verify with the **local installation's** 1,952-byte release verification key. Never accept a replacement key over the connection. The signed version must match Ready and exceed both installed and already staged versions. Verify the digest before handing off a package. The Windows service independently verifies the signature and bytes, stages under its protected installation directory and verifies again before running a fixed silent Windows Installer command. It accepts no executable path, URL or command line from a peer. An authenticated server can relay a genuine signed package but cannot authorize its own release.
 
 ## File namespace, authorization and operations
 
@@ -566,7 +582,7 @@ VPN version 1 is an optional extension of wire v7. It uses a separate, mutually 
 
 1. Add `"vpnVersion":1` to `ListNetworkServices`. It can coexist with `rasterPrintVersion`. A compatible response includes `vpnVersion:1` and `vpns`, an array of authorized `{id,name,subnet,gatewayStatus}` records. The optional boolean `gatewayStatus` advertises HTTP status and ICMP echo support. Treat its absence as false. Treat missing or unsupported capability as unavailable. A share's ID is a GUID. Key memberships by the full server fingerprint plus share ID. Display the name as untrusted text.
 2. Require canonical private IPv4 CIDR in `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16` with prefix 16–30 and all host bits zero. Reject duplicate IDs, overlapping ranges, any intersection with local assignments or non-default routes, and a route that would capture the server connection. Recheck immediately before installing an address. Require user consent for each exact subnet and for any change. Windows Wintun adapters are machine-wide.
-3. Open a fresh unnamed binary transport using the enrolled identity. After Ready, send these two kind-1 RPCs in order, waiting for each kind-2 response and checking its request ID and error. No file lease or receipt applies. Put a **300-byte DHCPv4 message** in each RPC's raw data tail. Do not encapsulate the DHCP messages in IP, UDP or Ethernet. No UDP listener is needed on the physical network. If the server advertises `gatewayStatus` and the client supports echo, include `"acceptVpnEcho":true` on `OpenVpn` only. Omit it otherwise. The router sends no ICMP to clients that omit this flag.
+3. Open a fresh unnamed binary transport using the enrolled identity. After Ready, send these two kind-1 RPCs in order, waiting for each kind-2 response and checking its request ID and error. No file lease or receipt applies. Put a **300-byte DHCPv4 message** in each RPC's raw data tail. Do not encapsulate the DHCP messages in IP, UDP or Ethernet. DHCP requires no physical UDP listener. If the server advertises `gatewayStatus` and the client supports echo, include `"acceptVpnEcho":true` on `OpenVpn` only. Omit it otherwise. The router sends no ICMP to clients that omit this flag.
 
 ```jsonl
 {"requestId":1,"operation":"OpenVpn","vpnVersion":1,"acceptVpnEcho":true,"handle":"257ade0a-fdeb-420a-b710-483db6839d90"}
@@ -599,6 +615,26 @@ Each option is a one-byte tag, a one-byte length and its value. Option 53 has le
 
 Validate every field and option, including agreement with the reviewed subnet and exact IP from the OFFER. Configure only the leased address and prefix on a new layer-3 interface with MTU 1400. Never install DNS settings, forwarding or a default route. The first host (network address plus one) is the DHCP server identifier and virtual router.
 
+### Optional VPN game datagrams
+
+Version 2.10.0 permits one UDP path alongside each authenticated VPN TCP connection. The two client-to-router hops negotiate independently. TCP alone remains sufficient. Never send a game packet directly to another player's public address.
+
+1. Only if the encrypted Ready advertises `supportsVpnDatagrams:true`, a client may add `"acceptVpnDatagrams":true` to **OpenVpn**. Omit this field on **RequestVpnLease**. Only a negotiated ACK may contain a nonzero `vpnDatagramId` GUID. An absent or zero value means TCP only.
+2. Use the IP address and port of the connected TCP peer for UDP. The server requires the source IP to match the authenticated TCP connection and pins the UDP source port on the first authenticated full-size probe. Discard the path on transport retirement. A new handshake requires fresh negotiation, keys, route ID and counters.
+3. Derive `root = D("vpn datagram root")` using the same hybrid secret and transcript as the TCP handshake. Let `binding = guidBytes(shareId) || guidBytes(vpnDatagramId)`. Each GUID occupies 16 bytes in .NET `Guid.TryWriteBytes` order (first three fields little-endian, last eight bytes unchanged). Derive each UDP key as follows, then erase the root.
+
+```text
+K(label) = H(00 00 00 01 || root || ASCII("BijouShare-v7/key-schedule/") || ASCII(label) || binding)
+client to server = K("vpn client datagrams")
+server to client = K("vpn server datagrams")
+```
+
+Each UDP payload contains `guidBytes(vpnDatagramId) || uint64be(sequence) || ciphertext || tag[16]`. Use AES-256-GCM with the first 24 bytes as associated data and `00 00 00 00 || uint64be(sequence)` as the nonce. Increment the independent per-direction sequence from 1 for **every** encryption, including probes and failed sends. No TCP frame header or relay kind byte is present. Reject packets outside 68–1,320 wire bytes, unknown routes, zero or out-of-budget sequences, duplicates and sequences at least 128 behind the highest accepted sequence. Only commit replay-window changes after authentication. The reference receiver stops checking this UDP key after 32 failed tags. Ignore invalid traffic without answering. Count encrypted and authenticated packets, including probes, against the parent transport's directional frame and plaintext byte budgets.
+
+**Return-path checks.** A probe is a type byte, a 16-byte client challenge and a 16-byte server cookie. Use fresh cryptographic randomness for challenges and new cookies. The client sends type 0 with the latest cookie (initially zeros), padded with zeros to 1,280 plaintext bytes while establishing or restoring reachability. Use 33 bytes while active. The server echoes the challenge and length with a new cookie. It returns type 2 if the previous cookie matched within 1,250 ms, otherwise type 1. The client accepts a reply only for its most recent unanswered challenge within that interval. On type 1, immediately send a new challenge with the returned cookie. Type 2 confirms the path. Each end needs a fresh confirmation to use UDP. Probe every 250 ms while active or 750 ms while inactive.
+
+**Data.** The plaintext starts with `45` hex and holds one validated IPv4 unicast UDP packet to another leased member, up to 1,280 bytes including the IPv4 header. Apply all packet, lease and permission checks below. Keep broadcasts, TCP, ICMP, gateway and larger packets on the encrypted TCP stream. If a send fails or confirmation expires, use TCP for new packets while probing again. Keep receiving TCP data even when UDP is active. Never replay game packets on timeout.
+
 ### Router status and ping
 
 - On a network with `gatewayStatus`, allow TCP to the router on destination port 80 and return traffic from its port 80 addressed to this lease. Construct the status URL from the validated router IP. A connected user can request `GET /` or `HEAD /` over HTTP/1.1 with the literal IPv4 address in `Host`, optionally followed by `:80`. HTTP runs entirely inside the encrypted tunnel. There is no administrative access on this port. Do not proxy this page through an external service.
@@ -608,7 +644,7 @@ Validate every field and option, including agreement with the reviewed subnet an
 
 ### Forwarding, renewal and leaving
 
-- After ACK, send one complete IPv4 packet per encrypted `03 00` relay frame. No Ethernet header, extra length, batching or fragmentation. Accept IPv4 with a 20-byte header, valid checksum, exact total length up to 1,400 bytes, positive TTL and TCP, UDP or negotiated ICMP echo. Reject IP options, fragments, malformed transport headers, incorrect checksums, port zero and UDP ports 67/68. IPv4 UDP checksum zero is allowed.
+- After ACK, use the optional datagram path only for eligible packets. For all other traffic send one complete IPv4 packet per encrypted `03 00` relay frame. No Ethernet header, extra length, batching or fragmentation. Accept IPv4 with a 20-byte header, valid checksum, exact total length up to 1,400 bytes, positive TTL and TCP, UDP or negotiated ICMP echo. Reject IP options, fragments, malformed transport headers, incorrect checksums, port zero and UDP ports 67/68. IPv4 UDP checksum zero is allowed.
 - The source must be the sender's assigned address. Unicast goes to an active peer on the same VPN or the virtual router services above. Only UDP may use the directed broadcast address or `255.255.255.255`. The server never forwards to the sender or to a different VPN. Broadcast fan-out is limited to 64 packets per second per sender. Queues are bounded and packets may be dropped.
 - Peer TCP and UDP are denied by default. Both devices need an enabled group grant for the packet's protocol (TCP, UDP or Both) and original source and destination ports. Any matches ports 1–65535. UDP broadcasts require a matching broadcast grant at both ends. That grant also covers unicast. Names are administrative labels. Enabled grants combine across groups and the built-in All share. Administrator has unrestricted access to enabled VPNs within the packet restrictions above. A permitted delivery allows a matching reverse flow for that pair of leases, protocol and reversed ports for 60 seconds for UDP or 600 seconds for TCP. Each lease tracks up to 4,096 return flows. Return traffic requires the original protocol, ports and any necessary broadcast permission to remain authorized at both endpoints. Disabling the last matching rule blocks existing replies as well as new traffic. A client cannot confer access by choosing its own local routing rules.
 - For a deliberate Leave, send an empty `03 01` end marker, close that transport and remove only that adapter. On an unexpected disconnect or generation replacement, authenticate again and repeat DHCP. The server keeps in-memory leases for up to one hour after ACK. A restart discards them. Keep the adapter only for the same approved share, subnet and address. Do not replay buffered IP traffic. When DHCP assigns a different host address on the same approved subnet, dispose of the previous adapter and create a new one after repeating conflict checks. A changed subnet or revoked access requires a fresh Join.
@@ -618,13 +654,13 @@ Validate every field and option, including agreement with the reviewed subnet an
 - Only after successful setup, persist the join in the user profile with the pinned server fingerprint, VPN ID, exact canonical subnet, display name and a random grant ID. The protected Windows grant binds the approval to the signed-in SID, server fingerprint, VPN ID and subnet. A profile entry alone cannot authorize restoration. The installed service checks the grant and worker identity, checks for conflicting routes, and owns the restored Wintun adapter until the worker disconnects or the approval is revoked.
 - On startup, refresh catalogs for saved memberships even with no mounted drive or web console. Require current authorization, matching identifiers and the same subnet before opening a new encrypted session and obtaining a new lease. Never trigger elevation from background restoration. Retry outages without forgetting the join. Forget the join and revoke the grant on Leave, a confirmed removal of access, a changed subnet or removal of the last pinned endpoint. Keep Leave available offline.
 
-See [wire and packet validation](../Shared/VpnProtocol.cs), [policy](../BijouShare.Server/VpnPolicy.cs), [router](../BijouShare.Server/VpnRouter.cs), [status endpoint](../BijouShare.Server/VpnGateway.cs), [encrypted router tests](../BijouShare.Server/VpnRouterSelfTests.cs) and [client lifecycle](../BijouShare.Client/ClientVpns.cs).
+See [wire and packet validation](../Shared/VpnProtocol.cs), [policy](../BijouShare.Server/VpnPolicy.cs), [router](../BijouShare.Server/VpnRouter.cs), [datagram protection](../Shared/VpnDatagrams.cs), [status endpoint](../BijouShare.Server/VpnGateway.cs), [encrypted router tests](../BijouShare.Server/VpnRouterSelfTests.cs) and [client lifecycle](../BijouShare.Client/ClientVpns.cs).
 
 ## Local security and recent changes
 
 The file and network protocol remains v7. Do not infer optional features from the application version or from a successful handshake. The following changes since 2.3.1 affect what a compatible client should expect.
 
-| Area | Behavior in 2.9.1 |
+| Area | Behavior in 2.11.1 |
 |---|---|
 | Link handling and connection limits | Opening a WAD link prompts for review. The server limits incomplete handshakes, cryptographic work and established sockets independently. The manual queue expires requests per source. |
 | Identity and accounting | Names can collide or change. Authenticated activity records carry the full device fingerprint alongside the label. Administrator actions and unverified attempts do not establish a device identity. The server retains daily UTC logs for one calendar month by default, configurable in days or months. A client should assume accessed paths, times, failures and transfer summaries can be logged. |
@@ -650,6 +686,7 @@ Use isolated identities and disposable shares. Test malformed input against your
 - [ ] Exercise `Create`, `Attach`, `Replace` and a losing concurrent proposal. Check time, byte and frame retirement in both directions. Simulate power loss, resume a detached lease, then repeat after server restart with a different ticket.
 - [ ] Compare the bytes from a known file. Test paging through filtered directories, explicit deny with Administrator, removal of access on an open handle, invalid paths and link escapes. Query a lost mutation result and verify an append occurs at most once.
 - [ ] For network relays, verify both one-way grants, TCP half-close, empty UDP datagrams, revocation and rejection of a second local account. For printing, check asymmetric DPI, invalid manifests, exact chunk boundaries and lost acknowledgement after commit. Verify no duplicate submission.
+- [ ] Check UDP probe confirmation, reordered packets, duplicate rejection, tag corruption, permission changes, key retirement and TCP fallback on a blocked UDP port.
 - [ ] Join two disjoint VPNs, reject overlapping routes, verify a permitted game port and its reverse traffic, then check broadcasts never cross VPNs. Test stale and replayed Join tokens, navigating away, tab closure, spoofed addresses, changed group permissions, lease reuse and releasing one adapter while the other continues. Restart the client with no open console and verify saved joins, offline Leave, a changed DHCP address and refusal to restore a modified subnet.
 - [ ] Check that diagnostics never contain invitation secrets, private keys, session keys, browser tickets or raw file and print payloads.
 

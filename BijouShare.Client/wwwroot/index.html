@@ -114,10 +114,6 @@
               <p id="network-connect-error" class="error" role="alert"></p>
             </form>
           </details>
-          <details class="network-connect">
-            <summary>Connecting an RTSP camera or NVR</summary>
-            <p class="muted">Choose RTSP over TCP in your player. Keep the camera's stream path and use 127.0.0.1 with your local port. The share needs TCP with Send and Receive access. A single listener cannot forward separate video ports negotiated over UDP.</p>
-          </details>
           <p id="network-catalog-status" role="status" class="notice" hidden></p>
           <p id="network-empty" class="muted">Loading shared services…</p>
           <div id="network-service-list"></div>
@@ -184,6 +180,18 @@
               <p class="muted">This public ID identifies your device during approval. It stays the same when you rename the device.</p>
               <code id="device-id"></code>
               <button type="button" id="copy-device-id"><span class="bi bi-copy" aria-hidden="true"></span>Copy fingerprint</button>
+            </div>
+            <div class="panel update-panel">
+              <div>
+                <h2>Automatic client updates</h2>
+                <p class="muted">Download signed releases from connected servers and install the newest one the next time Windows restarts. Changes apply to everyone on this PC and require administrator approval.</p>
+                <p id="update-status" role="status">Checking update settings…</p>
+                <p id="update-error" class="error" role="alert"></p>
+              </div>
+              <div class="update-actions">
+                <button type="button" id="update-toggle" role="switch" aria-label="Automatic client updates" aria-checked="true" disabled>On</button>
+                <button type="button" id="update-install" class="primary" hidden>Install now</button>
+              </div>
             </div>
           </div>
         </section>

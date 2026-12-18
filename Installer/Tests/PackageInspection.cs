@@ -119,13 +119,37 @@ public static class PackageInspection
     {
         var type = setup.GetType("BijouShare.Installer.DokanPrerequisite", true);
         var ensure = type.GetMethod("Ensure", BindingFlags.NonPublic | BindingFlags.Static);
-        var website = type.GetField("Website", BindingFlags.NonPublic | BindingFlags.Static);
-        if (!Equals(website.GetRawConstantValue(), "https://github.com/dokan-dev/dokany"))
-            throw new InvalidOperationException("Incorrect Dokany website.");
-        CheckFlow(ensure, false, 0, false, 0, 1, 0, 0);       // Installed
-        CheckFlow(ensure, false, 2, true, 0, 3, 1, 2);        // Missing through two checks, installed before the third
-        CheckFlow(ensure, false, 1, false, 1602, 1, 1, 1);    // Cancel
-        CheckFlow(ensure, true, 1, false, 1603, 1, 0, 0);     // Unattended missing dependency
+        var verify = type.GetMethod("Verify", BindingFlags.NonPublic | BindingFlags.Static);
+        using (var resource = setup.GetManifestResourceStream("BijouShare.Dokan.x64.msi"))
+        {
+            if (resource == null || resource.Length != 9269248) throw new InvalidOperationException("Missing Dokan installer.");
+            verify.Invoke(null, new object[] { resource });
+            resource.Position = 0;
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(resource));
+            if (hash != "69FF8CB37BFEC3A75921C85FFD1C6370B50A9EC4ECEF2CF3A009D488DCBF5465")
+                throw new InvalidOperationException("Unexpected Dokan distribution.");
+        }
+        try
+        {
+            using var modified = new MemoryStream(new byte[] { 1, 2, 3 });
+            verify.Invoke(null, new object[] { modified });
+            throw new InvalidOperationException("Corrupt Dokan package accepted.");
+        }
+        catch (TargetInvocationException e) when (e.InnerException is InvalidDataException) { }
+
+        CheckFlow(ensure, "/uninstall", 1, 0, 0, false, 0, 0);
+        CheckFlow(ensure, null, 0, 0, 0, false, 1, 0);
+        CheckFlow(ensure, "/repair", 0, 0, 0, false, 1, 0);
+        CheckFlow(ensure, null, 1, 0, 0, false, 2, 1);
+        CheckFlow(ensure, "/repair", 1, 0, 0, false, 2, 1);
+        CheckFlow(ensure, null, 2, 0, 1603, true, 2, 1);
+        CheckFlow(ensure, null, 1, 3010, 3010, false, 2, 1);
+        CheckFlow(ensure, null, 2, 3010, 3010, true, 2, 1);
+        CheckFlow(ensure, null, 1, 1641, 1641, true, 1, 1);
+        CheckFlow(ensure, null, 1, 1638, 0, false, 2, 1);
+        CheckFlow(ensure, null, 2, 1638, 1638, true, 2, 1);
+        CheckFlow(ensure, null, 2, 1618, 1618, true, 2, 1);
+        CheckFlow(ensure, null, 1, 0, 1633, true, 1, 0, 0xaa64);
     }
 
     public static void CheckPostInstall(Assembly setup, string role)
@@ -206,21 +230,18 @@ public static class PackageInspection
             throw new InvalidOperationException("Server tray readiness did not match observed registration after desktop launch " + launchResult + ".");
     }
 
-    private static void CheckFlow(MethodInfo ensure, bool quiet, int failures, bool retry, int expectedCode,
-        int expectedChecks, int expectedLaunches, int expectedPrompts)
+    private static void CheckFlow(MethodInfo ensure, string operation, int failures, int installerCode,
+        int expectedCode, bool blocked, int expectedChecks, int expectedInstalls, ushort native = 0x8664)
     {
-        int checks = 0, launches = 0, prompts = 0;
-        Func<string> check = () => checks++ < failures ? "Missing Dokany." : null;
-        Action open = () => launches++;
-        Func<string, bool> prompt = issue =>
-        {
-            if (++prompts > expectedPrompts || issue != "Missing Dokany.")
-                throw new InvalidOperationException("Unexpected prerequisite prompt.");
-            return retry;
-        };
-        int code = (int)ensure.Invoke(null, new object[] { quiet, check, open, prompt });
-        if (code != expectedCode || checks != expectedChecks || launches != expectedLaunches || prompts != expectedPrompts)
-            throw new InvalidOperationException("Unexpected prerequisite detection, website launch, retry or cancel behavior.");
+        int checks = 0, installs = 0;
+        Func<string> check = () => checks++ < failures ? "Missing Dokan." : null;
+        Func<int> install = () => { installs++; return installerCode; };
+        Func<ushort> machine = () => native;
+        object[] args = { operation, machine, check, install, null };
+        int code = (int)ensure.Invoke(null, args);
+        if (code != expectedCode || checks != expectedChecks || installs != expectedInstalls ||
+            !string.IsNullOrWhiteSpace((string)args[4]) != blocked)
+            throw new InvalidOperationException("Unexpected Dokan prerequisite result for " + operation + " with exit code " + installerCode);
     }
 
     public static void CheckStorageDiagnostics(Assembly setup, string role)

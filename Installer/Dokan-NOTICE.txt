@@ -1,0 +1,24 @@
+BijouShare Client uses the Dokan file system library
+
+The x64 setup includes the unmodified Dokan 2.3.1.1000 installer. The native
+library, driver and network provider are licensed under the GNU Lesser General
+Public License version 3 or later. See license.lgpl.txt and GPL-3.0.txt.
+The control program and samples use the MIT license in license.mit.txt.
+
+Copyright (C) 2020 - 2025 Google, Inc.
+Copyright (C) 2015 - 2019 Adrien J. and Maxime C.
+Copyright (C) 2007 - 2011 Hiroki Asakawa
+See the individual source files for additional copyright notices.
+
+The corresponding Dokan source and build files for the bundled version are in
+dokany-2.3.1.1000.zip in this folder. The upstream release is available at
+https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000
+
+BijouShare loads the installed Dokan library dynamically. You may replace it
+with a compatible modified version and reverse engineer BijouShare to debug
+such modifications. Setup retains an existing compatible driver, which may
+have a different version from the one bundled here.
+
+DokanNet 2.3.0.3 is the .NET binding. Its copyright and MIT permission notice
+are in DokanNet-MIT.txt.
+https://github.com/dokan-dev/dokan-dotnet

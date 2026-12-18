@@ -199,15 +199,22 @@ internal static class VpnDhcp
     }
 
     internal static async Task<uint> JoinAsync(SecureTransport transport, Guid id, VpnSubnet subnet,
-        string deviceId, CancellationToken token, bool acceptEcho = true)
+        string deviceId, CancellationToken token, bool acceptEcho = true) =>
+        (await LeaseAsync(transport, id, subnet, deviceId, token, acceptEcho, datagrams: false)).Address;
+
+    internal static async Task<(uint Address, Guid DatagramId)> LeaseAsync(SecureTransport transport, Guid id, VpnSubnet subnet,
+        string deviceId, CancellationToken token, bool acceptEcho = true, bool datagrams = true)
     {
         var xid = Transaction();
+        var negotiate = datagrams && transport.SupportsVpnDatagrams;
+        Guid datagramId = default;
         async Task<byte[]> Exchange(long sequence, byte type, uint address)
         {
             await transport.SendAsync(new RpcRequest
             {
                 Operation = type == Discover ? "OpenVpn" : "RequestVpnLease", RequestId = sequence,
                 VpnVersion = Version, Handle = id, AcceptVpnEcho = sequence == 1 && acceptEcho,
+                AcceptVpnDatagrams = sequence == 1 && negotiate,
                 Data = Message(type, xid, deviceId, subnet, address)
             }, token);
             var reply = await transport.ReceiveAsync<RpcResponse>(token);
@@ -215,6 +222,11 @@ internal static class VpnDhcp
             if (reply.Error != null) throw new RemoteException(reply.Error);
             if (reply.VpnVersion != Version || reply.Data is not { Length: 300 } data)
                 throw new InvalidDataException("Unsupported VPN response.");
+            if (reply.VpnDatagramId != Guid.Empty)
+            {
+                if (!negotiate || sequence != 2) throw new InvalidDataException("Unexpected VPN datagram negotiation.");
+                datagramId = reply.VpnDatagramId;
+            }
             return data;
         }
         var offer = await Exchange(1, Discover, 0);
@@ -223,6 +235,6 @@ internal static class VpnDhcp
         Require(offer, Offer, xid, deviceId, subnet, address);
         var ack = await Exchange(2, Request, address);
         Require(ack, Ack, xid, deviceId, subnet, address);
-        return address;
+        return (address, datagramId);
     }
 }

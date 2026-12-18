@@ -150,6 +150,7 @@ const vpnView = (() => {
       row.card.querySelector('code').textContent = vpn.subnet + ' · Mask ' + vpn.mask;
       const status = row.card.querySelector('.network-service-state');
       const text = vpn.error || [vpn.status || 'Not connected', vpn.address && 'Your IP ' + vpn.address,
+        vpn.gameTransport === 'UDP' ? 'Encrypted UDP active' : vpn.gameTransport === 'TCP' ? 'Encrypted TCP' : '',
         vpn.remembered && 'Auto-join on'].filter(Boolean).join(' · ');
       if (status.textContent !== text) status.textContent = text;
       // The client computes this address from the approved subnet. Never use a server-provided URL.

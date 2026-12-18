@@ -1,7 +1,10 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using BijouShare.Shared;
 
 namespace BijouShare.Server;
@@ -293,6 +296,140 @@ internal static class VpnRouterSelfTests
         store.Update(s => s.Devices[s.Devices.FindIndex(dev => dev.Id == host.Device.Id)] = host.Device with { GroupIds = [] });
         check(await Closed(rejoined), "Removing the recipient's group closes its live VPN tunnel");
         await Rejected(host, first, "AccessDenied", "A revoked VPN member cannot reclaim its lease");
+        await GameTrafficAsync(options, store, server, check, null, token);
+    }
+
+    // Compare both paths through the same two hybrid sessions and router.
+    // No Wintun driver, elevated service, or physical network is involved.
+    internal static async Task GameTrafficAsync(ServerOptions options, StateStore store, FileServer server,
+        Action<bool, string> check, List<object>? results, CancellationToken token)
+    {
+        var vpn = new VpnShare(Guid.NewGuid(), "Datagram test", "10.117.82.0/28", true);
+        var subnet = VpnSubnet.Parse(vpn.Subnet);
+        var group = new AppGroup(Guid.NewGuid(), "Datagram members");
+        var game = new VpnPortRule("Game UDP", true, NetworkServiceProtocol.Udp, null, 8088, false);
+        var rule = new AccessRule(Guid.NewGuid(), group.Id, vpn.Id, "", 0, 0, false) { VpnRules = [game] };
+        store.Update(s =>
+        {
+            s.Vpns.Add(vpn);
+            s.Groups.Add(group);
+            s.Rules.Add(rule);
+            return true;
+        });
+        using var one = new Member(store, group);
+        using var two = new Member(store, group);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, options.Port);
+        if (results == null)
+        {
+            using var occupied = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+                { ExclusiveAddressUse = true };
+            occupied.Bind(endpoint);
+            using var other = new Member(store, group);
+            using var fallback = await other.Connect(options.Port, store.ServerId, token);
+            var (address, route) = await VpnDhcp.LeaseAsync(fallback, vpn.Id, subnet, other.Device.PublicIdentity, token);
+            await fallback.SendAsync(new RelayFrame(Echo(address, subnet.Gateway)), token);
+            var echo = await fallback.ReceiveAsync<RelayFrame>(token);
+            check(route == Guid.Empty && echo.Data[20] == 0, "An occupied UDP port still permits an encrypted TCP VPN");
+        }
+        using var a = await one.Connect(options.Port, store.ServerId, token);
+        using var b = await two.Connect(options.Port, store.ServerId, token);
+        var (left, firstId) = await VpnDhcp.LeaseAsync(a, vpn.Id, subnet, one.Device.PublicIdentity, token);
+        var (right, nextId) = await VpnDhcp.LeaseAsync(b, vpn.Id, subnet, two.Device.PublicIdentity, token);
+        using var sender = VpnGameClient.Open(new(IPAddress.Loopback.MapToIPv6(), options.Port), a, vpn.Id, firstId, subnet, left)!;
+        using var receiver = VpnGameClient.Open(endpoint, b, vpn.Id, nextId, subnet, right)!;
+        check(sender != null && receiver != null && firstId != nextId, "Each VPN attachment negotiates an independent datagram route");
+        var forward = Packet(left, right, 54000, 8088, length: 128);
+        var reverse = Packet(right, left, 8088, 54000, length: 128);
+        var incoming = Channel.CreateBounded<byte[]>(8);
+        var replies = Channel.CreateBounded<byte[]>(8);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        async Task Exchange(bool udp)
+        {
+            async Task Hop(SecureTransport source, SecureTransport dest, VpnGameClient path, Channel<byte[]> channel, byte[] data)
+            {
+                byte[] received;
+                if (udp)
+                {
+                    if (!path.TrySend(data)) throw new IOException("Game datagram path unavailable.");
+                    received = await channel.Reader.ReadAsync(stop.Token);
+                }
+                else
+                {
+                    await source.SendAsync(new RelayFrame(data), stop.Token);
+                    received = (await dest.ReceiveAsync<RelayFrame>(stop.Token)).Data;
+                }
+                if (!received.AsSpan().SequenceEqual(data)) throw new InvalidDataException("Unexpected game packet.");
+            }
+            await Hop(a, b, sender!, incoming, forward);
+            await Hop(b, a, receiver!, replies, reverse);
+        }
+        async Task Measure(bool udp)
+        {
+            await Exchange(udp);
+            if (results == null) return;
+            var samples = new double[1000];
+            for (var i = -100; i < samples.Length; i++)
+            {
+                var started = Stopwatch.GetTimestamp();
+                await Exchange(udp);
+                if (i >= 0) samples[i] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            }
+            Array.Sort(samples);
+            var result = new { name = udp ? "vpn-udp-128" : "vpn-tcp-128", roundTrips = samples.Length,
+                medianMs = samples[499], p95Ms = samples[949], p99Ms = samples[989] };
+            results.Add(result);
+            Console.WriteLine(Encoding.UTF8.GetString(Wire.Encode(result)));
+        }
+        check(!sender!.TrySend(forward), "No application data is sent over an unconfirmed UDP path");
+        await Measure(false);
+        check(true, "The encrypted TCP fallback carries game packets before UDP confirmation");
+        var first = sender.RunAsync((data, ct) => replies.Writer.WriteAsync(data.ToArray(), ct), stop.Token);
+        var second = receiver!.RunAsync((data, ct) => incoming.Writer.WriteAsync(data.ToArray(), ct), stop.Token);
+        try
+        {
+            using var ready = CancellationTokenSource.CreateLinkedTokenSource(token);
+            ready.CancelAfter(TimeSpan.FromSeconds(4));
+            while (!sender.Active || !receiver.Active)
+            {
+                if (first.IsCompleted) await first;
+                if (second.IsCompleted) await second;
+                await Task.Delay(5, ready.Token);
+            }
+            await Measure(true);
+            check(true, "Encrypted UDP carries game updates and permitted replies through the actual VPN router");
+            check(!sender.TrySend(Packet(left, subnet.Broadcast, 52000, 8088)) &&
+                !sender.TrySend(Packet(left, right, 52000, 8088, tcp: true)) &&
+                !sender.TrySend(Packet(left, right, 52000, 8088, length: VpnPacket.Mtu)),
+                "Broadcasts, inner TCP and oversized datagrams stay on the ordered path");
+            long Drops() => server.VpnOverview().Single(v => v.Id == vpn.Id).Members.Sum(m => m.Dropped);
+            var before = Drops();
+            if (!sender.TrySend(Packet(left, right, 54000, 8089)) || !sender.TrySend(Packet(right, right, 54000, 8088)))
+                throw new IOException("Cannot send VPN filter checks.");
+            while (Drops() < before + 2) await Task.Delay(5, ready.Token);
+            store.Update(s => s.Rules[s.Rules.FindIndex(r => r.Id == rule.Id)] =
+                rule with { VpnRules = [game with { DestinationPort = 8090 }] });
+            if (!receiver.TrySend(reverse)) throw new IOException("Cannot send revoked reply.");
+            while (Drops() < before + 3) await Task.Delay(5, ready.Token);
+            check(!incoming.Reader.TryRead(out _) && !replies.Reader.TryRead(out _),
+                "Datagram routing blocks spoofing, denied ports and return flows after a policy change");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await Task.WhenAll(first, second); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+        if (results == null)
+        {
+            // Stop only UDP probes and keep both authenticated sessions and leases.
+            await Task.Delay(1400, token);
+            var allowed = Packet(left, right, 54000, 8090);
+            check(!sender.Active && !receiver.Active && !sender.TrySend(allowed),
+                "Lost UDP reachability expires without a VPN reconnect");
+            await a.SendAsync(new RelayFrame(allowed), token);
+            check((await b.ReceiveAsync<RelayFrame>(token)).Data.SequenceEqual(allowed),
+                "The existing encrypted TCP path resumes after loss of UDP");
+        }
     }
 
     private static byte[] Ip(uint from, uint to, byte protocol, int length, bool fragment = false)
@@ -382,9 +519,9 @@ internal static class VpnRouterSelfTests
         throw new InvalidDataException("VPN status response did not end.");
     }
 
-    private static byte[] Packet(uint from, uint to, ushort source, ushort destination, bool tcp = false, bool fragment = false)
+    private static byte[] Packet(uint from, uint to, ushort source, ushort destination, bool tcp = false, bool fragment = false, int length = 31)
     {
-        var data = Ip(from, to, tcp ? (byte)6 : (byte)17, tcp ? 43 : 31, fragment);
+        var data = Ip(from, to, tcp ? (byte)6 : (byte)17, tcp ? 43 : length, fragment);
         var segment = data.AsSpan(20);
         BinaryPrimitives.WriteUInt16BigEndian(segment, source);
         BinaryPrimitives.WriteUInt16BigEndian(segment[2..], destination);

@@ -101,6 +101,8 @@ public sealed record RpcRequest
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AcceptVpnEcho { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcceptVpnDatagrams { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int VpnVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int RasterPrintVersion { get; init; }
@@ -234,9 +236,18 @@ public sealed record RpcRequest
 
     public void Validate()
     {
+        if (Operation is "GetClientUpdate" or "ReadClientUpdate")
+        {
+            var read = Operation == "ReadClientUpdate";
+            if (this != new RpcRequest { Operation = Operation, RequestId = RequestId,
+                    Offset = read ? Offset : 0, Count = read ? Count : 0 } ||
+                read && (Offset is < 0 or >= ClientRelease.MaximumSize || Count is <= 0 or > Wire.MaxChunk))
+                throw new ArgumentException("Invalid update request.");
+            return;
+        }
         if (RelayVersion != 0 || RelayTicket != Guid.Empty || RelayReceived != 0)
             throw new ArgumentException("Unexpected relay negotiation.");
-        if (AcceptVpnEcho || VpnVersion != 0 && Operation != "ListNetworkServices")
+        if (AcceptVpnDatagrams || AcceptVpnEcho || VpnVersion != 0 && Operation != "ListNetworkServices")
             throw new ArgumentException("Unexpected VPN negotiation.");
         if (SearchPattern is not null && (Operation != "List" || SearchPattern.Length > 255))
             throw new ArgumentException("Invalid directory search pattern.");
@@ -292,6 +303,12 @@ public sealed record RpcResponse
     [JsonIgnore] internal int DirectReadCount { get; init; } = -1;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SupportsRelayResume { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsVpnDatagrams { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClientUpdateVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid VpnDatagramId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int RelayVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

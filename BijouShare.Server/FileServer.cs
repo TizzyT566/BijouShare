@@ -13,6 +13,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly FileSessionLeases leases = new(store, files, TimeProvider.System);
     private readonly NetworkRelayServer networkRelays = new(store, audit);
     private readonly VpnRouter vpnRouter = new(store, audit);
+    internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger));
     internal VpnRouter.AdminNetwork[] VpnOverview() => vpnRouter.Overview();
     private readonly PrinterJobServer printJobs = new(store, audit, WindowsPrinters.PrintRasterAsync);
     internal ConnectionAdmission Admission { get; private set; } = null!;
@@ -231,6 +232,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 var offer = store.Sessions.Propose(registered, registration && hello.AllowGenerationRenewal, options.Crypto);
                 string fingerprint;
                 byte[] material;
+                byte[] vpnRoot;
                 using (var secrets = new HandshakeSecrets())
                 {
                     var metadata = store.Read(state => (state.ServerId, state.ServerName, state.ServerPublicKey, state.ServerMlKemPublicKey,
@@ -295,12 +297,14 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         throw new UnauthorizedAccessException();
                     fingerprint = KeyAgreement.SessionFingerprint(secret, transcript);
                     material = KeyAgreement.SessionMaterial(secret, transcript);
+                    vpnRoot = KeyAgreement.VpnRoot(secret, transcript);
                 }
                 SecureTransport secure;
                 try
                 {
-                    secure = new SecureTransport(stream, material, true, hello.BinaryPayloads, offer, fingerprint, publicIdentity, options.CryptoClock);
+                    secure = new SecureTransport(stream, material, true, hello.BinaryPayloads, offer, fingerprint, publicIdentity, options.CryptoClock, vpnRoot: vpnRoot);
                 }
+                catch { CryptographicOperations.ZeroMemory(vpnRoot); throw; }
                 finally { CryptographicOperations.ZeroMemory(material); }
                 using var transport = observed = secure;
                 ticket.Remaining();
@@ -396,6 +400,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     SupportsSessionResume = hello.BinaryPayloads,
                     SupportsNetworkServices = hello.BinaryPayloads,
                     SupportsRelayResume = hello.BinaryPayloads,
+                    SupportsVpnDatagrams = hello.BinaryPayloads,
+                    ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Release.Version.ToString() : null,
                     DeviceName = readyIdentity.Name,
                     UserName = registration ? null : readyIdentity.Name
                 }, timeout.Token);
@@ -410,7 +416,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 if (hello.BinaryPayloads)
                 {
                     pipelineOwnsSession = true;
-                    await ServePipelinedAsync(transport, session, deviceId, readyIdentity, counters, ticket, stoppingToken);
+                    await ServePipelinedAsync(transport, session, deviceId, readyIdentity, counters, ticket, stoppingToken,
+                        (IPEndPoint)client.Client.LocalEndPoint!, remoteEndpoint.Address);
                     return;
                 }
                 while (!stoppingToken.IsCancellationRequested)
@@ -463,6 +470,15 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         {
             transport.DemandActive();
             request.Validate();
+            if (request.Operation is "GetClientUpdate" or "ReadClientUpdate")
+            {
+                if (!transport.BinaryPayloads || !store.Identity(device.Id).HasSameIdentity(device))
+                    throw new UnauthorizedAccessException();
+                var source = Updates.Value ?? throw new RemoteException("Unsupported");
+                if (request.Operation == "GetClientUpdate")
+                    audit.WriteFrequent(device, "ClientUpdate", source.Release.Version.ToString());
+                return source.Read(request);
+            }
             if (request.Operation == "ListNetworkServices")
                 return new RpcResponse
                 {
@@ -494,7 +510,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     }
 
     private async Task ServePipelinedAsync(SecureTransport transport, Guid session, Guid deviceId, Device device,
-        ServerTransfers.Counters? counters, ConnectionAdmission.Ticket admission, CancellationToken stoppingToken)
+        ServerTransfers.Counters? counters, ConnectionAdmission.Ticket admission, CancellationToken stoppingToken,
+        IPEndPoint local, IPAddress remoteAddress)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, transport.Retired);
         var owner = new FileSessionLeases.Owner(lifetime, transport);
@@ -521,7 +538,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     if (first && request.Operation == "OpenVpn")
                     {
                         transport.Kind = "VPN";
-                        await vpnRouter.ServeAsync(transport, request, device, lifetime.Token);
+                        await vpnRouter.ServeAsync(transport, request, device, lifetime.Token, local, remoteAddress);
                         request.ReleasePayload();
                         return;
                     }
@@ -582,7 +599,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         {
                             RequestId = request.RequestId
                         }, lifetime.Token);
-                        counters?.ReadSent(response);
+                        // Update downloads are service traffic, not shared file reads.
+                        if (request.Operation == "Read") counters?.ReadSent(response);
                         var current = store.Identity(deviceId);
                         if (!current.HasSameIdentity(device))
                             lifetime.Cancel();

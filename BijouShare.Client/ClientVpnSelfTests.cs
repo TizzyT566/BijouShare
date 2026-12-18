@@ -8,6 +8,39 @@ namespace BijouShare.Client;
 
 internal static class ClientVpnSelfTests
 {
+    private sealed class FragmentedStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            base.ReadAsync(buffer[..Math.Min(buffer.Length, 1)], token);
+    }
+
+    private static async Task CheckPipeAsync(Action<bool, string> check)
+    {
+        using var pipe = new MemoryStream();
+        byte[] block = new byte[VpnPacket.Mtu + 2];
+        foreach (var size in new[] { 28, 135, VpnPacket.Mtu })
+        {
+            block.AsSpan(2, size).Fill((byte)size);
+            await VpnBroker.WritePacketAsync(pipe, block, size, default);
+        }
+        using var fragments = new FragmentedStream(pipe.ToArray());
+        pipe.Position = 0;
+        foreach (var stream in new MemoryStream[] { pipe, fragments })
+        {
+            var reader = new VpnBroker.PacketReader();
+            foreach (var size in new[] { 28, 135, VpnPacket.Mtu })
+            {
+                var part = await reader.ReadAsync(stream, default);
+                if (part.Count != size || part.AsSpan().ContainsAnyExcept((byte)size))
+                    throw new InvalidDataException("VPN pipe corrupted a packet.");
+            }
+        }
+        check(true, "Coalesced and byte-fragmented Wintun pipe frames preserve exact packet boundaries");
+        using var invalid = new MemoryStream([0xff, 0xff]);
+        try { await new VpnBroker.PacketReader().ReadAsync(invalid, default); throw new Exception("Invalid length accepted."); }
+        catch (InvalidDataException) { check(true, "The Wintun pipe rejects oversized packets before consuming a payload"); }
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public override long TimestampFrequency => 1;
@@ -17,6 +50,7 @@ internal static class ClientVpnSelfTests
 
     internal static async Task RunAsync(Action<bool, string> check)
     {
+        await CheckPipeAsync(check);
         // Hold the handshakes before ServerHello so no test can start an adapter.
         using var pending = new TcpListener(IPAddress.Loopback, 0);
         pending.Start();

@@ -9,10 +9,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
 
 namespace BijouShare.Installer
 {
@@ -63,6 +61,8 @@ namespace BijouShare.Installer
                     ". Use /repair to repair it or /uninstall to remove it. Use /quiet (or /qn) for silent setup, or /passive for unattended setup with progress. " +
 #if SERVER
                     "Use /serviceaccount to change the installed server's Windows account and restart its service. " +
+#else
+                    "Setup includes the x64 Dokan driver and runtime. Removing BijouShare leaves Dokan installed. " +
 #endif
                     "Setup always uses /norestart. Run unattended commands from an elevated terminal.", MessageBoxIcon.Information);
                 return invalid ? 1639 : 0;
@@ -97,14 +97,6 @@ namespace BijouShare.Installer
                 }
                 if (operation == "/serviceaccount") return ServerAccountMaintenance.Run();
 #endif
-#if CLIENT
-                if (operation != "/uninstall")
-                {
-                    int prerequisite = DokanPrerequisite.Ensure(unattended, DokanPrerequisite.Problem,
-                        DokanPrerequisite.OpenWebsite, DokanPrerequisite.Prompt);
-                    if (prerequisite != 0) return prerequisite;
-                }
-#endif
                 if (!unattended
 #if SERVER
                     && operation != null // The account dialog confirms an interactive install.
@@ -112,7 +104,15 @@ namespace BijouShare.Installer
                     )
                 {
                     string action = operation == "/uninstall" ? "Remove" : operation == "/repair" ? "Repair" : "Install";
-                    if (MessageBox.Show(action + " " + Product + " for this computer?", Caption, MessageBoxButtons.OKCancel,
+                    string confirmation = action + " " + Product + " for this computer?";
+#if CLIENT
+                    confirmation += operation == "/uninstall"
+                        ? "\r\n\r\nDokan will remain installed for other applications."
+                        : "\r\n\r\nSetup installs the bundled Dokan 2.3.1 x64 driver and runtime if needed. " +
+                          "Compatible installations are kept.\r\n\r\nDokan uses the GNU LGPL v3. " +
+                          "Source and licenses are included in ThirdParty\\Dokan in the client folder.";
+#endif
+                    if (MessageBox.Show(confirmation, Caption, MessageBoxButtons.OKCancel,
                             MessageBoxIcon.Question) != DialogResult.OK) return 1602;
                 }
 #if SERVER
@@ -133,7 +133,18 @@ namespace BijouShare.Installer
                         account.KeepLogonRight();
                 }
 #else
+                string issue;
+                int prerequisite = DokanPrerequisite.Ensure(operation, DokanPrerequisite.NativeDriverMachine,
+                    DokanPrerequisite.Problem, () => RunPackage(null, true, false, null,
+                        "BijouShare.Dokan.x64.msi", DokanPrerequisite.Verify), out issue);
+                if (issue != null)
+                {
+                    if (!unattended) Show(issue, prerequisite == 3010 || prerequisite == 1641
+                        ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+                    return prerequisite;
+                }
                 int code = RunPackage(operation, quiet, passive, null);
+                if (code == 0 && prerequisite == 3010) code = 3010;
 #endif
 #if SERVER
                 Func<bool> ensureTray = ServerTrayStartup.EnsureInstalled;
@@ -248,13 +259,14 @@ namespace BijouShare.Installer
             return root;
         }
 
-        private static int RunPackage(string operation, bool quiet, bool passive, Func<string, int> installWithAccount)
+        private static int RunPackage(string operation, bool quiet, bool passive, Func<string, int> installWithAccount,
+            string resource = "BijouShare.Package.msi", Action<Stream> verify = null)
         {
             // A split-token administrator's normal desktop processes can change entries in
             // the user's TEMP directory. Stage installer input in the machine's protected
             // Program Files directory with an explicit administrator/SYSTEM-only DACL.
             string directory = Path.Combine(ProtectedProgramFiles(), ".BijouShare-Setup-" + Guid.NewGuid().ToString("N"));
-            string msi = Path.Combine(directory, "BijouShare.msi");
+            string msi = Path.Combine(directory, verify == null ? "BijouShare.msi" : "Dokan_x64.msi");
             var acl = new DirectorySecurity();
             var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
@@ -266,11 +278,18 @@ namespace BijouShare.Installer
             Directory.CreateDirectory(directory, acl);
             try
             {
-                using (Stream embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("BijouShare.Package.msi"))
+                using (Stream embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
                 {
                     if (embedded == null) throw new InvalidDataException("The installer package is missing. Obtain a fresh copy of setup.");
-                    using (var file = new FileStream(msi, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var file = new FileStream(msi, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                    {
                         embedded.CopyTo(file);
+                        if (verify != null)
+                        {
+                            file.Position = 0;
+                            verify(file);
+                        }
+                    }
                 }
                 if (installWithAccount != null) return installWithAccount(msi);
                 // Repair from the embedded package even if the original staging path has gone away.
@@ -365,30 +384,52 @@ namespace BijouShare.Installer
 #if CLIENT
     internal static class DokanPrerequisite
     {
-        internal const string Website = "https://github.com/dokan-dev/dokany";
-
-        internal static bool Prompt(string issue)
+        internal static void Verify(Stream package)
         {
-            return MessageBox.Show(issue + "\r\n\r\nInstall Dokany 2.3 or a later 2.x release for 64-bit Windows from\r\n" +
-                Website + "\r\n\r\nAfter installing Dokany, choose Retry to continue setup.",
-                "BijouShare Client Setup", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) == DialogResult.Retry;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                string digest = BitConverter.ToString(sha.ComputeHash(package)).Replace("-", "");
+                if (!String.Equals(digest, DokanPackage.Sha256, StringComparison.Ordinal))
+                    throw new InvalidDataException("The bundled Dokan installer failed verification. Obtain a fresh copy of BijouShare Client Setup.");
+            }
         }
 
-        internal static int Ensure(bool unattended, Func<string> check, Action openPage, Func<string, bool> retry)
+        // The caller confirms setup before entering this path. Never remove or
+        // downgrade a shared driver, even if a repair or upgrade fails.
+        internal static int Ensure(string operation, Func<ushort> machine, Func<string> check, Func<int> install,
+            out string issue)
         {
-            string problem = check();
-            if (problem == null) return 0;
-            if (unattended) return 1603;
-            // The prompt includes the URL even on desktops with no registered browser.
-            try { openPage(); }
-            catch (System.ComponentModel.Win32Exception) { }
-            catch (InvalidOperationException) { }
-            while (problem != null)
+            issue = null;
+            if (operation == "/uninstall" || check() == null) return 0;
+            if (machine() != 0x8664)
             {
-                if (!retry(problem)) return 1602;
-                problem = check();
+                issue = "The bundled Dokan driver requires x64 Windows. Install a compatible Dokan 2.x driver for your processor before running setup again.";
+                return 1633;
             }
-            return 0;
+
+            int result = install();
+            if (result == 1641)
+            {
+                issue = "Dokan started a Windows restart. Run BijouShare Client Setup again after restarting.";
+                return result;
+            }
+            string problem = check();
+            if (result == 3010 && problem != null)
+            {
+                issue = "Dokan requires a restart before it can be used. Restart Windows, then run BijouShare Client Setup again.";
+                return result;
+            }
+            if (result == 1638 && problem == null) return 0; // A compatible install completed concurrently.
+            if (result != 0 && result != 3010)
+            {
+                issue = "Windows Installer could not install Dokan (" + result.ToString(CultureInfo.InvariantCulture) +
+                    "). " + new System.ComponentModel.Win32Exception(result).Message +
+                    "\r\n\r\nIf an older or disabled Dokan driver is installed, check the applications that use it before repairing or updating it. Then run BijouShare Client Setup again.";
+                return result;
+            }
+            if (problem == null) return result;
+            issue = problem + "\r\n\r\nRestart Windows and run BijouShare Client Setup again. If the problem continues, repair Dokan in Windows Installed apps.";
+            return 1603;
         }
 
         internal static string Problem()
@@ -438,7 +479,7 @@ namespace BijouShare.Installer
             return version.FileMajorPart == 2 && version.FileMinorPart >= 3;
         }
 
-        private static ushort NativeDriverMachine()
+        internal static ushort NativeDriverMachine()
         {
             ushort process, native;
             // A win-x64 application on Windows on Arm still needs an Arm64 kernel driver.
@@ -461,73 +502,8 @@ namespace BijouShare.Installer
             }
         }
 
-        internal static void OpenWebsite()
-        {
-            string handler = Path.Combine(Environment.SystemDirectory, "url.dll");
-            if (DesktopLaunch.Start(Path.Combine(Environment.SystemDirectory, "rundll32.exe"),
-                "\"" + handler + "\",FileProtocolHandler " + Website)) return;
-            // Ask the desktop shell to dispatch the URL if its token cannot be opened.
-            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-            using (Process.Start(new ProcessStartInfo(explorer, Website) { UseShellExecute = false })) { }
-        }
-
         [DllImport("kernel32.dll")] private static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
     }
 
-    internal static class DesktopLaunch
-    {
-        internal static bool Start(string executable, string arguments)
-        {
-            // Use Explorer's desktop token to open the prerequisite page for the signed-in user.
-            IntPtr desktop = GetShellWindow();
-            uint processId;
-            if (desktop == IntPtr.Zero || GetWindowThreadProcessId(desktop, out processId) == 0) return false;
-            using (var shell = OpenProcess(0x1000, false, processId))
-            {
-                SafeFileHandle token;
-                if (shell.IsInvalid || !OpenProcessToken(shell, 0x0001 | 0x0002 | 0x0008, out token)) return false;
-                using (token)
-                {
-                    IntPtr environment;
-                    if (!CreateEnvironmentBlock(out environment, token, false)) return false;
-                    ProcessInfo child;
-                    try
-                    {
-                        var command = new StringBuilder("\"" + executable + "\" " + arguments);
-                        var startup = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)), Desktop = @"winsta0\default" };
-                        const uint unicodeEnvironment = 0x400, noWindow = 0x08000000;
-                        if (!CreateProcessWithTokenW(token, 0, executable, command, unicodeEnvironment | noWindow,
-                            environment, Path.GetDirectoryName(executable), ref startup, out child)) return false;
-                    }
-                    finally { DestroyEnvironmentBlock(environment); }
-                    CloseHandle(child.Thread);
-                    CloseHandle(child.Process);
-                    return true;
-                }
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct StartupInfo
-        {
-            public int Size;
-            public string Reserved, Desktop, Title;
-            public int X, Y, Width, Height, Columns, Rows, Attributes, Flags;
-            public ushort Show, ReservedSize;
-            public IntPtr Reserved2, Input, Output, Error;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ProcessInfo { public IntPtr Process, Thread; public uint ProcessId, ThreadId; }
-        [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
-        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-        [DllImport("kernel32.dll")] private static extern SafeFileHandle OpenProcess(uint rights, bool inherit, uint pid);
-        [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(SafeFileHandle process, uint rights, out SafeFileHandle token);
-        [DllImport("userenv.dll")] private static extern bool CreateEnvironmentBlock(out IntPtr environment, SafeFileHandle token, bool inherit);
-        [DllImport("userenv.dll")] private static extern bool DestroyEnvironmentBlock(IntPtr environment);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-        private static extern bool CreateProcessWithTokenW(SafeFileHandle token, uint logonFlags, string application, StringBuilder command,
-            uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo result);
-        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
-    }
 #endif
 }

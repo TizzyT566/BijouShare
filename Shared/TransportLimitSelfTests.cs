@@ -4,6 +4,61 @@ namespace BijouShare.Shared;
 
 internal static class TransportLimitSelfTests
 {
+    private static async Task CheckDatagramsAsync(Action<bool, string> check, GenerationOffer frames, CancellationToken token)
+    {
+        var id = Guid.NewGuid();
+        var share = Guid.NewGuid();
+        using var secrets = new HandshakeSecrets();
+        var root = secrets.Keep(RandomNumberGenerator.GetBytes(32));
+        SecureTransport Make(bool server, GenerationOffer? limits = null) => new(Stream.Null,
+            secrets.Keep(RandomNumberGenerator.GetBytes(72)), server, true, limits, vpnRoot: root.ToArray());
+        using var left = Make(false);
+        using var right = Make(true);
+        using var send = left.OpenDatagrams(share, id, false);
+        using var receive = right.OpenDatagrams(share, id, true);
+        var data = RandomNumberGenerator.GetBytes(93);
+        var clear = new byte[data.Length];
+        byte[] Seal()
+        {
+            var bytes = new byte[data.Length + VpnDatagramCipher.Overhead];
+            send.Seal(data, bytes);
+            return bytes;
+        }
+        var one = Seal();
+        var two = Seal();
+        var three = Seal();
+        var bad = three.ToArray();
+        bad[^1] ^= 1;
+        check(!receive.Open(bad, clear) && !send.Open(one, clear) && right.FramesDecrypted == 0 &&
+            receive.Open(three, clear) && clear.SequenceEqual(data) && receive.Open(two, clear) && !receive.Open(two, clear),
+            "VPN datagrams reject altered tags, reflection and replay while allowing out-of-order authenticated packets");
+        using var other = Make(true);
+        using var wrong = other.OpenDatagrams(Guid.NewGuid(), id, true);
+        check(!wrong.Open(one, clear), "A datagram cannot cross VPN share bindings with the same route identifier");
+        using var attacked = Make(true);
+        using var guarded = attacked.OpenDatagrams(share, id, true);
+        for (var i = 0; i < 32; i++)
+            if (guarded.Open(bad, clear)) throw new Exception("Invalid game packet accepted.");
+        check(!guarded.Open(one, clear) && !attacked.Retired.IsCancellationRequested && attacked.FramesDecrypted == 0,
+            "Repeated bad tags disable UDP verification for this key without retiring the TCP fallback");
+        for (var i = 0; i < 128; i++) Seal();
+        check(receive.Open(Seal(), clear) && !receive.Open(one, clear) &&
+            right.BytesDecrypted == 3 * data.Length, "Packet loss advances the VPN replay window without admitting stale traffic");
+        right.Revoke("Expired");
+        try { receive.Open(Seal(), clear); throw new Exception("Expired datagram accepted."); }
+        catch (SessionExpiredException) { check(true, "Retiring a transport immediately fences its UDP traffic"); }
+        using var limited = Make(false, frames);
+        using var channel = limited.OpenDatagrams(share, Guid.NewGuid(), false);
+        await limited.SendAsync(new RelayFrame([42]), token);
+        for (var i = 0; i < 63; i++) channel.Seal(data, one);
+        try { channel.Seal(data, one); throw new Exception("Datagram budget exceeded."); }
+        catch (SessionExpiredException)
+        {
+            check(limited.FramesEncrypted == 64 && limited.BytesEncrypted == 63 * data.Length + 3,
+                "UDP and TCP share the enforced connection frame and byte budgets");
+        }
+    }
+
     private sealed class TestClock : TimeProvider
     {
         internal long Now { get; set; }
@@ -30,6 +85,7 @@ internal static class TransportLimitSelfTests
         var policy = new CryptoSessionPolicy { MaxBytes = 4 << 20 };
         var bytes = GenerationOffer.Create(policy);
         var frames = GenerationOffer.Create(new() { MaxFrames = 64 });
+        await CheckDatagramsAsync(check, frames, token);
         var clock = new TestClock();
         using var timed = new SecureTransport(Stream.Null, old, true, offer: frames, timeProvider: clock);
         clock.Now = 41999;

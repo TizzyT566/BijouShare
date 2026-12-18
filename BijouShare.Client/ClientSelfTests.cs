@@ -75,6 +75,7 @@ internal static class ClientSelfTests
         NetworkListenerSelfTests.Run(Check);
         VpnAdapterSelfTests.Run(Check);
         await ClientVpnSelfTests.RunAsync(Check);
+        await ClientUpdateSelfTests.RunAsync(Check);
         await PrinterSelfTests.RunAsync(Check);
         PrinterResolutionCaptureSelfTests.Run(Check);
         await ResolutionPreferenceSelfTests.RunAsync(Check);

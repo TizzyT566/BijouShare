@@ -11,7 +11,10 @@ public sealed class SecureTransport : IDisposable
     private readonly AesGcm receiver;
     private readonly byte[] sendPrefix;
     private readonly byte[] receivePrefix;
-    private long sendSequence, receiveSequence, sent, received;
+    private long sendSequence, receiveSequence, sent, received, sentDatagrams, receivedDatagrams;
+    private byte[]? vpnRoot;
+    internal bool SupportsVpnDatagrams { get; set; }
+    internal string? ClientUpdateVersion { get; set; }
     private readonly TimeProvider clock;
     private readonly long started;
     private readonly TimeSpan duration;
@@ -28,8 +31,8 @@ public sealed class SecureTransport : IDisposable
     internal TimeSpan Remaining => duration - Age;
     internal long BytesEncrypted => Interlocked.Read(ref sent);
     internal long BytesDecrypted => Interlocked.Read(ref received);
-    internal long FramesEncrypted => Interlocked.Read(ref sendSequence);
-    internal long FramesDecrypted => Interlocked.Read(ref receiveSequence);
+    internal long FramesEncrypted => Interlocked.Read(ref sendSequence) + Interlocked.Read(ref sentDatagrams);
+    internal long FramesDecrypted => Interlocked.Read(ref receiveSequence) + Interlocked.Read(ref receivedDatagrams);
     internal string? RetirementReason => Volatile.Read(ref reason);
     internal bool RenewalDue => Remaining.TotalMilliseconds <= Offer.Policy.RenewalWindowMs ||
         Math.Max(BytesEncrypted, BytesDecrypted) >= Math.Min(Offer.Policy.MaxBytes * 4 / 5, Offer.Policy.MaxBytes - Wire.MaxFrame) ||
@@ -80,6 +83,42 @@ public sealed class SecureTransport : IDisposable
             Volatile.Write(ref exhausted, 1);
     }
 
+    internal VpnDatagramCipher OpenDatagrams(Guid share, Guid id, bool server)
+    {
+        DemandActive();
+        var root = Interlocked.Exchange(ref vpnRoot, null) ?? throw new InvalidOperationException("VPN keys are unavailable.");
+        try { return new(this, share, id, root, server); }
+        finally { CryptographicOperations.ZeroMemory(root); }
+    }
+
+    // The two paths have independent nonce spaces and a single policy budget.
+    // Count only authenticated input. Reject over-budget packets before forwarding.
+    internal void ChargeDatagram(bool sending, int length)
+    {
+        try
+        {
+            lock (sending ? sender : receiver)
+            {
+                if (sending)
+                {
+                    CheckBudget(FramesEncrypted, sent, length);
+                    sent += length;
+                    sentDatagrams++;
+                    SealIfFinal(FramesEncrypted, sent);
+                }
+                else
+                {
+                    CheckBudget(FramesDecrypted, received, length);
+                    received += length;
+                    receivedDatagrams++;
+                    SealIfFinal(FramesDecrypted, received);
+                }
+            }
+        }
+        catch (SessionExpiredException) { Revoke("Expired"); throw; }
+        if (Volatile.Read(ref exhausted) != 0) Revoke("Expired");
+    }
+
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly SemaphoreSlim receiveGate = new(1, 1);
     private readonly byte[] receiveHeader = new byte[4];
@@ -117,7 +156,8 @@ public sealed class SecureTransport : IDisposable
     }
     public byte[]? RemoteServerMlKemPublicKey { get; internal set; }
     public SecureTransport(Stream stream, byte[] material, bool server, bool binaryPayloads = false,
-        GenerationOffer? offer = null, string fingerprint = "", string deviceIdentity = "", TimeProvider? timeProvider = null, long? startTimestamp = null)
+        GenerationOffer? offer = null, string fingerprint = "", string deviceIdentity = "", TimeProvider? timeProvider = null,
+        long? startTimestamp = null, byte[]? vpnRoot = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(material);
@@ -131,6 +171,7 @@ public sealed class SecureTransport : IDisposable
         started = startTimestamp ?? clock.GetTimestamp();
         duration = TimeSpan.FromMilliseconds(Offer.RemainingMs);
         this.stream = stream;
+        this.vpnRoot = vpnRoot;
         BinaryPayloads = binaryPayloads;
         sender = new AesGcm(material.AsSpan(server ? 32 : 0, 32), 16);
         try
@@ -168,11 +209,11 @@ public sealed class SecureTransport : IDisposable
             BinaryPrimitives.WriteInt32BigEndian(output, frameLength);
             lock (sender)
             {
-                CheckBudget(sendSequence, sent, clearLength);
+                CheckBudget(FramesEncrypted, sent, clearLength);
                 Span<byte> nonce = stackalloc byte[12];
                 Nonce(sendPrefix, (ulong)sendSequence++, nonce);
                 sent += clearLength;
-                SealIfFinal(sendSequence, sent);
+                SealIfFinal(FramesEncrypted, sent);
                 // On Windows AES-GCM permits identical input/output spans. Only the
                 // private encoding buffer is overwritten, never caller-owned file data.
                 sender.Encrypt(nonce, borrowed.IsEmpty ? plaintext.AsSpan(BinaryPayloads ? 4 : 0, clearLength) : borrowed.Span,
@@ -210,13 +251,13 @@ public sealed class SecureTransport : IDisposable
                 typeof(T) == typeof(RelayRecord) ? RelayFrame.MaxStreamPayload + RelayRecord.Header + 16 : Wire.MaxFrame;
             if (frameLength < 16 || frameLength > maximum)
                 throw new InvalidDataException("Invalid frame.");
-            CheckBudget(receiveSequence, received, frameLength - 16);
+            CheckBudget(FramesDecrypted, BytesDecrypted, frameLength - 16);
             clearLength = frameLength - 16;
             clear = ArrayPool<byte>.Shared.Rent(frameLength);
             await stream.ReadExactlyAsync(clear.AsMemory(0, frameLength), token);
             lock (receiver)
             {
-                CheckBudget(receiveSequence, received, clearLength);
+                CheckBudget(FramesDecrypted, received, clearLength);
                 Span<byte> nonce = stackalloc byte[12];
                 Nonce(receivePrefix, (ulong)receiveSequence++, nonce);
                 received += clearLength;
@@ -224,7 +265,7 @@ public sealed class SecureTransport : IDisposable
                 receiver.Decrypt(nonce, body, clear.AsSpan(clearLength, 16), body, nonce);
             }
             DemandActive();
-            SealIfFinal(receiveSequence, received);
+            SealIfFinal(FramesDecrypted, BytesDecrypted);
             if (Volatile.Read(ref exhausted) != 0) Retire("Expired");
             var result = RpcEncoding.Decode<T>(clear, clearLength, BinaryPayloads, borrowResponse);
             if (result is RpcRequest { OwnsFrame: true } or RpcResponse { ReceivedPayload.Array: not null } or RelayRecord)
@@ -304,6 +345,7 @@ public sealed class SecureTransport : IDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         timer.Dispose();
+        if (Interlocked.Exchange(ref vpnRoot, null) is { } root) CryptographicOperations.ZeroMemory(root);
         _ = retirement.CancelAsync();
         lock (sender) sender.Dispose();
         lock (receiver) receiver.Dispose();

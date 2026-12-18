@@ -1,15 +1,17 @@
 using System.Buffers.Binary;
+using System.Net;
 using System.Threading.Channels;
 using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-// The router has no host socket, physical interface or default route. Its only
-// forwarding targets are authenticated, leased peers on the same export.
+// The router only forwards between authenticated, leased peers on the same
+// export. It never opens a host socket to a destination from an inner packet.
 internal sealed class VpnRouter(StateStore store, AuditLog audit)
 {
     private readonly Lock gate = new();
     private readonly Dictionary<Guid, Network> networks = [];
+    private readonly VpnDatagramHub datagrams = new();
 
     private sealed class Network(VpnSubnet subnet)
     {
@@ -63,6 +65,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
     {
         internal readonly Guid Id = id;
         internal bool AcceptEcho { get; init; }
+        internal VpnDatagramHub.Registration? Games;
         internal readonly Network Network = network;
         internal readonly Lease Lease = lease;
         internal readonly SecureTransport Transport = transport;
@@ -111,6 +114,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
         {
             Handle = id, VpnVersion = VpnDhcp.Version, RequestId = discover ? 1 : 2,
             AcceptVpnEcho = discover && request.AcceptVpnEcho,
+            AcceptVpnDatagrams = discover && request.AcceptVpnDatagrams,
             Operation = discover ? "OpenVpn" : "RequestVpnLease"
         };
         if (id == Guid.Empty || metadata != expected || request.DataCount != 300 || request.Data is null)
@@ -121,7 +125,8 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
         return xid;
     }
 
-    internal async Task ServeAsync(SecureTransport transport, RpcRequest first, Device device, CancellationToken token)
+    internal async Task ServeAsync(SecureTransport transport, RpcRequest first, Device device, CancellationToken token,
+        IPEndPoint local, IPAddress remoteAddress)
     {
         var id = first.Handle;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -139,6 +144,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
             Task ReplyAsync(byte type) => transport.SendAsync(new RpcResponse
             {
                 RequestId = sequence, VpnVersion = VpnDhcp.Version,
+                VpnDatagramId = type == VpnDhcp.Ack ? peer?.Games?.Id ?? Guid.Empty : Guid.Empty,
                 Data = VpnDhcp.Message(type, xid, device.PublicIdentity, subnet, lease.Address)
             }, setup.Token);
             await ReplyAsync(VpnDhcp.Offer);
@@ -158,6 +164,8 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
                 peer = lease.Active = new(id, network, lease, transport, lifetime) { AcceptEcho = first.AcceptVpnEcho };
                 lease.Expires = Environment.TickCount64 + VpnDhcp.LeaseSeconds * 1000L;
             }
+            if (first.AcceptVpnDatagrams)
+                peer.Games = datagrams.Register(local, remoteAddress, transport, id, bytes => ReceiveGame(peer, bytes));
             await ReplyAsync(VpnDhcp.Ack);
             joined = true;
             audit.WriteFrequent(device, "VpnJoin", id.ToString(), detail: $"{grant.Name} · {VpnSubnet.Format(lease.Address)}");
@@ -186,6 +194,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
         {
             if (peer is not null)
             {
+                peer.Games?.Dispose();
                 lock (gate)
                 {
                     if (peer.Lease.Active == peer) peer.Lease.Active = null;
@@ -273,7 +282,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
         {
             if (item.Revision != store.Revision) continue;
             await peer.Transport.SendAsync(new RelayFrame(item.Data), peer.Stop.Token);
-            peer.Sent += item.Data.Length;
+            Interlocked.Add(ref peer.Sent, item.Data.Length);
         }
     }
 
@@ -285,31 +294,35 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
             if (frame.End)
             {
                 lock (gate)
-                    if (peer.Lease.Active == peer) peer.Network.Release(peer.Lease);
+                    if (peer.Lease.Active == peer)
+                    {
+                        peer.Lease.Active = null;
+                        peer.Network.Release(peer.Lease);
+                    }
                 return;
             }
-            peer.Received += frame.Data.Length;
+            Interlocked.Add(ref peer.Received, frame.Data.Length);
             var subnet = peer.Network.Subnet;
             var echo = frame.Data.Length > 9 && frame.Data[9] == 1;
             if (echo)
             {
                 if (!VpnPacket.TryEcho(frame.Data, out var source, out var destination) || source != peer.Lease.Address)
                     throw new InvalidDataException("Invalid ICMP echo packet or source address.");
-                if (!peer.AcceptEcho) { peer.Dropped++; continue; }
+                if (!peer.AcceptEcho) { Interlocked.Increment(ref peer.Dropped); continue; }
                 var now = Environment.TickCount64;
                 if (now >= peer.NextEcho)
                 {
                     peer.NextEcho = now + 1000;
                     peer.EchoCredit = 64;
                 }
-                if (peer.EchoCredit-- <= 0) { peer.Dropped++; continue; }
+                if (peer.EchoCredit-- <= 0) { Interlocked.Increment(ref peer.Dropped); continue; }
                 if (destination != subnet.Gateway)
                 {
                     lock (gate)
-                        if (!ForwardEcho(peer, destination, frame.Data)) peer.Dropped++;
+                        if (!ForwardEcho(peer, destination, frame.Data)) Interlocked.Increment(ref peer.Dropped);
                     continue;
                 }
-                if (frame.Data[20] != 8) { peer.Dropped++; continue; }
+                if (frame.Data[20] != 8) { Interlocked.Increment(ref peer.Dropped); continue; }
             }
             else
             {
@@ -317,11 +330,10 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
                     throw new InvalidDataException("Invalid VPN datagram or source address.");
                 if (packet.Destination != subnet.Gateway)
                 {
-                    lock (gate)
-                        if (!Route(peer, packet, frame.Data)) peer.Dropped++;
+                    Forward(peer, packet, frame.Data, frame.Data);
                     continue;
                 }
-                if (packet.Udp || packet.DestinationPort != 80) { peer.Dropped++; continue; }
+                if (packet.Udp || packet.DestinationPort != 80) { Interlocked.Increment(ref peer.Dropped); continue; }
             }
 
             var revision = store.Revision;
@@ -359,16 +371,58 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
             to.Outgoing.Writer.TryWrite(new(bytes, revision));
     }
 
-    private bool Route(Peer from, VpnPacket packet, byte[] bytes)
+    private void ReceiveGame(Peer from, ReadOnlySpan<byte> bytes)
+    {
+        Interlocked.Add(ref from.Received, bytes.Length);
+        if (!VpnGamePath.Eligible(bytes, from.Network.Subnet) ||
+            !VpnPacket.TryParse(bytes, out var packet) || packet.Source != from.Lease.Address)
+        {
+            Interlocked.Increment(ref from.Dropped);
+            return;
+        }
+        Forward(from, packet, bytes);
+    }
+
+    // A UDP span is borrowed from the listener until this call returns.
+    // Only copy it if the packet must outlive this call in a TCP queue.
+    private void Forward(Peer from, VpnPacket packet, ReadOnlySpan<byte> bytes, byte[]? owned = null)
     {
         var revision = store.Revision;
+        Peer? direct = null;
+        lock (gate)
+        {
+            if (!Route(from, packet, bytes, owned, revision, ref direct))
+            {
+                Interlocked.Increment(ref from.Dropped);
+                return;
+            }
+        }
+        if (direct == null) return;
+        // The fast path skips the TCP queue. Never perform socket I/O while
+        // holding the routing lock, and never transfer a packet to a new lease.
+        if (store.Revision != revision || direct.Stop.IsCancellationRequested || from.Stop.IsCancellationRequested) return;
+        try
+        {
+            if (direct.Games!.Path.TrySend(bytes))
+            {
+                Interlocked.Add(ref direct.Sent, bytes.Length);
+                return;
+            }
+        }
+        catch (SessionExpiredException) { return; }
+        if (store.Revision != revision || !direct.Outgoing.Writer.TryWrite(new(owned ?? bytes.ToArray(), revision)))
+            Interlocked.Increment(ref from.Dropped);
+    }
+
+    private bool Route(Peer from, VpnPacket packet, ReadOnlySpan<byte> bytes, byte[]? owned, long revision, ref Peer? direct)
+    {
         var source = Current(from, revision);
         if (source is null) return false;
         var network = from.Network;
         var broadcast = network.Subnet.IsBroadcast(packet.Destination);
         var now = Environment.TickCount64;
         if (!broadcast)
-            return network.Addresses.TryGetValue(packet.Destination, out var lease) && Deliver(lease);
+            return network.Addresses.TryGetValue(packet.Destination, out var lease) && Deliver(lease, bytes, ref direct);
         if (!packet.Udp || !source.Allows(packet.SourcePort, packet.DestinationPort, packet.Udp, true)) return false;
         // Bound broadcast amplification independently of unicast traffic.
         if (now >= from.NextBroadcast)
@@ -378,10 +432,10 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
         }
         if (from.BroadcastCredit-- <= 0) return false;
         var delivered = false;
-        foreach (var target in network.Addresses.Values) delivered |= Deliver(target);
+        foreach (var target in network.Addresses.Values) delivered |= Deliver(target, bytes, ref direct);
         return delivered;
 
-        bool Deliver(Lease target)
+        bool Deliver(Lease target, ReadOnlySpan<byte> data, ref Peer? fast)
         {
             if (target == from.Lease || target.Active is not { } to || Current(to, revision) is not { } destination)
                 return false;
@@ -396,7 +450,10 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
                     !source.Allows(dst, src, packet.Udp, reply.Broadcast) ||
                     !destination.Allows(dst, src, packet.Udp, reply.Broadcast)) return false;
             }
-            if (store.Revision != revision || !to.Outgoing.Writer.TryWrite(new(bytes, revision))) return false;
+            if (store.Revision != revision) return false;
+            if (!broadcast && packet.Udp && data.Length <= VpnDatagramCipher.Maximum && to.Games?.Path.Active == true)
+                fast = to;
+            else if (!to.Outgoing.Writer.TryWrite(new(owned ?? data.ToArray(), revision))) return false;
             if (forward)
             {
                 var replies = target.Replies;

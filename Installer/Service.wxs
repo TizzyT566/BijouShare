@@ -61,7 +61,7 @@
                         Key="SYSTEM\CurrentControlSet\Services\Dokan2" Name="Start" Type="raw" />
       </Property>
       <Launch Condition="REMOVE~=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE OR (DOKAN_RUNTIME AND DOKAN_DRIVER AND DOKAN_DRIVER_TYPE=&quot;#2&quot; AND (DOKAN_DRIVER_START=&quot;#0&quot; OR DOKAN_DRIVER_START=&quot;#1&quot; OR DOKAN_DRIVER_START=&quot;#2&quot; OR DOKAN_DRIVER_START=&quot;#3&quot;))"
-              Message="Install Dokany 2.3 or newer in the 2.x series, including the x64 driver and runtime, before installing BijouShare Client. The Dokany project is at https://github.com/dokan-dev/dokany." />
+              Message="The Dokan 2.3 or later 2.x driver and runtime are required. Run the full BijouShare Client Setup executable to install the bundled x64 prerequisite." />
     <?endif?>
 
     <StandardDirectory Id="ProgramFiles64Folder">

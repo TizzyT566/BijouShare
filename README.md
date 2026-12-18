@@ -43,6 +43,8 @@ The BijouShare **2.0.14** consoles are shown below with sample devices and share
 3. In the client console, open **VPNs**. Use **Connect a server** if needed, then select **Join**. The installed client service creates the adapter immediately without a confirmation dialog or Windows elevation prompt. No drive is required. Each VPN gets its own [Wintun](https://www.wintun.net/) adapter and server-assigned IP. Connect to the host’s displayed VPN IP in the game. Windows Firewall must allow that application on the host.
 4. The installed client remembers successful joins for your Windows account. After sign-in, a reboot or a client update it checks your access again and recreates each approved adapter. You can close the browser. Choose **Leave** to remove the adapter and stop automatic joins, even while the server is offline. Other VPNs stay connected.
 
+**Low-latency gaming.** With both endpoints on 2.10.0 or later, look for **Encrypted UDP active** beside each player's VPN in the client console. To make this available, allow UDP from your players on the server’s BijouShare listening port (default **7443**) alongside the required TCP port. If using port forwarding, map both protocols to the same server port. The installer leaves firewall settings alone. **Encrypted TCP** means the VPN is using its regular tunnel. Players can still join and play.
+
 **One-click Join.** Each visible Join button gets a single-use token for that VPN and subnet. Scrolling the button out of view, leaving the VPN page or hiding the tab invalidates the token. Returning creates a new one. If the browser stops responding, the page expires after 15 seconds without a heartbeat. Closing the page leaves any VPN you already joined connected.
 
 **Server overview.** Expand a VPN under **Overview → VPN status** to see its subnet, router, broadcast address, available DHCP addresses and connected devices. Each session shows the full fingerprint, IP address, connected duration, traffic in each direction and dropped packets.
@@ -113,13 +115,13 @@ An **OK** print entry in server **Activity** means the Windows spooler accepted 
 - **Set activity retention.** Under **Settings > Activity retention**, choose a number of calendar months or days. The default is one calendar month. The server keeps daily JSONL files under `%ProgramData%\BijouShare\Server\audit` by default. It removes complete UTC days older than the cutoff at startup, daily and when you save a shorter period. Archive any older logs you need before upgrading or shortening retention. Cumulative transfer totals are independent of this setting.
 - **Monitor file transfers.** Open **Transfers** on the client for activity across this Windows user’s drives. The server **Overview** shows all devices combined, then each enrolled device. Each graph plots one minute of read, write, and combined speeds in one-second intervals. The separate byte counters persist across restarts. Reads measure file data sent to a client and writes measure file data received from it. Folder listings, protocol overhead, and reads served entirely from a local cache are excluded.
 - **Change listening ports at runtime.** Administrators can change the file-service port and, on a directly managed web endpoint, the console port. The browser waits for the new web address and then redirects. Existing file connections can finish on the old file port.
-- **Install interactively or unattended.** Separate x64 installers register each role as an automatic Windows service. They support silent setup, unattended setup with progress, repair, and uninstall. The client installer checks for the Dokan runtime and driver.
+- **Install interactively or unattended.** Separate x64 installers register each role as an automatic Windows service. They support silent setup, unattended setup with progress, repair, and uninstall. Client Setup installs the bundled Dokan driver and runtime offline when needed.
 - **Check connectivity from the command line.** The client’s `--probe` command reports enrollment status and lists authorized shares without mounting a drive.
 
 ## Prerequisites
 
 - **Windows.** The x64 installers require administrator privileges. Both computers need a Windows build with native support for ML-KEM-768 and SHA3-256. [Microsoft's Windows cryptography support](https://learn.microsoft.com/windows/win32/seccng/cng-algorithm-identifiers)
-- **Dokan on each client.** Before installing BijouShare Client, install the 64-bit Dokan runtime and matching driver, version **2.3 or later in the 2.x series**. Dokan provides the virtual drive that File Explorer opens. A server-only installation uses the Windows filesystem directly. [Download Dokan](https://github.com/dokan-dev/dokany/releases)
+- **Dokan on each client.** The x64 client installer includes the official [Dokan 2.3.1.1000 release](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000). Setup installs the driver and runtime automatically, retaining a compatible 2.x installation from 2.3 onward. No separate download is needed on x64 Windows. Server-only installations do not require Dokan.
 - **LAN access.** Clients must be able to reach the server's LAN hostname or IP address on TCP **7443** by default. Allow inbound traffic on that port from your LAN in the server's firewall.
 
 ## Technical overview
@@ -140,7 +142,7 @@ flowchart LR
     S -->|Print permission| Q["Server printer and driver"]
 ```
 
-**Version 2.9.1** reduces temporary allocations during file reads and UDP forwarding. The server dashboard skips idle graph data, and the client shows a saved listener as waiting until it can forward traffic. The update keeps the 2.9.0 wire format and saved settings.
+**Version 2.11.1** includes Dokan in the offline x64 client installer. Signed client updates delivered by connected servers leave the installed driver alone.
 
 **Use 2.9.0 or later on both endpoints for live stream recovery.** Earlier versions can still connect, but both ends must negotiate relay resumption to keep streams open during key rotation. Saved VPN joins from 2.8.3 and 2.8.4 carry over. When upgrading from an earlier version, join each VPN once to save it for future restarts and updates. The existing v7 file and network protocol remains compatible. Back up server state before upgrading. Servers with VPNs or VPN rules use schema 11, which earlier releases cannot load. Upgrading from 2.8.0 clears the old VPN port rules and keeps the shares. VPNs covered by a previous deny are switched off for review. Recreate the desired VPN rules in Groups before re-enabling those shares. Printer discovery requires support for the new raster protocol. There is no legacy print fallback. Existing device keys, server fingerprints, links and enrollments stay valid. Plan for a server restart and reopen active files after upgrading.
 
@@ -158,7 +160,7 @@ Both handshake and manual enrollment limits count the observed IPv4 address or I
 
 **Network service transport.** Each local TCP connection or UDP peer gets a dedicated authenticated connection to the same BijouShare server port. The client selects a share by ID. The server looks up the configured destination, checks the device’s permissions, and opens a socket to that endpoint. UDP datagrams keep their message boundaries across the encrypted TCP connection. Encryption between the server and the destination depends on the service’s own protocol. Removing access closes the affected connections. During key changes or brief outages, the client has nine seconds to reauthenticate and resume. The server holds the original target socket for up to twelve seconds while detached. A long outage, server restart, expired ticket or closed target requires the application to reconnect. Profiles with zero drives can connect using **Network services → Connect a server**.
 
-**VPN transport.** One encrypted v7 connection per joined VPN carries DHCP and IP packets over the configured BijouShare TCP port. The server assigns private addresses in memory, decrypts and filters each packet, then encrypts it for authorized recipients. No physical DHCP listener or router configuration is required. Connections count toward the server’s established connection limit. The client keeps its adapter through brief network outages and cryptographic renewals if it receives the same lease. Packet loss is possible during handover.
+**VPN transport.** Each joined VPN uses an authenticated v7 TCP connection for DHCP, router services, broadcasts, pings and regular traffic. Eligible unicast UDP packets up to 1,280 bytes including the inner IP header can travel independently over encrypted UDP, so a lost game update need not delay the next one. The server decrypts each packet, applies the same lease and port rules, and re-encrypts it for the recipient. Each client proves UDP reachability separately. If those checks lapse for 1.25 seconds, new traffic falls back to encrypted TCP while checks continue. Packets in flight can be lost. The adapter stays up across brief outages and key renewals when the lease stays the same.
 
 **Browsing media folders on a slow connection.** Directory listings contain names, sizes, attributes, and timestamps. Explorer may then read parts of photos or videos to generate thumbnails or preview a selected file. On the client, open **File Explorer → … → Options → View**, select **Always show icons, never thumbnails**, and click **Apply**. This affects Explorer for that Windows user across all drives. Turn off the **Preview pane** under **View → Show** (or press **Alt+P** if it is open). For video or music folders, use **Details** view with basic columns such as **Name**, **Size**, and **Date modified**. Media-specific columns such as **Length** can trigger additional file reads. BijouShare presents its mounts as fixed drives, so a Windows policy scoped only to network folders may miss them. [Windows thumbnail policies](https://learn.microsoft.com/windows/client-management/mdm/policy-csp-admx-thumbnails)
 
@@ -170,17 +172,33 @@ This option requires a Windows administrator account with UAC's paired normal an
 
 **Launching from Explorer.** With elevated access enabled, right-click a shared executable and choose **Run as administrator**, or open it normally if the app requests elevation itself. On a local NTFS profile, BijouShare registers the volume at a private folder so Windows can resolve the executable during the UAC prompt. The drive letter stays in your sign-in session and its approved elevated session. If the client reports that your profile cannot support Explorer elevation, launch the executable from an already elevated terminal in its own folder.
 
+## Automatic client updates
+
+Install 2.11.0 or later manually once on the client and server. **Device settings → Automatic client updates** is on by default. The setting applies to every Windows user on the PC and requires administrator approval to change. Automatic updating requires the installed Windows service and ML-DSA support.
+
+When a connected server offers a newer version, the client downloads the matching x64 client package over its authenticated BijouShare connection. The server installer already includes it. No additional share, port, update URL or Internet download is needed. With multiple servers the client prefers the newest trusted release. Older servers cannot trigger a downgrade.
+
+The service verifies the release signature and package digest before staging and again before installation. The update applies at the next Windows restart. Restarting just the service, signing out or waking from sleep leaves it queued. **Install now** requests an earlier upgrade with administrator approval and disconnects active sessions on this PC. Save open files first. Turning updates off pauses downloads and prevents installation of a pending update. A package signed by a different publisher requires a manual installation.
+
 ## Setup
 
-1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-2.9.1-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Administrator** as the Windows service account. For Administrator, enter the password for the local Windows account shown. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
+1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-2.11.1-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Administrator** as the Windows service account. For Administrator, enter the password for the local Windows account shown. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
 2. **Publish a share.** Choose **Shares → Add share**, name the share, and enter its local path. Give the server's Windows account (by default, **LOCAL SERVICE**) the NTFS access it needs there. Under **Groups**, add a group and set its permissions for that share. [Changing the server service account](#changing-the-server-service-account)
 3. **Invite the client.** On **Overview**, enter a LAN hostname or IP address the client can reach. Under **Invites → Create invite**, select the group and set the use limit and expiration. Send the complete invite link through a trusted channel. It contains the server fingerprint and a code that approves the device.
-4. **Install the client.** After installing Dokan, run `BijouShare.Client-2.9.1-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
+4. **Install the client.** Run `BijouShare.Client-2.11.1-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
 5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and browse to the server folder and share.
 
 For manual approval, open **Settings → Device enrollment**, turn off **Invite only**, and save. In step 3, send the connection link from **Overview → Connect a client → Copy link**. After the client connects, open **Devices**, choose its groups, and approve it. Turning **Invite only** back on pauses manual approval, including requests already waiting. Upgrades preserve your existing enrollment setting.
 
 To change ports, open **Settings → Listening ports** on the server. The file service defaults to TCP **7443** and the local web UI to **5080**. After a web UI port change, the console reopens on the new port and the tray icon uses that address. Keep the web port private. Remote and proxied management are unsupported.
+
+### Dokan installation and maintenance
+
+Use the full client setup executable for new installations and repairs. The same prerequisite checks apply to interactive setup, `/quiet` and `/passive`. Setup verifies the embedded x64 package and runs it silently before installing the client. It never forces a restart. A return code of `3010` means a Windows restart is needed. If Dokan could not become available before restarting, run Client Setup again afterward.
+
+If an older installation prevents setup, check other applications that use Dokan before repairing or updating the driver. Removing BijouShare Client leaves Dokan installed. On Windows on Arm, the x64 setup cannot install a native Arm64 driver.
+
+The client uses the dynamically linked Dokan library under the GNU LGPL v3 or later. The matching source, copyright notices, GPL and LGPL texts, and MIT licenses are in `%ProgramFiles%\BijouShare\Client\ThirdParty\Dokan`. The [Dokan source archive](https://github.com/dokan-dev/dokany/archive/refs/tags/v2.3.1.1000.zip) is also available upstream.
 
 ### Who can open the server console
 
@@ -197,7 +215,7 @@ For unattended installation, run either installer from an elevated terminal with
 To switch an **already installed** server to the built-in local Windows Administrator account, finish any active transfers and run this from the folder containing Server Setup:
 
 ```powershell
-.\BijouShare.Server-2.9.1-win-x64-Setup.exe /serviceaccount
+.\BijouShare.Server-2.11.1-win-x64-Setup.exe /serviceaccount
 ```
 
 Approve elevation and enter the displayed account’s Windows password. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The built-in Administrator must be enabled and have a password. Setup recognizes a renamed account by its Windows identity. The web console has its own administrator login.
@@ -213,12 +231,16 @@ If a device can browse a share but cannot create a folder, check **Activity** in
 
 ## Build from source
 
-From the repository root on x64 Windows, run the following in 64-bit PowerShell 7.4 or later. The build needs the .NET 10 SDK, the Windows .NET Framework 4.x compiler, and SHA3-256 support for installer checksums.
+From the repository root on x64 Windows, run the following in 64-bit PowerShell 7.6 or later. The build needs the .NET 10 SDK, the Windows .NET Framework 4.x compiler, and Windows support for SHA3-256 and ML-DSA-65.
 
 ```powershell
 .\Installer\Build.ps1
 ```
 
+The first build downloads the official Dokan x64 MSI, matching source archive and license files into the ignored build cache. The build verifies their SHA-256 hashes and checks the MSI signature. Only the standalone client setup contains the driver installer.
+
 The client setup bundles the official signed Wintun 0.14.1 x64 DLL and its license. The build downloads the [official package](https://www.wintun.net/) on first use and verifies both archive and DLL SHA-256 values. To join a VPN, install the client and open the console from its tray icon. Only a worker started by the installed Windows service can request a Wintun adapter. A standalone build can run the VPN self-tests.
 
 The script restores its dependencies, including WiX 5.0.2 and its Util extension, so the first build needs access to NuGet. It publishes the client and server, builds both setup executables, and verifies the files inside each package. The installers and checksums are written to `artifacts\bijoushare\installers\`.
+
+**Keep the release signing profile.** On first build the script creates an ML-DSA-65 signing key protected with Windows DPAPI for the current account in `%LOCALAPPDATA%\BijouShare\ReleaseSigning\client-v1.dpapi`. Protect and back up the Windows profile including its DPAPI keys. Use the same build account and key for future releases and check the printed public-key fingerprint. A missing key creates a new publisher. Existing installations will reject those updates until manually reinstalled from a trusted package. Never distribute the private key. Only the public key goes into the packages. This signature is separate from Windows Authenticode.

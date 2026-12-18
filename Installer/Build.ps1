@@ -1,4 +1,4 @@
-#requires -Version 7.4
+#requires -Version 7.6
 [CmdletBinding()]
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\bijoushare\installers'))
 
@@ -28,15 +28,30 @@ if (-not (Test-Path -LiteralPath $util)) {
     try { & $wix extension add "WixToolset.Util.wixext/$wixVersion" } finally { Pop-Location }
 }
 
-foreach ($role in 'Server','Client') {
+. (Join-Path $PSScriptRoot 'ClientRelease.ps1')
+$signer = Open-ReleaseSigner
+try { $publicKey = $signer.ExportMLDsaPublicKey() }
+finally { $signer.Dispose() }
+Write-Host ('Client update key SHA3-256 ' + [Convert]::ToHexString([Security.Cryptography.SHA3_256]::HashData($publicKey)))
+foreach ($role in 'Client','Server') {
     $name = "BijouShare.$role"
     $payload = Join-Path $payloads $role
     $project = Join-Path $root $name "$name.csproj"
     & dotnet publish $project -c Release -r win-x64 --self-contained true --artifacts-path (Join-Path $run 'dotnet') -o $payload
-    if ($role -eq 'Client') { & (Join-Path $PSScriptRoot 'Get-Wintun.ps1') -Destination $payload }
+    [IO.File]::WriteAllBytes((Join-Path $payload 'ClientUpdate.pub'), $publicKey)
+    if ($role -eq 'Client') {
+        & (Join-Path $PSScriptRoot 'Get-Wintun.ps1') -Destination $payload
+        $dokan = & (Join-Path $PSScriptRoot 'Get-Dokan.ps1') -Destination $payload
+    }
     $assembly = Get-Item -LiteralPath (Join-Path $payload "$name.dll")
     if ($assembly.VersionInfo.ProductVersion.Split('+')[0] -cne $version) { throw "$name is out of sync with version $version." }
     if ($role -eq 'Server') {
+        $clientPackage = Join-Path $payload 'ClientUpdate.msi'
+        Copy-Item -LiteralPath (Join-Path $run 'BijouShare.Client.msi') -Destination $clientPackage
+        $signer = Open-ReleaseSigner
+        try { $signed = New-ClientReleaseManifest $clientPackage $version $signer }
+        finally { $signer.Dispose() }
+        [IO.File]::WriteAllBytes((Join-Path $payload 'ClientUpdate.sig'), $signed)
         # Build from the same project against the staged service, using the runtime already in its payload.
         $trayOutput = Join-Path $run 'tray'
         & dotnet build $project -c Release -r win-x64 --self-contained true --artifacts-path (Join-Path $run 'tray-dotnet') `
@@ -65,6 +80,10 @@ using System.Reflection;
     $icon = Join-Path $root 'Shared\Icons' "$name.ico"
     $launcherSources = @($info, (Join-Path $PSScriptRoot 'Setup.cs'))
     $launcherReferences = @('/reference:System.Windows.Forms.dll')
+    if ($role -eq 'Client') {
+        Add-Content -LiteralPath $info -Value ('namespace BijouShare.Installer { internal static class DokanPackage { internal const string Sha256 = "' + $dokan.Hash + '"; } }')
+        $launcherReferences += "/resource:$($dokan.Path),BijouShare.Dokan.x64.msi"
+    }
     if ($role -eq 'Server') {
         $launcherSources += Join-Path $PSScriptRoot 'ExplorerDesktop.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerTrayRegistration.cs'

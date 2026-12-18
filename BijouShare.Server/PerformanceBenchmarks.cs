@@ -270,6 +270,10 @@ public static class PerformanceBenchmarks
                 })));
                 await Measure("relay-tcp-128MiB", 128L << 20, 2048, () =>
                     RelayAsync(store, options, device, privateKey, identityKem, timeout.Token));
+                await VpnRouterSelfTests.GameTrafficAsync(options, store, server, (pass, label) =>
+                {
+                    if (!pass) throw new InvalidOperationException(label);
+                }, results, timeout.Token);
                 await RenewalAsync(store, options, device, privateKey, identityKem, clock, results, timeout.Token);
                 options.Crypto = new() { MaxBytes = 16 << 20 };
                 await Measure("continuous-read-256MiB-16MiB-budget", 4L * totalBytes, 256, () =>

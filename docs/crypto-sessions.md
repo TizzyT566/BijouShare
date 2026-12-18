@@ -18,7 +18,7 @@ Invariants throughout: no unauthenticated revocation, no downgrade, no old-key g
 
 ## Protocol and ownership (phases 3–6)
 
-**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.9.1 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
+**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.11.1 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
 
 ### Authenticated negotiation
 
@@ -52,11 +52,17 @@ Set Server.Crypto in the server's appsettings.json or use environment variables 
 
 The client's age budget starts before sending the hello. The server separately enforces its clock and clamps attachments to the generation deadline. An idle timer closes sockets. Admission checks elapsed time even if timer dispatch is late. Byte and frame renewal starts at 80% or earlier to leave space for a maximum frame and 16 RPCs respectively. Under high concurrency or tight budgets the hard stop can still win. A usage-triggered handshake before the age window replaces the file transport through lease takeover without retiring unrelated connections. Generation replacement fences every member. Renewal failure never adds grace.
 
-The 96-bit GCM nonce consists of the directional prefix and a big-endian 64-bit sequence starting at zero. It is also 12 bytes of associated data. Each record has a 128-bit tag and is bounded by 2 MiB including that tag. Length checks use subtraction before invoking AES. No key can approach counter wrap. Reaching the exact ceiling seals admission even if the final write blocks. The final authenticated record can finish, but the server cannot start a new application operation once sealed. One failed tag retires the transport.
+For TCP records the 96-bit GCM nonce consists of the directional prefix and a big-endian 64-bit sequence starting at zero. It is also 12 bytes of associated data. Each record has a 128-bit tag and is bounded by 2 MiB including that tag. Length checks use subtraction before invoking AES. No key can approach counter wrap. Reaching the exact ceiling seals admission even if the final write blocks. The final authenticated record can finish, but the server cannot start a new application operation once sealed. One failed tag retires the transport.
 
-At most 2^26 plaintext blocks plus at most 2^20 partial-block rounding costs, 2^20 AAD blocks and 2^20 length blocks give an upper bound of 70,254,592 GHASH blocks per directional key. These are conservative engineering ceilings, not a formal security bound. Aggregate risk accumulates across keys, records and failed attempts. See [NIST SP 800-38D, sections 5 and 8 and Appendix B](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf) for GCM inputs, IV uniqueness and authentication considerations.
+At most 2^26 plaintext blocks plus at most 2^20 partial-block rounding costs, 2^20 AAD blocks and 2^20 length blocks give an upper bound of 70,254,592 GHASH blocks per directional TCP key. These are conservative engineering ceilings, not a formal security bound. Aggregate risk accumulates across keys, records and failed attempts. See [NIST SP 800-38D, sections 5 and 8 and Appendix B](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf) for GCM inputs, IV uniqueness and authentication considerations.
 
-Authenticated administrators can GET /api/crypto-sessions to see public device identity, generation, remaining milliseconds and current file, relay or printer transports, with 16 hex digits of the session fingerprint, age, directional counters and renewal status. Activity records generation creation, attachment, replacement with a renewal success detail, expiration, revocation, disconnects and failed authenticated replacement attempts. Earlier failures use rate-limited authentication auditing. Routine events use the bounded audit writer.
+Authenticated administrators can GET /api/crypto-sessions to see public device identity, generation, remaining milliseconds and current file, relay, VPN or printer transports, with 16 hex digits of the session fingerprint, age, directional counters and renewal status. Activity records generation creation, attachment, replacement with a renewal success detail, expiration, revocation, disconnects and failed authenticated replacement attempts. Earlier failures use rate-limited authentication auditing. Routine events use the bounded audit writer.
+
+### Optional VPN datagrams
+
+Starting with 2.10.0, an authenticated VPN attachment can negotiate [encrypted UDP for unicast game packets](client-protocol.md#optional-vpn-game-datagrams). Separate directional AES-256-GCM keys bind the hybrid handshake to the VPN share and a fresh route ID. Each direction uses an independent counter, a 24-byte authenticated header and a 128-packet replay window. The server checks the source address, validates return reachability and applies the same lease and access rules on both paths.
+
+Each encrypted or authenticated datagram consumes the parent connection's byte and frame allowance, including reachability probes. A failed verification never advances the window or counts as delivered traffic. The receiver stops verifying that UDP key after 32 failed tags. The TCP connection remains available. UDP keys and route IDs expire with the parent transport, and reattachment negotiates a new path. The server can read the inner packets while routing them.
 
 ### Continuity limits and threat model
 
@@ -106,6 +112,17 @@ The renewal test advanced the isolated server's monotonic clock to each threshol
 | 90% | 28.14 ms | 28.80 ms |
 
 70% leaves 18 seconds for draining, jitter and retries with a 60-second lifetime. The later threshold leaves only six seconds with little measured difference in handshake latency. The bound admission microbenchmark used a million checks per run and measured 59–139 ns per check across the three threshold medians. An uncontended registry lookup plus attachment proposal took 197–261 ns. These microbenchmarks include runtime warmup variation. A separate 256 MiB transfer read a 64 MiB fixture four times, compared every byte, and kept one open handle across 20 authenticated transports with a 16 MiB directional limit. Median throughput was 177.43 MiB/s.
+
+### 2.10.0 VPN game latency
+
+The server's `--benchmark` runs two authenticated VPN members through the real router on Windows loopback. Each round trip sends a 128-byte IPv4 game packet and a 128-byte reply. The same sessions run TCP first, then UDP after return-path confirmation. Each row gives the median of three runs of 1,000 timed round trips after warmup.
+
+| Transport | Median | 95th percentile | 99th percentile |
+| --- | ---: | ---: | ---: |
+| Encrypted TCP | 0.359 ms | 0.546 ms | 0.647 ms |
+| Encrypted UDP | 0.364 ms | 0.540 ms | 0.610 ms |
+
+The median difference was smaller than run-to-run variation. UDP permits delivery of newer updates while an older packet is missing. This test excludes Wintun, WAN transit and induced packet loss. It measures the encrypted router path on one machine and cannot predict in-game ping.
 
 ### 2.9.1 file transfer checks
 

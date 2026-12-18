@@ -10,7 +10,12 @@ namespace BijouShare.Client;
 internal sealed class VpnAdapter : IAsyncDisposable
 {
     private readonly PipeStream pipe;
-    private Task<byte[]>? pendingRead;
+    private readonly VpnBroker.PacketReader reader = new();
+    private readonly SemaphoreSlim writer = new(1, 1);
+    private readonly byte[] frame = new byte[VpnPacket.Mtu + 2];
+    // Only the writer touches this timer. A timed-out pipe is never reused.
+    private readonly CancellationTokenSource writeTimeout = new();
+    private Task<ArraySegment<byte>>? pendingRead;
     private readonly CancellationTokenSource lifetime = new();
 
     private VpnAdapter(PipeStream pipe) => this.pipe = pipe;
@@ -34,33 +39,43 @@ internal sealed class VpnAdapter : IAsyncDisposable
 
     // A transport renewal may cancel the reader between a packet header and its
     // payload. Keep the pipe read alive until the next reader or adapter disposal.
-    internal async Task<byte[]> ReadAsync(CancellationToken token)
+    internal async ValueTask<ArraySegment<byte>> ReadAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        pendingRead ??= VpnBroker.ReadPacketAsync(pipe, lifetime.Token);
+        pendingRead ??= reader.ReadAsync(pipe, lifetime.Token).AsTask();
         var packet = await pendingRead.WaitAsync(token);
         pendingRead = null;
         return packet;
     }
 
-    internal async Task WriteAsync(byte[] packet, CancellationToken token)
+    internal async ValueTask WriteAsync(ReadOnlyMemory<byte> packet, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
+        await writer.WaitAsync(token);
         // Never resume a partial frame after renewal. A stalled pipe is fatal.
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        try { await VpnBroker.WritePacketAsync(pipe, packet, timeout.Token); }
+        try
+        {
+            if (packet.Length is < 28 or > VpnPacket.Mtu) throw new InvalidDataException("Invalid Wintun packet length.");
+            packet.CopyTo(frame.AsMemory(2));
+            writeTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            await VpnBroker.WritePacketAsync(pipe, frame, packet.Length, writeTimeout.Token);
+            writeTimeout.CancelAfter(Timeout.Infinite);
+        }
         catch
         {
             pipe.Dispose();
             throw;
         }
+        finally { writer.Release(); }
     }
 
     public ValueTask DisposeAsync()
     {
         lifetime.Cancel();
+        writeTimeout.Cancel();
         pipe.Dispose();
+        Array.Clear(frame);
+        writer.Dispose();
+        writeTimeout.Dispose();
         lifetime.Dispose();
         return ValueTask.CompletedTask;
     }

@@ -1,4 +1,4 @@
-#requires -Version 7.4
+#requires -Version 7.6
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
@@ -157,6 +157,11 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
     foreach ($media in Read-MsiTable $Database Media @('Cabinet')) { Expand-MsiCabinet $Database $media.Cabinet $Scratch }
     $published = Join-Path $PublishDirectory $Role
     if ($Role -eq 'Client') {
+        $notices = Join-Path $published 'ThirdParty\Dokan'
+        foreach ($leaf in 'Dokan-NOTICE.txt','DokanNet-MIT.txt','license.mit.txt','license.lgpl.txt','GPL-3.0.txt','dokany-2.3.1.1000.zip') {
+            Confirm-Check ((Get-Item -LiteralPath (Join-Path $notices $leaf)).Length -gt 0) "Dokan source or notice $leaf"
+        }
+        Confirm-Check ($files.Where({ $_.FileName -match '\.(msi|sys)$' }).Count -eq 0) 'The automatic client update contains no driver installer or driver'
         Confirm-Check ((Get-FileHash -LiteralPath (Join-Path $published 'wintun.dll')).Hash -eq
             'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE' -and
             (Test-Path -LiteralPath (Join-Path $published 'Wintun-LICENSE.txt') -PathType Leaf)) 'Pinned AMD64 Wintun and license'
@@ -231,8 +236,13 @@ try {
             $accountArgs[0] = [string[]]@('/serviceaccount',$switch,'/?')
             Confirm-Check ($assembly.EntryPoint.Invoke($null, $accountArgs) -eq 1639) "$role rejects unattended credential prompts"
         }
-        if ($role -eq 'Client') { [PackageInspection]::CheckDokanFlow($assembly) }
-        else { Confirm-Check ($null -eq $assembly.GetType('BijouShare.Installer.DokanPrerequisite')) 'Server bootstrapper has no client driver prerequisite' }
+        if ($role -eq 'Client') {
+            [PackageInspection]::CheckDokanFlow($assembly)
+            Write-Output 'Verified embedded Dokan x64 package, hash rejection, prerequisite detection, repair, restart and uninstall paths.'
+        } else {
+            Confirm-Check ($null -eq $assembly.GetType('BijouShare.Installer.DokanPrerequisite') -and
+                $assembly.GetManifestResourceNames() -notcontains 'BijouShare.Dokan.x64.msi') 'Server bootstrapper has no client driver prerequisite'
+        }
 
         $work = [IO.Directory]::CreateDirectory((Join-Path $scratch $role)).FullName
         $path = Join-Path $work 'package.msi'
@@ -247,6 +257,25 @@ try {
         finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) }
     }
     Confirm-Check ($metadata.Client.UpgradeCode -ne $metadata.Server.UpgradeCode -and $metadata.Client.ProductCode -ne $metadata.Server.ProductCode) 'Each role has an independent Windows Installer upgrade family'
+    $bundled = Join-Path $PublishDirectory 'Server/ClientUpdate.msi'
+    $clientKey = Join-Path $PublishDirectory 'Client/ClientUpdate.pub'
+    $serverKey = Join-Path $PublishDirectory 'Server/ClientUpdate.pub'
+    Confirm-Check ((Get-FileHash -LiteralPath $clientKey).Hash -eq (Get-FileHash -LiteralPath $serverKey).Hash) 'Both installations pin the release key'
+    Confirm-Check ((Get-FileHash -LiteralPath $bundled).Hash -eq (Get-FileHash -LiteralPath (Join-Path $scratch 'Client/package.msi')).Hash) 'Server ships the exact client MSI'
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $PublishDirectory 'Server/ClientUpdate.sig'))
+    Confirm-Check ($bytes.Length -eq 3359 -and [Text.Encoding]::ASCII.GetString($bytes, 0, 8) -ceq 'BSCU0001') 'Client release header'
+    $verifier = [Security.Cryptography.MLDsa]::ImportMLDsaPublicKey([Security.Cryptography.MLDsaAlgorithm]::MLDsa65, [IO.File]::ReadAllBytes($clientKey))
+    try {
+        Confirm-Check ($verifier.VerifyData([byte[]]$bytes[0..49], [byte[]]$bytes[50..3358], [byte[]]@())) 'Valid client release signature'
+    } finally { $verifier.Dispose() }
+    $parts = foreach ($i in 8,10,12) { [int]$bytes[$i] * 256 + $bytes[$i+1] }
+    Confirm-Check (($parts -join '.') -ceq $version) 'Signed client version matches the server'
+    $package = [IO.File]::OpenRead($bundled)
+    try {
+        Confirm-Check ([Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($bytes,14)) -eq $package.Length) 'Signed client package size'
+        Confirm-Check ([Convert]::ToHexString([byte[]]$bytes[18..49]) -ceq [Convert]::ToHexString([Security.Cryptography.SHA3_256]::HashData($package))) 'Signed client package digest'
+    } finally { $package.Dispose() }
+    Write-Output "Verified the signed client update payload in the server installer."
     Write-Output "Verified client and server installers $version, tray startup, completion messages, and unattended options."
 } finally {
     $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)

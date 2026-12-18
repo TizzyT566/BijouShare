@@ -12,6 +12,8 @@ try
         return WindowsPrinterQueue.RunHelper(args);
     if (args.Length > 0 && args[0] == "--elevated-drive")
         return await ElevatedDriveHelper.RunAsync(args);
+    if (args is ["--client-updates", var action])
+        return UpdatePolicy.Configure(action);
 
     if (args is ["--cleanup-network-filters"])
     {
@@ -45,8 +47,11 @@ try
         service.Services.AddHostedService<ElevatedDriveRestoreService>();
         service.Services.AddHostedService<NetworkPortBroker>();
         service.Services.AddHostedService<VpnAdapterService>();
+        service.Services.AddSingleton<ClientUpdateService>();
+        service.Services.AddHostedService(provider => provider.GetRequiredService<ClientUpdateService>());
         service.Services.AddHostedService(provider => new UserSessionLauncher(
-            provider.GetRequiredService<ILogger<UserSessionLauncher>>(), commandLine.NoBrowser));
+            provider.GetRequiredService<ILogger<UserSessionLauncher>>(), commandLine.NoBrowser,
+            provider.GetRequiredService<ClientUpdateService>()));
         using var broker = service.Build();
         await broker.RunAsync();
         return 0;

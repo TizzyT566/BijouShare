@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 namespace BijouShare.Client;
 
 // Session zero has no user drive namespace. Only the signed-in user process handles keys and file I/O.
-internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, bool headless) : BackgroundService
+internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, bool headless, ClientUpdateService updates) : BackgroundService
 {
     // Only the service can register a worker. Keep its process handle pinned until
     // removal so a later process cannot reuse the PID to request a VPN adapter.
@@ -22,6 +22,7 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await updates.Ready.WaitAsync(stoppingToken);
         var children = new Dictionary<int, SafeProcessHandle>();
         var retryAfter = new Dictionary<int, DateTime>();
         // Using the installed apphost also makes the child independent of the service working directory.

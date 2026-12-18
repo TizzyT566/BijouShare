@@ -46,7 +46,7 @@ async function apiFetch(path, method, body, options) {
 
 async function api(path, method = 'GET', body, signal) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), path === '/printers' && method === 'POST' ? 180000 : 20000);
+  const timer = setTimeout(() => controller.abort(), (path === '/printers' || path.startsWith('/updates/')) && method === 'POST' ? 180000 : 20000);
   try {
     const response = await apiFetch(path, method, body, {signal:signal ? AbortSignal.any([signal, controller.signal]) : controller.signal});
     return response.status === 204 ? undefined : await response.json();
@@ -142,6 +142,7 @@ function selectView(id, remember = true) {
   networkServiceView.show(id === 'network-services');
   vpnView.show(id === 'vpns');
   printerView.show(id === 'printers');
+  if (id === 'settings') void refreshUpdates();
   if (remember) history.replaceState(null, '', '#' + id);
 }
 
@@ -433,6 +434,39 @@ $('#setup-form').addEventListener('submit', async event => {
     toast('Setup complete.');
   });
 });
+let updateSequence = 0;
+function showUpdates(info) {
+  const toggle = $('#update-toggle');
+  toggle.disabled = !info.available;
+  toggle.setAttribute('aria-checked', String(info.enabled));
+  toggle.textContent = info.enabled ? 'On' : 'Off';
+  $('#update-install').hidden = !info.available || !info.enabled || !info.pending;
+  $('#update-status').textContent = !info.available ? 'Requires the installed client and Windows ML-DSA support.' :
+    !info.enabled ? 'Automatic downloads and installation are paused.' :
+    info.progress || (info.pending ? 'Version ' + info.pending + ' is ready for the next Windows restart. Installing now disconnects active drives, VPNs and services.' :
+      'Waiting for a newer signed release from a connected server.');
+  if (info.enabled && info.status) $('#update-status').textContent += ' ' + info.status;
+  $('#update-error').textContent = info.enabled && info.error || '';
+}
+async function refreshUpdates() {
+  const seq = ++updateSequence;
+  try {
+    const info = await api('/updates');
+    if (seq === updateSequence) showUpdates(info);
+  } catch (error) { if (seq === updateSequence) $('#update-error').textContent = error.message; }
+}
+for (const button of [$('#update-toggle'), $('#update-install')]) {
+  button.addEventListener('click', event => {
+    if (!event.isTrusted) return;
+    const action = button.id === 'update-install' ? 'install' :
+      button.getAttribute('aria-checked') === 'true' ? 'disable' : 'enable';
+    void submit(button, $('#update-error'), async () => {
+      ++updateSequence;
+      showUpdates(await api('/updates/' + action, 'POST'));
+      toast(action === 'install' ? 'Installation requested. Reopen the console from the tray after the update.' : 'Update settings saved.');
+    });
+  });
+}
 $('#device-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (!validateName($('#device-name'))) return;
@@ -542,6 +576,7 @@ for (const connect of document.querySelectorAll('.network-connect form')) connec
 });
 async function pollState() {
   if (polling || busy || !state || document.hidden || document.querySelector('dialog[open]')) return;
+  if (activeView === 'settings') void refreshUpdates();
   polling = true;
   try {await reload();} catch {
     if (state.setupComplete) {

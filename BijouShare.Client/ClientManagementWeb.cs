@@ -25,6 +25,8 @@ public static class ClientManagementWeb
     {
         services.AddSingleton<ClientDriveState>();
         services.AddSingleton<ClientManagement>();
+        services.AddSingleton<ClientUpdates>();
+        services.AddHostedService(provider => provider.GetRequiredService<ClientUpdates>());
         services.AddSingleton<ClientVpns>();
         services.AddHostedService(provider => provider.GetRequiredService<ClientVpns>());
         services.AddSingleton<ClientPrinters>();
@@ -96,6 +98,17 @@ public static class ClientManagementWeb
         {
             management.PendingLinks.ConsoleActive();
             return Results.Ok(management.Snapshot());
+        });
+        app.MapGet("/api/updates", (ClientUpdates updates) => Results.Ok(updates.Snapshot()));
+        app.MapPost("/api/updates/{action}", async (string action, ClientUpdates updates, CancellationToken token) =>
+        {
+            try
+            {
+                if (await UpdatePolicy.RequestAsync(action, token)) return Results.Ok(updates.Snapshot());
+            }
+            catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
+            { /* Elevation can be declined. Leave the machine policy unchanged. */ }
+            return Results.BadRequest(new { error = "The update request was canceled or could not be approved." });
         });
         app.MapGet("/api/pending-links", (ClientManagement management) => Results.Ok(management.PendingLinks.Snapshot()));
         app.MapPost("/api/pending-links/confirm", (PendingLinkRequest request, ClientManagement management,

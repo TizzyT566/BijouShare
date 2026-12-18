@@ -53,9 +53,10 @@ internal sealed class VpnAdapterNative : IDisposable
         finally { claim.ReleaseMutex(); }
     }
 
-    internal byte[] Read(CancellationToken token)
+    internal WaitHandle[] ReadWaits(CancellationToken token) => [readable, token.WaitHandle];
+
+    internal int Read(byte[] frame, WaitHandle[] waits, CancellationToken token)
     {
-        WaitHandle[] waits = [readable, token.WaitHandle];
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -70,27 +71,26 @@ internal sealed class VpnAdapterNative : IDisposable
             try
             {
                 if (count is < 28 or > VpnPacket.Mtu) continue;
-                var data = new byte[count];
-                Marshal.Copy(packet, data, 0, count);
-                if (VpnPacket.AllowedAtAdapter(data, subnet, address, inbound: false)) return data;
+                Marshal.Copy(packet, frame, 2, count);
+                if (VpnPacket.AllowedAtAdapter(frame.AsSpan(2, count), subnet, address, inbound: false)) return count;
             }
             finally { api.Release(session, packet); }
         }
     }
 
-    internal void Write(byte[] data)
+    internal void Write(ArraySegment<byte> data)
     {
         // The pipe owner is not trusted to inject arbitrary packets into Windows.
-        if (!VpnPacket.AllowedAtAdapter(data, subnet, address, inbound: true))
+        if (!VpnPacket.AllowedAtAdapter(data.AsSpan(), subnet, address, inbound: true))
             throw new InvalidDataException("Packet does not belong to the approved VPN lease.");
-        var packet = api.Allocate(session, data.Length);
+        var packet = api.Allocate(session, data.Count);
         if (packet == 0)
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == 111 /* ERROR_BUFFER_OVERFLOW */) return; // Normal IP packet loss under load.
             throw new Win32Exception(error);
         }
-        Marshal.Copy(data, 0, packet, data.Length);
+        Marshal.Copy(data.Array!, data.Offset, packet, data.Count);
         api.Send(session, packet);
     }
 

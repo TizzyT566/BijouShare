@@ -176,6 +176,12 @@ public static class KeyAgreement
         return Convert.ToHexStringLower(fingerprint);
     }
 
+    internal static byte[] VpnRoot(byte[] secret, byte[] transcript) =>
+        Derive(secret, transcript, "vpn datagram root"u8);
+
+    internal static byte[] VpnKey(byte[] root, byte[] binding, bool server) =>
+        Derive(root, binding, server ? "vpn server datagrams"u8 : "vpn client datagrams"u8);
+
     public static byte[] SessionMaterial(byte[] secret, byte[] transcript)
     {
         var result = new byte[72];

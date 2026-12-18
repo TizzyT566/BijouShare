@@ -176,7 +176,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     request.OutcomeId != 0 || request.Operation == "List" && request.Offset != 0;
                 if (sameLease && active.Ticket == Guid.Empty)
                     throw;
-                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices"))
+                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices" or "GetClientUpdate" or "ReadClientUpdate"))
                     throw;
 
                 var requiredGeneration = sameLease ? active.Generation : (long?)null;
@@ -371,6 +371,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     settings.RememberServerIdentity(transport.RemoteServerId, transport.RemoteServerName,
                         transport.RemoteServerIdentityPublicKey, transport.RemoteServerMlKemPublicKey);
                     settings.ClearInviteCode(inviteCode);
+                    settings.ObserveRelease(transport.ClientUpdateVersion);
                 }
                 catch { transport.Dispose(); throw; }
                 var session = new RpcClientSession(transport);

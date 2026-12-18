@@ -9,6 +9,7 @@ namespace BijouShare.Client;
 
 public sealed class ServerEndpoint
 {
+    internal volatile Version? OfferedUpdate;
     private readonly object metadataGate = new();
     private string? cachedName, cachedId, cachedFolder;
     private CancellationTokenSource verificationLifetime = new();
@@ -108,6 +109,12 @@ public sealed partial class ClientSettings
     public byte[] ProtectedPrivateKey { get; set; } = [];
     public string PublicKey { get; set; } = "";
     internal string? TrustedServerId => endpoint?.TrustedServerId;
+    internal void ObserveRelease(string? version)
+    {
+        if (endpoint != null)
+            endpoint.OfferedUpdate = Version.TryParse(version, out var parsed) && parsed.ToString() == version &&
+                parsed.Revision == -1 && parsed > ClientRelease.Current ? parsed : null;
+    }
     public string MlKemPublicKey { get; set; } = "";
     public byte[] ProtectedMlKemPrivateSeed { get; set; } = [];
     internal string Host => endpoint?.Host ?? "";
