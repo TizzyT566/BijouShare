@@ -99,7 +99,7 @@ internal static class PrinterSelfTests
             using var remote = new SecureTransport(receiver.GetStream(), key, true, true);
             CryptographicOperations.ZeroMemory(key);
             int commits = 0;
-            var sending = PrinterListener.SendRasterAsync(local, PrinterProtocol.CreateRequest(printer, pages),
+            var sending = PrintUpload.SendRasterAsync(local, PrinterProtocol.CreateRequest(printer, pages),
                 staged, () => Interlocked.Increment(ref commits), token);
             var manifest = await remote.ReceiveAsync<RpcRequest>(token);
             try

@@ -3,16 +3,20 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <?if $(Role) = Server ?>
     <?define UpgradeCode = "{E40ACDB5-8674-4E21-9E79-69B1483CDF63}" ?>
+    <!-- Keep ServiceHost referenced while the old MSI removes its components.
+         Earlier releases unconditionally delete the service on component removal. -->
+    <?define UpgradeSchedule = "afterInstallExecute" ?>
     <?define ServiceDescription = "Serves encrypted BijouShare file shares and the server administration console." ?>
   <?elseif $(Role) = Client ?>
     <?define UpgradeCode = "{ED45580C-1C39-4BE1-9DE2-F48B7616C748}" ?>
+    <?define UpgradeSchedule = "afterInstallInitialize" ?>
     <?define ServiceDescription = "Starts each signed-in user's BijouShare drive and management console." ?>
   <?else?>
     <?error Role must be Server or Client ?>
   <?endif?>
   <Package Name="BijouShare $(Role)" Manufacturer="BijouShare" Language="1033"
            Version="$(ProductVersion)" UpgradeCode="$(UpgradeCode)" Scope="perMachine" InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="$(UpgradeSchedule)"
                   DowngradeErrorMessage="A newer version of BijouShare $(Role) is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="ProductIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)\..\Shared\Icons\BijouShare.$(Role).ico" />
@@ -21,9 +25,20 @@
     <?if $(Role) = Server ?>
       <Property Id="BIJOUSERVICEACCOUNT" Value="NT AUTHORITY\LocalService" Secure="yes" />
       <Property Id="BIJOUSERVICEPASSWORD" Hidden="yes" Secure="yes" />
+      <!-- Only the interactive launcher changes an existing logon. Leave the
+           service stopped until the package has committed, then start it once. -->
+      <Property Id="BIJOUCHANGELOGON" Secure="yes" />
+      <Launch Condition="NOT BIJOUCHANGELOGON OR EXISTING_SERVICE"
+              Message="The server service was removed while Setup was open. Run Setup again." />
       <CustomAction Id="PrepareServiceStorage" FileRef="ServiceExe" ExeCommand="--prepare-service-storage"
                     Execute="deferred" Impersonate="no" Return="check" />
       <InstallExecuteSequence>
+        <!-- Only create a missing registration. Reinstalling a service can reset its
+             logon to LocalService even when the password property is omitted. -->
+        <InstallServices Condition="NOT EXISTING_SERVICE AND NOT REMOVE~=&quot;ALL&quot;" />
+        <StartServices Condition="NOT BIJOUCHANGELOGON" />
+        <StopServices Condition="NOT UPGRADINGPRODUCTCODE" />
+        <DeleteServices Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
         <Custom Action="PrepareServiceStorage" Before="StartServices" Condition="$ServiceHost=3" />
       </InstallExecuteSequence>
     <?elseif $(Role) = Client ?>

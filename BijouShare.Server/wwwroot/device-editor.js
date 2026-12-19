@@ -36,7 +36,7 @@ const deviceWorkspace = (() => {
     const filterable = state.groups.length > 12;
     const query = filterable ? draft.filter.trim().toLocaleLowerCase() : '';
     const matches = group => group.name.toLocaleLowerCase().includes(query);
-    const choices = state.groups.map(group => `<label data-group-option ${matches(group) ? '' : 'hidden'}><input type="checkbox" name="group" value="${escapeHtml(group.id)}" ${selected.has(group.id) ? 'checked' : ''}><span>${escapeHtml(group.name)}</span></label>`).join('');
+    const choices = state.groups.map(group => `<label data-group-option ${matches(group) ? '' : 'hidden'}><input type="checkbox" name="group" ${group.inherited ? 'disabled' : ''} value="${escapeHtml(group.id)}" ${selected.has(group.id) ? 'checked' : ''}><span>${escapeHtml(group.name)}${group.inherited ? ' · Parent' : ''}</span></label>`).join('');
     const blocked = pending ? device.rejected : !device.enabled;
     const action = blocked ? 'Forget' : 'Block';
     const deviceAction = `<button type="button" class="quiet danger device-block" ${blocked ? 'data-remove-record' : 'data-delete'}="${pending ? 'pendingDevices' : 'devices'}" data-id="${escapeHtml(device.id)}" aria-label="${action} device ${escapeHtml(device.name)}">${action} device</button>`;
@@ -77,7 +77,7 @@ const deviceWorkspace = (() => {
       const summary = pending ? '' : groups.length ? groups.slice(0, 2).join(', ') + (groups.length > 2 ? ' +' + (groups.length - 2) : '') : 'No groups';
       return `<article class="device-row" data-${pending ? 'pending' : 'device'}-id="${escapeHtml(device.id)}">
         <button type="button" id="device-name-${safeKey}" class="device-toggle" data-device-expand="${safeKey}" aria-expanded="${open}" ${open ? `aria-controls="device-panel-${safeKey}"` : ''} aria-labelledby="device-label-${safeKey}" aria-describedby="device-status-${safeKey}${summary ? ' device-groups-' + safeKey : ''}">
-          ${icon('chevron')}<strong id="device-label-${safeKey}">${escapeHtml(device.name)}</strong><span class="device-summary" id="device-groups-${safeKey}">${escapeHtml(summary)}</span>
+          ${icon('chevron')}<strong id="device-label-${safeKey}">${escapeHtml(device.name)}${device.adopted ? ' · Adopted' : ''}</strong><span class="device-summary" id="device-groups-${safeKey}">${escapeHtml(summary)}</span>
           <span class="pill ${status === 'Blocked' ? 'off' : ''}" id="device-status-${safeKey}">${status}</span>
         </button>
         ${open ? editor(kind, device, key, getDraft(key, device)) : ''}
@@ -165,7 +165,7 @@ const deviceWorkspace = (() => {
     if (!draft || !device || draft.busy || draft.fingerprint !== fingerprintOf(device)) return;
     const pending = kind === 'pending';
     if (pending && state.inviteOnly) return;
-    const groupIds = selectedGroups(device, draft).map(group => group.id);
+    const groupIds = selectedGroups(device, draft).filter(group => !group.inherited).map(group => group.id);
     const enabled = draft.enabled ?? device.enabled;
     const message = pending ? 'Device approved. It can connect on its next attempt.' : 'Device changes saved.';
     draft.busy = true;

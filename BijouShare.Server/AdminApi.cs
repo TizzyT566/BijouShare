@@ -7,7 +7,7 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-public static class AdminApi
+public static partial class AdminApi
 {
     public sealed record ServerNameUpdate(string Name);
     public sealed record EnrollmentSettings(bool InviteOnly, int? PendingLifetimeMinutes = null,
@@ -87,6 +87,7 @@ public static class AdminApi
             return Results.Ok();
         }).RequireRateLimiting("login");
         var api = app.MapGroup("/api").RequireAuthorization();
+        MapFederation(api);
         api.MapPost("/server/name", (ServerNameUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "RenameServer", update.Name, () => { store.RenameServer(update.Name); return true; }));
         api.MapPost("/server/ports", (PortUpdate update, ServerPortSettings ports, HttpContext context) =>
@@ -145,6 +146,7 @@ public static class AdminApi
             groups = s.Groups.Select(group => new
             {
                 group.Id,
+                inherited = s.Federation.Groups.GetValueOrDefault(group.Id),
                 group.Name,
                 isAdministrator = group.Id == StateStore.AdministratorGroupId
             }),
@@ -162,6 +164,7 @@ public static class AdminApi
                 d.Id,
                 d.Name,
                 d.GroupIds,
+                adopted = s.Federation.Devices.Contains(d.Id),
                 d.Enabled,
                 d.PublicIdentity,
                 fingerprint = d.PublicIdentity
@@ -198,6 +201,7 @@ public static class AdminApi
                     throw new ArgumentException("ID mismatch.");
                 if (id == StateStore.AdministratorGroupId)
                     throw new ArgumentException("The built-in Administrator group cannot be edited.");
+                if (s.Federation.Groups.ContainsKey(id)) throw new ArgumentException("Inherited groups cannot be renamed here.");
                 Upsert(s.Groups, group, x => x.Id == id);
                 return true;
             })));
@@ -206,6 +210,7 @@ public static class AdminApi
             {
                 if (id == StateStore.AdministratorGroupId)
                     throw new ArgumentException("The built-in Administrator group cannot be deleted.");
+                StateStore.RemoveExportGroup(s, id);
                 s.Groups.RemoveAll(x => x.Id == id);
                 s.Rules.RemoveAll(x => x.GroupId == id);
                 s.Devices = s.Devices.Select(d => d with { GroupIds = d.GroupIds.Where(g => g != id).ToArray() }).ToList();
@@ -350,7 +355,7 @@ public static class AdminApi
                 Upsert(s.Devices, device with
                 {
                     Enabled = update.Enabled,
-                    GroupIds = update.GroupIds
+                    GroupIds = StateStore.SetLocalGroups(s, device, update.GroupIds)
                 }, x => x.Id == id);
                 return true;
             })));

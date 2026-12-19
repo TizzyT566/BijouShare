@@ -11,6 +11,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
 {
     private readonly ConcurrentDictionary<Guid, Task> connections = new();
     private readonly FileSessionLeases leases = new(store, files, TimeProvider.System);
+    internal FederationHub Federation { get; } = new(store, audit, logger);
     private readonly NetworkRelayServer networkRelays = new(store, audit);
     private readonly VpnRouter vpnRouter = new(store, audit);
     internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger));
@@ -91,6 +92,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var sweep = leases.RunAsync(sessions.Token);
         var relaySweep = networkRelays.RunAsync(sessions.Token);
+        var federation = Federation.RunAsync(ServeTunnelAsync, sessions.Token);
         try
         {
             while (!store.IsInitialized)
@@ -170,7 +172,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
             store.Sessions.Shutdown();
             await sessions.CancelAsync();
-            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep)); }
+            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep).Append(federation)); }
             finally
             {
                 networkRelays.Sweep(shutdown: true);
@@ -178,8 +180,16 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
         }
     }
+    private async Task ServeTunnelAsync(TcpClient socket, SecureTransport outer, string expected, CancellationToken token)
+    {
+        var remote = (IPEndPoint)socket.Client.RemoteEndPoint!;
+        var ticket = Admission.TryAccept(remote.Address.ToString(), out _);
+        if (ticket is null) return;
+        await ServeAsync(socket, remote, ticket, Guid.NewGuid(), token, new FederationStream(outer), expected);
+    }
+
     private async Task ServeAsync(TcpClient client, IPEndPoint remoteEndpoint, ConnectionAdmission.Ticket ticket,
-        Guid session, CancellationToken stoppingToken)
+        Guid session, CancellationToken stoppingToken, Stream? tunnel = null, string? expected = null)
     {
         using (ticket)
         using (client)
@@ -191,7 +201,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             try
             {
                 client.NoDelay = true;
-                var stream = client.GetStream();
+                var stream = tunnel ?? client.GetStream();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 timeout.CancelAfter(ticket.Remaining());
                 ClientHello hello;
@@ -224,7 +234,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     Convert.ToBase64String(clientPublic) != hello.ClientPublicKey || clientPublic.AsSpan().SequenceEqual(hello.EphemeralPublicKey))
                     throw new UnauthorizedAccessException("The device ID does not match its public keys.");
                 var kemPublicText = Convert.ToBase64String(hello.IdentityMlKemPublicKey);
-                var registered = store.FindRegisteredDevice(publicIdentity);
+                if (hello.ServerLink && (!registration || hello.InviteEnrollment || !hello.BinaryPayloads || tunnel != null))
+                    throw new UnauthorizedAccessException();
+                var registered = hello.ServerLink ? null : store.FindRegisteredDevice(publicIdentity);
+                if (tunnel != null && (publicIdentity != expected || registered is not { Enabled: true } ||
+                    hello.InviteEnrollment || !hello.BinaryPayloads))
+                    throw new UnauthorizedAccessException();
                 var pending = registered is null;
                 if ((!registration && pending) || (registered is not null &&
                     (registered.ClientPublicKey != hello.ClientPublicKey || registered.ClientMlKemPublicKey != kemPublicText)))
@@ -258,7 +273,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                             ServerMlKemPublicKey = Convert.FromBase64String(metadata.ServerMlKemPublicKey),
                             MlKemCiphertext = ephemeralChallenge.Ciphertext,
                             IdentityMlKemCiphertext = clientChallenge.Ciphertext,
-                            PendingApproval = pending,
+                            PendingApproval = pending && !hello.ServerLink,
                             InviteEnrollment = hello.InviteEnrollment
                         };
                     }
@@ -310,6 +325,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 ticket.Remaining();
                 timeout.Token.ThrowIfCancellationRequested();
                 provenDevice = registered;
+                if (hello.ServerLink)
+                {
+                    StateStore.ValidateServerName(hello.DeviceName);
+                    await Federation.ServeLinkAsync(transport, publicIdentity, hello.DeviceName!, ticket, timeout.Token, stoppingToken);
+                    return;
+                }
                 if (hello.InviteEnrollment)
                 {
                     // The bearer code is sent only inside the mutually authenticated AES session.
@@ -400,7 +421,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     SupportsSessionResume = hello.BinaryPayloads,
                     SupportsNetworkServices = hello.BinaryPayloads,
                     SupportsRelayResume = hello.BinaryPayloads,
-                    SupportsVpnDatagrams = hello.BinaryPayloads,
+                    SupportsVpnDatagrams = hello.BinaryPayloads && tunnel == null,
                     ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Release.Version.ToString() : null,
                     DeviceName = readyIdentity.Name,
                     UserName = registration ? null : readyIdentity.Name
@@ -417,7 +438,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 {
                     pipelineOwnsSession = true;
                     await ServePipelinedAsync(transport, session, deviceId, readyIdentity, counters, ticket, stoppingToken,
-                        (IPEndPoint)client.Client.LocalEndPoint!, remoteEndpoint.Address);
+                        (IPEndPoint)client.Client.LocalEndPoint!, remoteEndpoint.Address, tunnel != null);
                     return;
                 }
                 while (!stoppingToken.IsCancellationRequested)
@@ -483,6 +504,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 return new RpcResponse
                 {
                     NetworkServices = store.ListNetworkServices(device),
+                    Children = Federation.Discover(device),
                     VpnVersion = request.VpnVersion == VpnDhcp.Version ? VpnDhcp.Version : 0,
                     Vpns = request.VpnVersion == VpnDhcp.Version ? store.VisibleVpns(device) : null,
                     RasterPrintVersion = PrinterProtocol.Version,
@@ -511,7 +533,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
 
     private async Task ServePipelinedAsync(SecureTransport transport, Guid session, Guid deviceId, Device device,
         ServerTransfers.Counters? counters, ConnectionAdmission.Ticket admission, CancellationToken stoppingToken,
-        IPEndPoint local, IPAddress remoteAddress)
+        IPEndPoint local, IPAddress remoteAddress, bool relayed)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, transport.Retired);
         var owner = new FileSessionLeases.Owner(lifetime, transport);
@@ -535,8 +557,17 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         throw new InvalidDataException("Invalid RPC request sequence.");
                     var first = previousId == 0;
                     previousId = request.RequestId;
+                    if (first && request.Operation == "OpenFederation")
+                    {
+                        request.ReleasePayload();
+                        if (relayed || request.Data != null || !admission.TryStartRelay(deviceId))
+                            await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, Error = "RelayUnavailable" }, lifetime.Token);
+                        else await Federation.RelayAsync(transport, device, request, lifetime.Token);
+                        return;
+                    }
                     if (first && request.Operation == "OpenVpn")
                     {
+                        if (relayed) request = request with { AcceptVpnDatagrams = false };
                         transport.Kind = "VPN";
                         await vpnRouter.ServeAsync(transport, request, device, lifetime.Token, local, remoteAddress);
                         request.ReleasePayload();

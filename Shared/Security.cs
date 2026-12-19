@@ -1,9 +1,14 @@
+#if BIJOU_MOBILE
+using SHA3_256 = BijouShare.Shared.MobileSha3;
+#else
 using System.Security.AccessControl;
+#endif
 using System.Security.Cryptography;
 using System.Security.Principal;
 
 namespace BijouShare.Shared;
 
+#if !BIJOU_MOBILE
 public static class PrivateStorage
 {
     public static string DefaultDirectory(string role) => Path.Combine(
@@ -87,6 +92,8 @@ public static class PrivateStorage
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 }
+
+#endif
 
 public static class KeyAgreement
 {

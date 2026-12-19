@@ -164,6 +164,15 @@ header button { min-height: 32px; font-size: 12px; flex: none; }
 .text-link:hover { text-decoration: underline; }
 .text-link .bi { width: 12px; height: 12px; }
 .panel-body, .password-form { padding: 18px 19px 21px; }
+#server-invite-result, #child-links > .panel { margin-bottom: 16px; }
+#child-links { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(auto-fit, minmax(min(415px, 100%), 1fr)); gap: 0 16px; align-items: start; }
+#federation .link-address { display: grid; grid-template-columns: minmax(0, 1fr) 6.5rem; gap: 14px; }
+#federation .link-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+#federation details { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 18px; }
+#federation summary { cursor: pointer; font-weight: 600; }
+#federation .server-id { overflow-wrap: anywhere; margin-top: 8px; }
+#federation .memberships, #federation form > button { margin-top: 16px; }
+#federation .check { overflow-wrap: anywhere; }
 .panel-body > .muted { font-size: 13px; }
 .panel-title .small-button { min-height: 28px; font-size: 11px; padding: 4px 7px; }
 .summary-list { list-style: none; padding: 0 19px; margin: 0; }

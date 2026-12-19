@@ -209,51 +209,11 @@ internal sealed class PrinterListener(PrinterSetting setting, Socket listener, C
         try
         {
             using var kem = view.OpenIdentityKem();
-            connected = await AuthenticatedClient.OpenAsync(s =>
-                AuthenticatedClient.ConnectAsync(s, view.Host, view.Port, view.DeviceId, key, kem, view.TrustedServerId!, token), token);
+            connected = await view.OpenRoutedAsync(key, kem, token);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
         using var socket = connected.Socket;
         using var remote = connected.Transport;
-        await SendRasterAsync(remote, request, pixels, beginCommit, token);
-    }
-
-    internal static async Task SendRasterAsync(SecureTransport remote, RpcRequest request, Stream pixels,
-        Action beginCommit, CancellationToken token)
-    {
-        async Task Expect(long stage)
-        {
-            var reply = await remote.ReceiveAsync<RpcResponse>(token);
-            if (reply.RequestId != stage) throw new InvalidDataException("Invalid print acknowledgement.");
-            if (reply.Error != null) throw new RemoteException(reply.Error);
-        }
-        await remote.SendAsync(request, token);
-        await Expect(1);
-        // Each binary chunk and the commit marker have two framing bytes.
-        var frames = (request.Length + PrinterProtocol.ChunkSize - 1) / PrinterProtocol.ChunkSize + 1;
-        if (remote.FramesEncrypted + frames >= remote.Offer.Policy.MaxFrames ||
-            remote.BytesEncrypted + request.Length + frames * 2 >= remote.Offer.Policy.MaxBytes)
-            throw new RemoteException("PrintBudgetExceeded");
-        var buffer = new byte[PrinterProtocol.ChunkSize];
-        try
-        {
-            for (long remaining = request.Length; remaining > 0; remaining -= buffer.Length)
-            {
-                if (remaining < buffer.Length)
-                {
-                    CryptographicOperations.ZeroMemory(buffer);
-                    buffer = new byte[(int)remaining];
-                }
-                await pixels.ReadExactlyAsync(buffer, token);
-                await remote.SendAsync(new RelayFrame(buffer), token);
-            }
-        }
-        finally { CryptographicOperations.ZeroMemory(buffer); }
-        await Expect(2);
-        // Persist this transition before sending the frame that can produce paper.
-        remote.DemandActive();
-        beginCommit();
-        await remote.SendAsync(new RelayFrame([], true), token);
-        await Expect(3);
+        await PrintUpload.SendRasterAsync(remote, request, pixels, beginCommit, token);
     }
 }

@@ -23,11 +23,17 @@ namespace BijouShare.Installer
                     service.WaitForStatus(ServiceControllerStatus.Stopped, Wait);
             }
             ServerInstallAccount account;
-            if (!ServerInstallAccount.Prompt(out account, true)) return 1602;
-            using (account) return Apply(account);
+            if (!ServerInstallAccount.Prompt(out account, null, true)) return 1602;
+            using (account)
+            {
+                Apply(account, true);
+                MessageBox.Show(ServiceName + " is running as " + account.AccountName + ".", Caption,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
         }
 
-        internal static int Apply(ServerInstallAccount account)
+        internal static void Apply(ServerInstallAccount account, bool start)
         {
             if (account == null) throw new ArgumentNullException("account");
             using (var service = new ServiceController(ServiceName))
@@ -39,7 +45,8 @@ namespace BijouShare.Installer
                     service.WaitForStatus(ServiceControllerStatus.Running, Wait);
                 if (service.Status != ServiceControllerStatus.Stopped && service.Status != ServiceControllerStatus.Running)
                     throw new InvalidOperationException("Start or stop BijouShare Server in Services before changing its account.");
-                string previous = ConfiguredAccount();
+                string previous = InstalledAccount();
+                if (previous == null) throw new InvalidOperationException("The server service is no longer installed.");
                 bool wasActive = service.Status != ServiceControllerStatus.Stopped;
                 bool changed = false;
                 if (wasActive)
@@ -52,11 +59,9 @@ namespace BijouShare.Installer
                 }
                 try
                 {
-                    IntPtr password = Marshal.SecureStringToGlobalAllocUnicode(account.Password);
-                    try { SetAccount(handle, account.AccountName, password); }
-                    finally { Marshal.ZeroFreeGlobalAllocUnicode(password); }
+                    SetAccount(handle, account.AccountName, account.Password);
                     changed = true;
-                    StartAndWait(service);
+                    if (start) StartAndWait(service);
                     account.KeepLogonRight();
                 }
                 catch (Exception error)
@@ -71,9 +76,9 @@ namespace BijouShare.Installer
                         }
                         else
                         {
-                            if (changed) SetAccount(handle, previous, IntPtr.Zero);
-                            if (wasActive) StartAndWait(service);
-                            recovery = "The previous service account and running state were restored.";
+                            if (changed) SetAccount(handle, previous, null);
+                            if (wasActive || start) StartAndWait(service);
+                            recovery = "The previous service account was restored.";
                         }
                     }
                     catch (Exception restore)
@@ -86,17 +91,20 @@ namespace BijouShare.Installer
                         error.GetBaseException().Message + "\r\n\r\n" + recovery, error);
                 }
             }
-            MessageBox.Show(ServiceName + " is running as " + account.AccountName + ".", Caption,
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return 0;
         }
 
-        private static string ConfiguredAccount()
+        // Read only the identity for the confirmation dialog. Windows retains the
+        // service password for the lifetime of the service registration.
+        internal static string InstalledAccount()
         {
-            string account = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\" + ServiceName,
-                "ObjectName", null) as string;
-            if (String.IsNullOrEmpty(account)) throw new InvalidOperationException("Cannot read the installed server's service account.");
-            return account;
+            using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + ServiceName))
+            {
+                if (key == null) return null;
+                string account = key.GetValue("ObjectName", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                if (String.IsNullOrWhiteSpace(account))
+                    throw new InvalidOperationException("Cannot read the installed server's service account.");
+                return account;
+            }
         }
 
         private static bool IsPasswordless(string account)
@@ -113,11 +121,19 @@ namespace BijouShare.Installer
             service.WaitForStatus(ServiceControllerStatus.Running, Wait);
         }
 
-        private static void SetAccount(SafeHandle handle, string account, IntPtr password)
+        private static void SetAccount(SafeHandle handle, string account, System.Security.SecureString password)
         {
             const uint unchanged = UInt32.MaxValue;
-            if (!ChangeServiceConfigW(handle, unchanged, unchanged, unchanged, null, null, IntPtr.Zero, null, account, password, null))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            // The SCM requires an empty password for Local Service. A null pointer
+            // would request that the previous account's password stay unchanged.
+            IntPtr buffer = password == null ? Marshal.StringToHGlobalUni(String.Empty) :
+                Marshal.SecureStringToGlobalAllocUnicode(password);
+            try
+            {
+                if (!ChangeServiceConfigW(handle, unchanged, unchanged, unchanged, null, null, IntPtr.Zero, null, account, buffer, null))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally { Marshal.ZeroFreeGlobalAllocUnicode(buffer); }
         }
 
         [StructLayout(LayoutKind.Sequential)]

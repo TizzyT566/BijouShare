@@ -131,7 +131,7 @@ public sealed partial class StateStore
     internal VpnDescriptor[] VisibleVpns(Device device) => Read(state =>
     {
         var current = CurrentEnrolledDevice(state, device);
-        var administrator = current.GroupIds.Contains(AdministratorGroupId);
+        var administrator = Administrator(state, current);
         return state.Vpns.Where(share => share.Enabled && (administrator || MatchingVpnRules(state, current, share).Any(r => r.Enabled)))
             .Select(share => new VpnDescriptor(share.Id, share.Name, share.Subnet) { GatewayStatus = true }).ToArray();
     });
@@ -140,7 +140,7 @@ public sealed partial class StateStore
     {
         var current = CurrentEnrolledDevice(state, device);
         var share = state.Vpns.Find(v => v.Id == id && v.Enabled) ?? throw new UnauthorizedAccessException();
-        var grant = new VpnGrant(share, current.Name, current.GroupIds.Contains(AdministratorGroupId), MatchingVpnRules(state, current, share));
+        var grant = new VpnGrant(share, current.Name, Administrator(state, current), MatchingVpnRules(state, current, share));
         return grant.HasAccess ? grant : throw new UnauthorizedAccessException();
     });
 }

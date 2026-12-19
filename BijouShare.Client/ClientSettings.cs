@@ -9,6 +9,12 @@ namespace BijouShare.Client;
 
 public sealed class ServerEndpoint
 {
+    public string? ParentId { get; set; }
+    public FederatedServer? Federation { get; set; }
+    public HashSet<string> HiddenChildren { get; set; } = [];
+    internal sealed record ConnectionRoute(string Type, long SetupMs);
+    internal volatile ConnectionRoute? Route;
+    internal volatile int PingMs = -1;
     internal volatile Version? OfferedUpdate;
     private readonly object metadataGate = new();
     private string? cachedName, cachedId, cachedFolder;
@@ -168,6 +174,8 @@ public sealed partial class ClientSettings
         }
         finally { CryptographicOperations.ZeroMemory(seed); }
     }
+
+    internal byte[] OpenPrivateKey() => UserSecrets.Unprotect(ProtectedPrivateKey);
 
     internal HybridKem OpenIdentityKem()
     {
@@ -416,6 +424,9 @@ public sealed partial class ClientSettings
             if (index < 0)
                 return false;
             var removed = Servers[index];
+            var owner = removed.ParentId == null ? null : ServerSnapshot(drive)
+                .FirstOrDefault(p => p.ParentId == null && p.TrustedServerId == removed.ParentId);
+            var hidden = owner?.HiddenChildren.Add(removed.TrustedServerId!) == true;
             Servers.RemoveAt(index);
             var previous = JoinedVpns;
             if (!Servers.Any(s => s.TrustedServerId == removed.TrustedServerId))
@@ -428,6 +439,7 @@ public sealed partial class ClientSettings
             catch
             {
                 JoinedVpns = previous;
+                if (hidden) owner!.HiddenChildren.Remove(removed.TrustedServerId!);
                 Servers.Insert(index, removed);
                 throw;
             }
@@ -616,6 +628,15 @@ public sealed partial class ClientSettings
         {
             if (server is null)
                 throw new InvalidDataException("Invalid server entry.");
+            if (server.HiddenChildren == null || server.HiddenChildren.Any(id => id?.Length != 64) ||
+                (server.Federation == null) != (server.ParentId == null))
+                throw new InvalidDataException("Invalid child routes.");
+            if (server.Federation is { } route)
+            {
+                ValidateChild(route, server.ParentId!);
+                if (route.Id != server.TrustedServerId || server.ProtectedInviteCode != null)
+                    throw new InvalidDataException("Child fingerprint does not match the saved route.");
+            }
             MultiServerConnection.ValidateName(server.Name);
             ValidateHost(server.Host);
             if (server.Port is < 1 or > 65535)

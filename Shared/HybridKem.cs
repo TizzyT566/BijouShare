@@ -39,6 +39,11 @@ public sealed class HybridKem : IDisposable
         return publicKey;
     }
 
+    internal static void ValidatePublicKey(byte[] publicKey)
+    {
+        using var recipient = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, publicKey);
+    }
+
     public static (byte[] Ciphertext, byte[] Secret) Encapsulate(byte[] publicKey)
     {
         ArgumentNullException.ThrowIfNull(publicKey);

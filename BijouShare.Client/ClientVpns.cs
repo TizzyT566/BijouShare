@@ -219,13 +219,13 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
         }
     }
 
-    private static async Task<SecureTransport> ConnectAsync(TcpClient socket, ClientSettings view, CancellationToken token)
+    private static async Task<(TcpClient Socket, SecureTransport Transport)> ConnectAsync(ClientSettings view, CancellationToken token)
     {
         var key = UserSecrets.Unprotect(view.ProtectedPrivateKey);
         try
         {
             using var kem = view.OpenIdentityKem();
-            return await AuthenticatedClient.ConnectAsync(socket, view.Host, view.Port, view.DeviceId, key, kem, view.TrustedServerId!, token);
+            return await view.OpenRoutedAsync(key, kem, token);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
@@ -247,7 +247,7 @@ internal sealed partial class ClientVpns(ClientSettings settings, ILogger<Client
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
                     timeout.CancelAfter(TimeSpan.FromSeconds(view.RequestTimeoutSeconds));
-                    var connected = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, view, timeout.Token), timeout.Token);
+                    var connected = await ConnectAsync(view, timeout.Token);
                     using var socket = connected.Socket;
                     using var remote = connected.Transport;
                     var (offered, datagramId) = await VpnDhcp.LeaseAsync(remote, key.ShareId, membership.Subnet, view.DeviceId,

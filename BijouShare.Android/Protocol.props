@@ -1,0 +1,10 @@
+<Project>
+  <ItemGroup>
+    <Compile Remove="$(MSBuildThisFileDirectory)../Shared/**/*.cs" />
+    <Content Remove="$(MSBuildThisFileDirectory)../Shared/Web/*" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Shared/*.cs"
+             Exclude="$(MSBuildThisFileDirectory)../Shared/*Tests.cs;$(MSBuildThisFileDirectory)../Shared/ClientRelease*.cs;$(MSBuildThisFileDirectory)../Shared/StorageLease.cs;$(MSBuildThisFileDirectory)../Shared/TransferLedger.cs;$(MSBuildThisFileDirectory)../Shared/Windows*.cs;$(MSBuildThisFileDirectory)../Shared/TrayNative.cs;$(MSBuildThisFileDirectory)../Shared/HybridKem.cs"
+             Link="Shared/%(Filename)%(Extension)" />
+    <Compile Include="$(MSBuildThisFileDirectory)../BijouShare.Client/RemoteConnection.cs;$(MSBuildThisFileDirectory)../BijouShare.Client/WadUri.cs;$(MSBuildThisFileDirectory)../BijouShare.Client/PrintUpload.cs" Link="Client/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

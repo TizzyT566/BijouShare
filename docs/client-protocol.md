@@ -1,6 +1,6 @@
 # BijouShare client protocol and security guide
 
-**Target: BijouShare 2.11.1 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over TCP with optional encrypted UDP for VPN game traffic. Clients can implement file access, network services, printing and VPNs independently. All four use the same device identity, server pin, handshake and encrypted record layer.
+**Target: BijouShare 3.0.0 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over TCP with optional encrypted UDP for VPN game traffic. Clients can implement file access, network services, printing and VPNs independently. All four use the same device identity, server pin, handshake and encrypted record layer.
 
 For the smallest useful client, implement these steps in order.
 
@@ -449,6 +449,24 @@ Now reconnect with fresh keys. The first request ID resets to 1. The lease ticke
 
 This example intentionally looks up a known completed write. If the original write reply is lost, stop before sending the flush, resume and resolve the write as described under [lost replies](#lost-replies-and-mutations). Only then proceed to flush. Closing the handle leaves the new file in the test share.
 
+## Federation in 3.0.0
+
+The normal v7 transcript is unchanged. Omit `serverLink` from a device's ClientHello. The separate server-to-server role sets `serverLink: true` as the first extension after the positional fields. Both peers bind it in the existing transcript. A server invitation has the form `wad://host:port/<parent fingerprint>#server.<32-character secret>` and is for the server console only. Never submit this secret through device enrollment.
+
+### Client discovery and routing
+
+1. On the authenticated parent file connection, poll `ListNetworkServices`. The optional `children` array contains `{id,name,addresses:[{host,port}],relay}`. The parent filters by its current export scope and the child's reported share visibility. Treat names as display data. The parent is trusted to introduce child fingerprints and endpoints. Store the full 64-character child fingerprint and parent association per drive. Do not replace pins on previously configured servers, follow grandchildren, or discard a saved route when a catalog is missing an entry.
+2. Try up to two direct TCP endpoints in order, using a fresh socket and a bounded connection timeout per address. Authenticate with the child's pin and the client's existing device key pair using the ordinary v7 handshake. The reference client permits literal loopback destinations only for a locally configured loopback parent. Never retry an identity mismatch, failed proof or permission denial through another route.
+3. If all TCP attempts fail and `relay` is true, open a **new binary auxiliary connection** authenticated against the parent. Send `{"operation":"OpenFederation","requestId":1,"path":"<child fingerprint>"}` as its first encrypted RPC. Require a matching request ID and success. `RelayUnavailable` describes the parent route and is not a child enrollment decision.
+4. Switch the outer channel to binary `RelayFrame` records (kind 3, one end flag byte, then payload). Carry an ordered byte stream in chunks of 1–65,536 bytes. An empty end record or a closed outer socket terminates the stream. Reads can span records. Start a complete inner v7 connection on this stream including length prefixes, both hybrid proofs, independent keys, counters, deadlines and the child's own generation. Verify the pinned child exactly as on a direct route. Never send a device invitation through this channel.
+5. File RPC, network, printer and VPN sessions each use their ordinary protocols inside their own child connections. A relayed VPN uses TCP only. Renew via a new connection, trying direct first. Resume file leases and service tickets only against the same authenticated child. Never blindly repeat an uncertain write.
+
+### Link and revocation behavior
+
+The child initiates a dedicated authenticated control connection to the pinned parent. After both identity proofs it sends `Link` with an optional single-use invitation. The parent can return a pending or suspended status without exporting any directory. `Sync` exchanges a revision and the fingerprints of currently eligible devices for a complete scoped directory and pending relay offers. An approved child opens an outbound `Attach` channel for each one-use relay handle. The parent checks the current device enrollment, scope, child identity, pairing and relay policy. The child accepts only the expected device fingerprint in the inner handshake. Control and attach channels have no file or administration RPC surface.
+
+The child maps each source group by parent fingerprint and group GUID to a separate local ID. A complete authenticated snapshot atomically replaces inherited memberships and preserves local groups, rules and blocks. A confirmed revocation or suspension withdraws inherited rights. Failed connections and incomplete snapshots have no expiry effect. Child-local rights survive parent-side removal. The parent stops discovery and relay access for blocked or out-of-scope devices. Discovery, pairing and relay code lives in `FederationHub.cs`, `FederationWorker.cs`, `FederationState.cs`, `FederatedConnections.cs` and `Shared/Federation.cs`.
+
 ## Network services and shared printers
 
 ### Discover shares on an authenticated RPC channel
@@ -660,7 +678,7 @@ See [wire and packet validation](../Shared/VpnProtocol.cs), [policy](../BijouSha
 
 The file and network protocol remains v7. Do not infer optional features from the application version or from a successful handshake. The following changes since 2.3.1 affect what a compatible client should expect.
 
-| Area | Behavior in 2.11.1 |
+| Area | Behavior in 3.0.0 |
 |---|---|
 | Link handling and connection limits | Opening a WAD link prompts for review. The server limits incomplete handshakes, cryptographic work and established sockets independently. The manual queue expires requests per source. |
 | Identity and accounting | Names can collide or change. Authenticated activity records carry the full device fingerprint alongside the label. Administrator actions and unverified attempts do not establish a device identity. The server retains daily UTC logs for one calendar month by default, configurable in days or months. A client should assume accessed paths, times, failures and transfer summaries can be logged. |

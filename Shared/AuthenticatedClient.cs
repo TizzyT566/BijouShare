@@ -34,8 +34,9 @@ public static class AuthenticatedClient
         string deviceName, byte[] privateKey, HybridKem identityKem, CancellationToken token, string expectedServerId, string? inviteCode = null) =>
         ConnectCoreAsync(socket, host, port, deviceId, deviceName, privateKey, identityKem, token, expectedServerId, inviteCode, true);
 
-    private static async Task<SecureTransport> ConnectCoreAsync(TcpClient socket, string host, int port, string deviceId,
-        string? deviceName, byte[] privateKey, HybridKem identityKem, CancellationToken token, string expectedServerId, string? inviteCode, bool binaryPayloads)
+    internal static async Task<SecureTransport> ConnectCoreAsync(TcpClient socket, string host, int port, string deviceId,
+        string? deviceName, byte[] privateKey, HybridKem identityKem, CancellationToken token, string expectedServerId, string? inviteCode, bool binaryPayloads,
+        Stream? connected = null, bool serverLink = false)
     {
         ServerIdentityNaming.ValidateId(expectedServerId);
         if (inviteCode is not null && (inviteCode.Length != 32 || inviteCode.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
@@ -47,8 +48,8 @@ public static class AuthenticatedClient
             throw new CryptographicException("Device ID does not match its public keys.");
 
         socket.NoDelay = true;
-        await socket.ConnectAsync(host, port, token);
-        var stream = socket.GetStream();
+        if (connected is null) await socket.ConnectAsync(host, port, token);
+        var stream = connected ?? socket.GetStream();
         var negotiationStart = TimeProvider.System.GetTimestamp();
         ServerHello server;
         byte[] material;
@@ -61,6 +62,7 @@ public static class AuthenticatedClient
             var hello = new ClientHello(Wire.Version, deviceId, RandomNumberGenerator.GetBytes(32), ephemeral.ExportSubjectPublicKeyInfo())
             {
                 CryptoSuite = Wire.CryptoSuite,
+                ServerLink = serverLink,
                 ClientPublicKey = Convert.ToBase64String(ecPublic),
                 IdentityMlKemPublicKey = kemPublic,
                 MlKemPublicKey = kem.ExportPublicKey(),

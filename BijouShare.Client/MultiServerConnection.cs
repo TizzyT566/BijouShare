@@ -355,10 +355,15 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         var revision = Volatile.Read(ref target.FailureRevision);
         try
         {
+            var route = target.Endpoint?.Route;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var ping = await target.Connection.CallAsync(new()
             {
                 Operation = "Ping"
             }, token: lifetime.Token);
+            if (target.Endpoint is { } endpoint)
+                endpoint.PingMs = route != null && ReferenceEquals(route, endpoint.Route)
+                    ? (int)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds : -1;
             if (target.FolderName is null)
             {
                 MarkUnavailable(target, "ServerUpgradeRequired");

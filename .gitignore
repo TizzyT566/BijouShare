@@ -7,6 +7,10 @@ artifacts/
 *.dll
 *.pdb
 *.msi
+*.apk
+*.aab
+*.keystore
+*.jks
 *.cab
 *.wixpdb
 *.user

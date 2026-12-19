@@ -28,6 +28,7 @@ public static class Wire
     public const int MaxHandshakeFrame = 16 * 1024;
     public const int LegacyMaxChunk = 256 * 1024;
     public const int MaxChunk = 1024 * 1024;
+    public const int MaxUpdateBytes = 128 * 1024 * 1024;
     public const int ArchiveReadSize = 256 * 1024;
     public const int ArchiveReadMilliseconds = 400;
     public const int MaxFrame = 2 * 1024 * 1024;
@@ -47,6 +48,9 @@ public static class Wire
 public sealed record EnrollmentRequest(string DeviceId, string DeviceName, string ClientPublicKey, string ClientMlKemPublicKey);
 public sealed record ClientHello(int Version, string DeviceId, byte[] Nonce, byte[] EphemeralPublicKey)
 {
+    // Bound into both proofs. Absence preserves the ordinary v7 transcript.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ServerLink { get; init; }
     public bool AllowGenerationRenewal { get; init; }
     public string? CryptoSuite { get; init; }
     public byte[]? MlKemPublicKey { get; init; }
@@ -241,7 +245,7 @@ public sealed record RpcRequest
             var read = Operation == "ReadClientUpdate";
             if (this != new RpcRequest { Operation = Operation, RequestId = RequestId,
                     Offset = read ? Offset : 0, Count = read ? Count : 0 } ||
-                read && (Offset is < 0 or >= ClientRelease.MaximumSize || Count is <= 0 or > Wire.MaxChunk))
+                read && (Offset is < 0 or >= Wire.MaxUpdateBytes || Count is <= 0 or > Wire.MaxChunk))
                 throw new ArgumentException("Invalid update request.");
             return;
         }
@@ -293,6 +297,8 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FederatedServer[]? Children { get; init; }
     [JsonIgnore] internal ArraySegment<byte> ReceivedPayload { get; init; }
     internal void ReleaseReceivedPayload()
     {

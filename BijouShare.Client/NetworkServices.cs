@@ -161,7 +161,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
                     var watched = Volatile.Read(ref watchUntil) >= Environment.TickCount64;
                     var enabledServers = settings.NetworkListenerSnapshot().Select(p => p.ServerId).ToHashSet();
                     if (vpns != null) enabledServers.UnionWith(vpns.WatchedServers());
-                    var endpoints = settings.ServerSnapshot().Where(s => watched || enabledServers.Contains(s.TrustedServerId!)).GroupBy(s => s.TrustedServerId!)
+                    var endpoints = settings.ServerSnapshot().Where(s => watched || s.ParentId == null && s.PresentedServerId != null || enabledServers.Contains(s.TrustedServerId!)).GroupBy(s => s.TrustedServerId!)
                         .Select(SelectEndpoint).ToArray();
                     var ids = endpoints.Select(e => e.TrustedServerId!).ToHashSet();
                     lock (gate)
@@ -226,6 +226,11 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
         {
             var reply = await connection.CallAsync(new() { Operation = "ListNetworkServices",
                 VpnVersion = VpnDhcp.Version, RasterPrintVersion = PrinterProtocol.Version }, token: token);
+            if (reply.Response.Children is { Length: > 0 } catalog && settings.DiscoverChildren(endpoint, catalog))
+            {
+                connections.Synchronize();
+                connections.RequestRefresh();
+            }
             services = reply.Response.NetworkServices ?? throw new RemoteException("Unsupported");
             availableVpns = reply.Response.VpnVersion == VpnDhcp.Version ? reply.Response.Vpns : null;
             availablePrinters = reply.Response.RasterPrintVersion == PrinterProtocol.Version ? reply.Response.Printers : null;
@@ -235,7 +240,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
                 services.DistinctBy(s => s.Id).Count() != services.Length)
                 throw new InvalidDataException("Invalid network service catalog.");
         }
-        catch (Exception ex) when (ex is IOException or SocketException or CryptographicException or InvalidDataException or
+        catch (Exception ex) when (ex is IOException or SocketException or CryptographicException or InvalidDataException or ArgumentException or
             OperationCanceledException or UnauthorizedAccessException or ObjectDisposedException or PlatformNotSupportedException)
         {
             if (token.IsCancellationRequested) return;

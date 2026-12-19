@@ -1,4 +1,7 @@
 using System.Security.Cryptography;
+#if BIJOU_MOBILE
+using SHA3_256 = BijouShare.Shared.MobileSha3;
+#endif
 
 namespace BijouShare.Shared;
 
@@ -13,7 +16,7 @@ public static class DeviceIdentity
             throw new CryptographicException("Expected canonical P-256 SubjectPublicKeyInfo.");
         if (mlKemPublic is not { Length: HybridKem.PublicKeySize })
             throw new CryptographicException("Expected an ML-KEM-768 encapsulation key.");
-        using var kem = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, mlKemPublic);
+        HybridKem.ValidatePublicKey(mlKemPublic);
         // P-256 canonical SPKI and ML-KEM-768 encapsulation keys have fixed encodings and sizes.
         return Convert.ToHexStringLower(SHA3_256.HashData([.. canonicalEc, .. mlKemPublic]));
     }

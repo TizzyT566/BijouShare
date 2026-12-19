@@ -13,6 +13,7 @@ if (launch.has('access')) {
 }
 const descriptions = {
   ServerBusy: ['Server busy', 'The server has reached its connection limit. Retrying automatically.', 'waiting'],
+  RelayUnavailable: ['Relay offline', 'Direct access and the parent relay are unavailable. Retrying automatically.', 'waiting'],
   PendingApproval: ['Awaiting approval', 'An administrator must approve this device and choose its groups.', 'waiting'],
   EnrollmentReplaced: ['Request replaced', 'Too many enrollment requests came from this address. A newer request replaced yours. Try again later or use a valid invite link.', 'waiting'],
   InviteRequired: ['Invite only', 'This server is invite only. Ask its administrator for a valid invite link, then paste the complete link into Connect a server.', 'blocked'],
@@ -206,7 +207,7 @@ function renderDrive(view, drive, servers) {
   const openDetails = new Set([...list.querySelectorAll('.server-card details[open]')].map(details => {
     const card = details.closest('.server-card'); return `${card.dataset.host}\n${card.dataset.port}`;
   }));
-  const actions = ['[data-remove]', 'summary'];
+  const actions = ['[data-remove]', '[data-restore-children]', 'summary'];
   const focusedControl = list.contains(document.activeElement) ? document.activeElement.closest(actions.join(',')) : null;
   const focusedCard = focusedControl?.closest('.server-card');
   const focusedKey = focusedCard ? `${focusedCard.dataset.host}\n${focusedCard.dataset.port}` : null;
@@ -215,16 +216,20 @@ function renderDrive(view, drive, servers) {
     const [label, detail, style] = server.connected
       ? ['Connected', '', 'connected']
       : (descriptions[server.error] || descriptions.Waiting);
+    const timing = server.pingMs >= 0 ? `${server.pingMs} ms ping` : `${server.route?.setupMs} ms setup`;
+    const route = server.route ? ` · ${server.route.type} · ${timing}` : '';
+    const origin = server.parentId ? `Linked through ${server.parentName || server.parentId.slice(0, 16)}` : `${server.host}:${server.port}`;
     const endpointAttributes = `data-host="${escapeHtml(server.host)}" data-port="${server.port}"`;
     const folder = server.folderName ? `<p class="folder"><span class="bi bi-folder" aria-hidden="true"></span><code>${escapeHtml(drive.mountPoint)}${escapeHtml(server.folderName)}\\</code>${server.connected ? '' : '<span class="folder-note">Available when connected</span>'}</p>` : '';
     const trustDetails = server.trustedServerId ? `<details${openDetails.has(`${server.host}\n${server.port}`) ? ' open' : ''}><summary>${server.connected ? 'Verified server fingerprint' : 'Server fingerprint from link'}</summary><p class="server-digest">${escapeHtml(server.trustedServerId)}</p></details>` : '';
     const icon = {connected:'check', waiting:'clock', blocked:'alert'}[style] || 'network';
     return `<article class="server-card" ${endpointAttributes}>
       <span class="server-icon"><span class="bi bi-server" aria-hidden="true"></span></span>
-      <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint">${escapeHtml(server.host)}:${server.port}</p></div>
+      <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint">${escapeHtml(origin + route)}</p></div>
       <span class="status ${style}"><span class="bi bi-${icon}" aria-hidden="true"></span>${label}</span>
       <div class="server-info">${folder}${detail ? `<p class="server-description">${escapeHtml(detail)}</p>` : ''}
-        <div class="server-actions">${trustDetails}<button type="button" data-remove ${endpointAttributes} aria-label="Disconnect ${escapeHtml(server.serverName || server.host)}">Disconnect</button></div>
+        <div class="server-actions">${trustDetails}${server.hiddenChildren ? `<button type="button" data-restore-children ${endpointAttributes}>Restore linked servers (${server.hiddenChildren})</button>` : ''}
+          <button type="button" data-remove ${endpointAttributes} aria-label="Disconnect ${escapeHtml(server.serverName || server.host)}">Disconnect</button></div>
       </div></article>`;
   }).join('') : '<div class="empty"><span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span><div><strong>No servers on this drive</strong><p>Connect a server to see its folders in File Explorer.</p></div></div>';
   if (focusedKey) [...list.querySelectorAll('.server-card')]
@@ -254,7 +259,7 @@ function renderAddDrive() {
   $('#pending-list').replaceChildren(...pending.map(server => {
     const row = document.createElement('li');
     const label = document.createElement('span');
-    label.textContent = server.host + ':' + server.port;
+    label.textContent = server.parentId ? server.serverName + ' · Linked server' : server.host + ':' + server.port;
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = 'Remove';
@@ -526,10 +531,18 @@ $('#drive-panels').addEventListener('click', async event => {
     });
     return;
   }
+  const restore = event.target.closest('[data-restore-children]');
+  if (restore) {
+    await submit(restore, panel.querySelector('.remove-drive-error'), async () => {
+      render(await api('/servers/restore-children', 'POST', {host:restore.dataset.host, port:Number(restore.dataset.port), mountPoint:panel.dataset.mountPoint}));
+      toast('Linked servers will reappear when the parent next advertises them.');
+    });
+    return;
+  }
   const removeServer = event.target.closest('[data-remove]');
   if (!removeServer) return;
   selectedRemoval = {host:removeServer.dataset.host, port:Number(removeServer.dataset.port), mountPoint:panel.dataset.mountPoint};
-  $('#remove-name').textContent = selectedRemoval.host + ':' + selectedRemoval.port;
+  $('#remove-name').textContent = removeServer.closest('.server-card').querySelector('h3').textContent;
   $('#remove-error').textContent = '';
   $('#remove-dialog').showModal();
   $('#cancel-remove').focus();

@@ -18,7 +18,7 @@ Invariants throughout: no unauthenticated revocation, no downgrade, no old-key g
 
 ## Protocol and ownership (phases 3–6)
 
-**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 2.11.1 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
+**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 3.0.0 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
 
 ### Authenticated negotiation
 

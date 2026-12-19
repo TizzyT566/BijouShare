@@ -7,7 +7,7 @@ namespace BijouShare.Shared;
 // command line, or other publisher-controlled installer instructions.
 internal sealed record ClientRelease(Version Version, int Size, byte[] Digest)
 {
-    internal const int MaximumSize = 128 * 1024 * 1024;
+    internal const int MaximumSize = Wire.MaxUpdateBytes;
     internal const int HeaderSize = 50;
     internal const int ManifestSize = HeaderSize + 3309;
     internal const string KeyFile = "ClientUpdate.pub", PackageFile = "ClientUpdate.msi", ManifestFile = "ClientUpdate.sig";

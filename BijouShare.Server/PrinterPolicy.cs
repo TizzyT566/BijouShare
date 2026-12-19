@@ -17,7 +17,7 @@ public sealed partial class StateStore
 
     private static bool CanPrint(ServerState state, Device device, Guid shareId)
     {
-        var allowed = device.GroupIds.Contains(AdministratorGroupId);
+        var allowed = Administrator(state, device);
         foreach (var rule in state.Rules)
         {
             if (!rule.AppliesToShare(shareId) || !device.GroupIds.Contains(rule.GroupId)) continue;

@@ -190,7 +190,7 @@ function renderGroup(group) {
     <div class="group-row">${edit?.kind === 'name' ? groupNameForm(edit, false) :
       `<button type="button" class="group-toggle" data-group-action="toggle" aria-expanded="${open}" aria-controls="group-detail-${id}">${icon('chevron')}<strong>${escapeHtml(group.name)}</strong></button>`}
     <span class="group-counts">${groupCount(members, 'device')} <span aria-hidden="true">·</span> ${admin ? 'Full control' : groupCount(rules.length, 'rule')}</span>
-    ${admin ? `<span class="group-permanent">${icon('lock')}Permanent</span>` : `<div class="group-actions">${edit?.kind === 'name' ? '' : groupButton('rename', 'Rename', {disabled: Boolean(edit)})}${groupButton('delete-group', 'Delete', {disabled: Boolean(edit)})}</div>`}</div>
+    ${group.inherited ? `<span class="group-permanent" title="${escapeHtml(group.inherited.parent)}">${icon('lock')}Parent · ${escapeHtml(group.inherited.parent.slice(0,8))}</span>` : admin ? `<span class="group-permanent">${icon('lock')}Permanent</span>` : `<div class="group-actions">${edit?.kind === 'name' ? '' : groupButton('rename', 'Rename', {disabled: Boolean(edit)})}${groupButton('delete-group', 'Delete', {disabled: Boolean(edit)})}</div>`}</div>
     <div class="group-detail" id="group-detail-${id}" ${open ? '' : 'hidden'}>${detail}</div>${groupError(edit)}</fieldset>`;
 }
 

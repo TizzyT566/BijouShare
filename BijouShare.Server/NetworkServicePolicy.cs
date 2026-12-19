@@ -58,7 +58,7 @@ public sealed partial class StateStore
 
     private static NetworkServiceAccess NetworkAccess(ServerState state, Device current, Guid shareId)
     {
-        var allow = current.GroupIds.Contains(AdministratorGroupId) ? NetworkServiceAccess.Both : NetworkServiceAccess.None;
+        var allow = Administrator(state, current) ? NetworkServiceAccess.Both : NetworkServiceAccess.None;
         var deny = NetworkServiceAccess.None;
         foreach (var rule in state.Rules)
         {

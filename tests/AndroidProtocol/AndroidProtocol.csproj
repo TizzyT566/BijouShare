@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <DefineConstants>$(DefineConstants);BIJOU_MOBILE</DefineConstants>
+  </PropertyGroup>
+  <Import Project="../../BijouShare.Android/Protocol.props" />
+  <ItemGroup>
+    <Compile Include="../../BijouShare.Android/Core/**/*.cs" />
+    <Using Include="Microsoft.Extensions.Logging" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+  </ItemGroup>
+</Project>

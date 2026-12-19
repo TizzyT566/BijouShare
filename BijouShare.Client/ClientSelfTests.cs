@@ -115,6 +115,22 @@ internal static class ClientSelfTests
         using var serverKey = KeyAgreement.NewKey();
         Reject<ArgumentException>(() => ClientCommandLine.Parse(["--import-enrollment", "old.json"]), "A classical enrollment bundle cannot establish a v6 server identity");
         MultiServerSettings(Check);
+        var directory = ClientSettings.Create("Client test");
+        directory.AddDrive("X:", "Projects");
+        var parentEndpoint = directory.AddServer("parent.example", 7443, null, trustedServerId: new string('a', 64));
+        var advertised = new FederatedServer(new string('b', 64), "Studio", [new("studio.example", 7443)], true);
+        Check(directory.DiscoverChildren(parentEndpoint, [advertised]) && !directory.DiscoverChildren(parentEndpoint, [advertised]) &&
+            directory.ServerSnapshot(@"X:\").Length == 2, "Child discovery is idempotent and scoped to the parent drive");
+        var saved = Wire.Decode<ClientSettings>(Wire.Encode(directory));
+        saved.Validate();
+        var linked = saved.Servers.Single(x => x.ParentId != null);
+        Check(linked.TrustedServerId == advertised.Id && linked.Federation!.Addresses.Single() == advertised.Addresses.Single() &&
+            !saved.DiscoverChildren(linked, [advertised]), "Child pins survive restart and children cannot advertise grandchildren");
+        Check(saved.RemoveServer(linked.Host, linked.Port) && !saved.DiscoverChildren(saved.Servers.Single(), [advertised]),
+            "A disconnected child stays hidden across discovery polls");
+        saved.RestoreChildren(parentEndpoint.Host, parentEndpoint.Port, null);
+        Check(saved.DiscoverChildren(saved.Servers.Single(), [advertised]) && saved.RemoveServer(parentEndpoint.Host, parentEndpoint.Port) &&
+            saved.Servers.Single().TrustedServerId == advertised.Id, "Restored children keep direct endpoints when the parent is removed");
         Reject<ArgumentException>(() => StorageLease.Acquire("relative-data-directory").Dispose(), "A relative state directory is rejected before changing filesystem permissions");
 
         var listener = new TcpListener(IPAddress.Loopback, 0);

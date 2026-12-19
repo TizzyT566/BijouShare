@@ -4,6 +4,8 @@
 
 BijouShare shares files, folders, entire Windows drives, printers, TCP or UDP services, and private VPNs. File shares open in Explorer, shared printers appear in the Windows Print dialog, and network services listen on a local port you choose. Each Windows user has their own connections and device identity. Administrators manage access through groups in the server console.
 
+The [Android client](docs/android.md) connects to the same server. It integrates with the Android file picker and print dialog, opens local TCP and UDP listeners, and joins private VPNs. It has its own [Android build project](BijouShare.Android/BijouShare.Android.csproj) so building the Windows solution does not require the Android SDK.
+
 ## Screenshots
 
 The BijouShare **2.0.14** consoles are shown below with sample devices and shares. The version under the BijouShare logo identifies the running client or server.
@@ -82,6 +84,15 @@ An **OK** print entry in server **Activity** means the Windows spooler accepted 
 - **Require an invite for new devices.** New servers start in invite-only mode. A new device needs a valid invite to enroll. The client explains a rejection in its console and sends a tray notification. Previously approved devices can reconnect with their existing identity.
 - **Manage access after enrollment.** Change a device’s groups, disable it, or re-enable it. The server checks the current authorization on file requests, including requests on existing connections.
 
+### Server federation
+
+A parent server can introduce approved devices to multiple independent child servers. Each child has one parent and can also enroll its own devices. A child cannot have children of its own. The child receives names, public device keys and group memberships within the scope you choose. Private keys, administrator credentials, shares, rules and management rights stay on their original server.
+
+- **Assign access on the child.** Inherited groups are read-only. Give them permissions on the child’s files, network services, printers or VPNs. The built-in **All** rule covers only that server. Parent administrators have no automatic privileges on the child. The child owner can explicitly grant them full control. The usual local deny rules still apply.
+- **Keep access during outages.** The child stores the last confirmed directory on disk without an expiration time. Previously discovered clients can connect directly while the parent is down. If the parent blocks a device, removes a membership or narrows the exported groups, the next successful synchronization withdraws the affected inherited rights. Independent child-local groups remain. To stop all access immediately, block the device on the child itself.
+- **Prefer a direct connection.** Each accessible child appears alongside the parent on the same drive under its own name and fingerprint. The client tries the configured child addresses first. If they are unreachable, it can relay through the parent using a separate encrypted session with the child. The parent can see endpoints, identities, traffic volume and timing. It forwards encrypted payloads. A relay needs both servers online. Relayed VPNs use the encrypted TCP path.
+- **Control relay use.** The parent can turn off relaying or set an aggregate bandwidth limit per child. The client console shows which route is active. Disconnecting a child hides it on that drive. Use **Restore linked servers** on the parent card to discover it again.
+
 ### Groups and permissions
 
 - **Assign access through groups.** A device can belong to several groups. Devices with no groups have no share access. Manage memberships from **Devices** and edit share permissions directly from **Groups**.
@@ -142,7 +153,7 @@ flowchart LR
     S -->|Print permission| Q["Server printer and driver"]
 ```
 
-**Version 2.11.1** includes Dokan in the offline x64 client installer. Signed client updates delivered by connected servers leave the installed driver alone.
+**Version 3.0.0** introduces [server federation](#server-federation). Server Setup also lets you keep or change the Windows service account when upgrading. The offline x64 client installer includes Dokan, and signed client updates delivered by connected servers leave the installed driver alone.
 
 **Use 2.9.0 or later on both endpoints for live stream recovery.** Earlier versions can still connect, but both ends must negotiate relay resumption to keep streams open during key rotation. Saved VPN joins from 2.8.3 and 2.8.4 carry over. When upgrading from an earlier version, join each VPN once to save it for future restarts and updates. The existing v7 file and network protocol remains compatible. Back up server state before upgrading. Servers with VPNs or VPN rules use schema 11, which earlier releases cannot load. Upgrading from 2.8.0 clears the old VPN port rules and keeps the shares. VPNs covered by a previous deny are switched off for review. Recreate the desired VPN rules in Groups before re-enabling those shares. Printer discovery requires support for the new raster protocol. There is no legacy print fallback. Existing device keys, server fingerprints, links and enrollments stay valid. Plan for a server restart and reopen active files after upgrading.
 
@@ -182,15 +193,25 @@ The service verifies the release signature and package digest before staging and
 
 ## Setup
 
-1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-2.11.1-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Administrator** as the Windows service account. For Administrator, enter the password for the local Windows account shown. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
+1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-3.0.0-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Local administrator** as the Windows service account. For a local administrator, enter the account’s Windows username and password. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
 2. **Publish a share.** Choose **Shares → Add share**, name the share, and enter its local path. Give the server's Windows account (by default, **LOCAL SERVICE**) the NTFS access it needs there. Under **Groups**, add a group and set its permissions for that share. [Changing the server service account](#changing-the-server-service-account)
 3. **Invite the client.** On **Overview**, enter a LAN hostname or IP address the client can reach. Under **Invites → Create invite**, select the group and set the use limit and expiration. Send the complete invite link through a trusted channel. It contains the server fingerprint and a code that approves the device.
-4. **Install the client.** Run `BijouShare.Client-2.11.1-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
+4. **Install the client.** Run `BijouShare.Client-3.0.0-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
 5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and browse to the server folder and share.
 
 For manual approval, open **Settings → Device enrollment**, turn off **Invite only**, and save. In step 3, send the connection link from **Overview → Connect a client → Copy link**. After the client connects, open **Devices**, choose its groups, and approve it. Turning **Invite only** back on pauses manual approval, including requests already waiting. Upgrades preserve your existing enrollment setting.
 
 To change ports, open **Settings → Listening ports** on the server. The file service defaults to TCP **7443** and the local web UI to **5080**. After a web UI port change, the console reopens on the new port and the tray icon uses that address. Keep the web port private. Remote and proxied management are unsupported.
+
+### Link a child server
+
+1. Install 3.0.0 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
+2. On the parent, open **Federation → Invite a child server**. Enter the parent hostname reachable from the child, select the groups to export, then enter the child’s LAN and/or public address as reachable from clients. Both addresses are optional if you enable the relay. Use each server’s file service port.
+3. Create a single-use invitation and deliver it privately to the child operator. On the child, paste it under **Federation → Connect to a parent**. Confirm the full parent fingerprint with its owner. Leave Administrator trust off unless you intend to delegate full control.
+4. If approval is required, verify the child fingerprint on the parent before clicking **Approve**. On the child, open **Groups**, expand a group marked **Parent**, and add a rule for a child share. Alternatively, add an adopted device to a local group under **Devices**.
+5. Clients already connected to the parent discover eligible children automatically. No additional device invitation is needed. Local ports, printers and VPNs still require their usual client actions. When the parent is offline, new clients cannot discover a child through it.
+
+Suspending a link stops discovery and relaying. Revoking it requires a new invitation to pair again. An offline child cannot learn of a change until it contacts the parent. Disconnecting a parent on the child withdraws inherited access locally.
 
 ### Dokan installation and maintenance
 
@@ -212,22 +233,30 @@ For unattended installation, run either installer from an elevated terminal with
 
 ### Changing the server service account
 
-To switch an **already installed** server to the built-in local Windows Administrator account, finish any active transfers and run this from the folder containing Server Setup:
+Finish active transfers before upgrading. Setup restarts the service and Windows may ask for elevation. On an interactive upgrade, **Update** stays disabled until you choose how the service will sign in.
+
+- **Keep current account and credentials** uses the displayed Windows account without requesting its password. This works for accounts configured in Windows Services too.
+- **Use new credentials** lets you enter a different local administrator or update the current administrator’s password. Enter an existing Windows username and its password. Setup checks the credentials before installing and changes the service logon only after the update succeeds.
+- **Switch to Local Service** uses the built-in account without a password. This option appears when the service uses another account. Check that Local Service has access to the shared files and printers.
+
+Unattended upgrades and repairs keep the current account. A fresh unattended installation or a repair that recreates a missing service uses **Local Service**. Uninstalling removes the service registration. BijouShare saves no copy of the password.
+
+To enter local administrator credentials without upgrading, finish active transfers and run this from the folder containing Server Setup.
 
 ```powershell
-.\BijouShare.Server-2.11.1-win-x64-Setup.exe /serviceaccount
+.\BijouShare.Server-3.0.0-win-x64-Setup.exe /serviceaccount
 ```
 
-Approve elevation and enter the displayed account’s Windows password. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The built-in Administrator must be enabled and have a password. Setup recognizes a renamed account by its Windows identity. The web console has its own administrator login.
+Approve elevation and enter the Windows username and password. Setup suggests the built-in Administrator when it is enabled, including when it has been renamed. You can enter another local administrator. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The web console has its own administrator login.
 
-For an interactive upgrade, select Administrator again and enter the password to keep that account. Unattended installations use the Local Service default. To use another Windows account or change back to Local Service, use the service’s **Log On** tab.
+To use another Windows account or change back to Local Service, use the service’s **Log On** tab.
 
 If a device can browse a share but cannot create a folder, check **Activity** in the server web UI for the failed operation. For an NTFS denial, you can grant the service account **Create folders / append data** on the affected directory. If you choose to run the service under an existing Windows administrator account, follow these steps on the server PC. This gives the entire server process local administrator privileges. BijouShare still enforces its device and group rules.
 
 1. Open **Services** from Start using **Run as administrator**. Elevating the BijouShare tray shortcut only elevates the tray.
 2. Open **BijouShare Server → Properties → Log On → This account**. Enter `.\YourAdminUser`, replacing `YourAdminUser` with the local administrator's username. Enter and confirm the account password. Windows Hello PINs cannot be used for service logon.
 3. Click **Apply → OK**. Keep the startup type set to **Automatic**. Once active transfers finish, right-click **BijouShare Server** and select **Restart**.
-4. Open **Shares** in the server web UI. Check that **Windows accesses these paths as** shows the selected account, then retry the operation from the client. Check this setting again after an installer upgrade, which can restore the default `NT AUTHORITY\LocalService` account.
+4. Open **Shares** in the server web UI. Check that **Windows accesses these paths as** shows the selected account, then retry the operation from the client.
 
 ## Build from source
 

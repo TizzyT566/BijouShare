@@ -81,6 +81,95 @@ function Get-InstallDirectoryPath([hashtable]$Rows, [string]$Id) {
     $parts -join '\'
 }
 
+function Test-ServerAccountDialog($Assembly) {
+    # Exercise the actual controls without displaying a window, attempting a
+    # Windows logon, or changing any service or account policy.
+    Add-Type -AssemblyName System.Windows.Forms
+    $type = $Assembly.GetType('BijouShare.Installer.ServerInstallAccount+AccountDialog', $true)
+    $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+    $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-500')
+    $local = 'NT AUTHORITY\LocalService'
+    foreach ($previous in $null, $local, 'PC\OldAdmin', 'DOMAIN\Service') {
+        foreach ($choice in 'Keep','Local') {
+            if (($previous -eq $local -and $choice -eq 'Local') -or (!$previous -and $choice -eq 'Keep')) { continue }
+            $form = [Activator]::CreateInstance($type, $flags, $null, @($previous,$false,'Admin',$sid,$null), $null)
+            try {
+                $keep = $type.GetField('keep', $flags).GetValue($form)
+                $service = $type.GetField('localService', $flags).GetValue($form)
+                $change = $type.GetField('administrator', $flags).GetValue($form)
+                $user = $type.GetField('username', $flags).GetValue($form)
+                $password = $type.GetField('password', $flags).GetValue($form)
+                if ($previous) {
+                    Confirm-Check (!$keep.Checked -and !$change.Checked -and (!$service -or !$service.Checked) -and
+                        !$form.AcceptButton.Enabled) 'Upgrade requires a deliberate choice'
+                    Confirm-Check ($form.Controls[0].Controls.Text -contains $previous) 'The current Windows identity is displayed'
+                } else {
+                    Confirm-Check (!$keep -and $service.Checked -and $form.AcceptButton.Enabled) 'Fresh setup defaults to Local Service'
+                }
+                $change.Checked = $true
+                Confirm-Check ($password.Enabled -and $user.Enabled -and $password.UseSystemPasswordChar -and
+                    !$form.AcceptButton.Enabled) 'New credentials require a username and masked password'
+                $null = $password.Handle
+                $password.Text = 'synthetic test input'
+                Confirm-Check ($form.AcceptButton.Enabled) 'Complete credentials enable the next step'
+                $user.Text = 'OtherAdmin'
+                Confirm-Check (!$password.TextLength -and !$form.AcceptButton.Enabled) 'Changing usernames clears the password'
+                $password.Text = 'synthetic test input'
+                if ($choice -eq 'Keep') { $keep.Checked = $true } else { $service.Checked = $true }
+                Confirm-Check (!$password.TextLength -and !$password.Enabled -and !$user.Enabled -and
+                    $form.AcceptButton.Enabled) 'Leaving new credentials clears the entry and disables credential fields'
+                $null = $type.GetMethod('Submit', $flags).Invoke($form, $null)
+                $selected = $type.GetProperty('Selection', $flags).GetValue($form)
+                Confirm-Check ($form.DialogResult -eq 'OK' -and (($choice -eq 'Keep') -eq ($null -eq $selected))) 'Reusing credentials is distinct from changing to Local Service'
+                if ($selected) {
+                    Confirm-Check ($selected.GetType().GetProperty('AccountName', $flags).GetValue($selected) -eq $local) 'Explicit Local Service account'
+                    $selected.Dispose()
+                }
+            } finally { $form.Dispose() }
+        }
+    }
+}
+
+function Test-ServerServiceActions($Installer, [string]$Package, [hashtable]$Conditions) {
+    # Let Windows Installer evaluate the actual compiled conditions without running
+    # any actions. Ignore this PC's installed products and use synthetic properties.
+    $level = Invoke-MsiMember $Installer UILevel $null GetProperty
+    $session = $null
+    try {
+        $null = Invoke-MsiMember $Installer UILevel @(2) SetProperty
+        $session = Invoke-MsiMember $Installer OpenPackage @($Package, 1)
+        foreach ($mode in 'New','Upgrade','ChangeLogon','Repair','RepairMissing','RetireOldVersion','Uninstall') {
+            $existing = $mode -notin 'New','RepairMissing'
+            $remove = $mode -in 'Uninstall','RetireOldVersion'
+            $values = @{
+                EXISTING_SERVICE = $(if ($existing) { '"C:\Program Files\BijouShare\Server\BijouShare.Server.exe"' } else { '' })
+                WIX_UPGRADE_DETECTED = $(if ($mode -in 'Upgrade','ChangeLogon') { '1' } else { '' })
+                BIJOUCHANGELOGON = $(if ($mode -eq 'ChangeLogon') { '1' } else { '' })
+                Installed = $(if ($mode -in 'New','Upgrade','ChangeLogon') { '' } else { '1' })
+                REINSTALL = $(if ($mode -like 'Repair*') { 'ALL' } else { '' })
+                REMOVE = $(if ($remove) { 'ALL' } else { '' })
+                UPGRADINGPRODUCTCODE = $(if ($mode -eq 'RetireOldVersion') { '1' } else { '' })
+            }
+            foreach ($item in $values.GetEnumerator()) {
+                $null = Invoke-MsiMember $session Property @($item.Key, $item.Value) SetProperty
+            }
+            $expected = @{
+                InstallServices = !$existing
+                DeleteServices = $mode -eq 'Uninstall'
+                StopServices = $mode -ne 'RetireOldVersion'
+                StartServices = $mode -ne 'ChangeLogon'
+            }
+            foreach ($action in $expected.Keys) {
+                $result = Invoke-MsiMember $session EvaluateCondition @($Conditions[$action])
+                Confirm-Check ($result -eq [int]$expected[$action]) "Server $mode condition for $action"
+            }
+        }
+    } finally {
+        if ($null -ne $session) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($session) }
+        $null = Invoke-MsiMember $Installer UILevel @($level) SetProperty
+    }
+}
+
 function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) {
     $properties = @{}
     foreach ($row in Read-MsiTable $Database Property @('Property','Value')) { $properties[$row.Property] = $row.Value }
@@ -105,6 +194,7 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
         Confirm-Check ($properties.BIJOUSERVICEACCOUNT -ceq 'NT AUTHORITY\LocalService' -and !$properties.ContainsKey('BIJOUSERVICEPASSWORD')) 'Unattended setup defaults to LocalService with no embedded password'
         $secure = $properties.SecureCustomProperties -split ';'
         Confirm-Check ('BIJOUSERVICEACCOUNT' -cin $secure -and 'BIJOUSERVICEPASSWORD' -cin $secure) 'Server credentials reach the elevated MSI transaction'
+        Confirm-Check ('BIJOUCHANGELOGON' -cin $secure -and !$properties.ContainsKey('BIJOUCHANGELOGON')) 'Only an explicit logon change defers service startup'
         Confirm-Check ('BIJOUSERVICEPASSWORD' -cin ($properties.MsiHiddenProperties -split ';')) 'MSI logging hides the service password'
     }
     $control = @(Read-MsiTable $Database ServiceControl @('Name','Event','Component_','Wait'))
@@ -133,6 +223,18 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
     Confirm-Check ($shortcut.Count -eq 1 -and $shortcut[0].Name.Split('|')[-1] -eq "BijouShare $Role") "$Role Start menu entry"
     $storageActions = @(Read-MsiTable $Database CustomAction @('Action','Type','Source','Target') | Where-Object Action -eq 'PrepareServiceStorage')
     if ($Role -eq 'Server') {
+        # 2.11.1 and older packages delete the service if their ServiceHost component
+        # loses its last reference. Keep the same component and register it first.
+        $hostComponent = @(Read-MsiTable $Database Component @('Component','ComponentId') | Where-Object Component -eq $service.Component_)
+        Confirm-Check ($properties.UpgradeCode -eq '{E40ACDB5-8674-4E21-9E79-69B1483CDF63}' -and
+            $hostComponent.Count -eq 1 -and $hostComponent[0].ComponentId -eq '{50A798FF-8F3D-563C-AD3C-C04D870AC477}') 'Server retains the existing MSI service component'
+        Confirm-Check ($sequence.ProcessComponents -lt $sequence.InstallExecute -and $sequence.StartServices -lt $sequence.InstallExecute -and
+            $sequence.InstallExecute -lt $sequence.RemoveExistingProducts -and $sequence.RemoveExistingProducts -lt $sequence.InstallFinalize) 'Server registers its service component before removing the old product within the transaction'
+        $search = @(Read-MsiTable $Database AppSearch @('Property','Signature_') | Where-Object Property -eq 'EXISTING_SERVICE')
+        $locator = @(Read-MsiTable $Database RegLocator @('Signature_','Root','Key','Name','Type') | Where-Object Signature_ -eq $search[0].Signature_)
+        Confirm-Check ($locator.Count -eq 1 -and $locator[0].Root -eq 2 -and $locator[0].Key -eq 'SYSTEM\CurrentControlSet\Services\BijouShare.Server' -and
+            $locator[0].Name -eq 'ImagePath' -and $locator[0].Type -eq 18 -and $sequence.AppSearch -lt $sequence.InstallServices) 'Server detects its installed 64-bit service before registration'
+        Test-ServerServiceActions $installer (Join-Path $Scratch 'package.msi') $conditions
         Confirm-Check ($registry.Where({ $_.Root -eq 2 -and $_.Key -eq 'Software\Microsoft\Windows\CurrentVersion\Run' -and $_.Name -eq 'BijouShare.Server.Tray' -and $_.Value -ceq '"[#ServerTrayExe]" --tray-only' }).Count -eq 1) 'Server tray at sign-in'
         Confirm-Check ($shortcut[0].Arguments -eq '--tray-only' -and $shortcut[0].Component_ -eq 'ServerTrayHost') 'Server Start menu opens the dedicated tray executable'
         Confirm-Check ($storageActions.Count -eq 1 -and [int]$storageActions[0].Type -eq 3090 -and $storageActions[0].Source -eq 'ServiceExe' -and
@@ -140,6 +242,7 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
             $sequence.PrepareServiceStorage -lt $sequence.StartServices -and $conditions.PrepareServiceStorage -match '\$ServiceHost\s*=\s*3') 'Server prepares private storage as SYSTEM before first service start'
         Confirm-Check ($guards.Where({ $_.Description -match 'Dokan' }).Count -eq 0) 'Server package runs independently of the Dokan driver'
     } else {
+        Confirm-Check ($sequence.RemoveExistingProducts -lt $sequence.ProcessComponents) 'Client still removes its previous version before installing'
         $cleanup = @(Read-MsiTable $Database CustomAction @('Action','Type','Source','Target') | Where-Object Action -eq 'CleanupNetworkFilters')
         Confirm-Check ($cleanup.Count -eq 1 -and [int]$cleanup[0].Type -eq 3090 -and $cleanup[0].Source -eq 'ServiceExe' -and
             $cleanup[0].Target -eq '--cleanup-network-filters' -and $sequence.CleanupNetworkFilters -gt $sequence.StopServices -and
@@ -240,6 +343,8 @@ try {
             [PackageInspection]::CheckDokanFlow($assembly)
             Write-Output 'Verified embedded Dokan x64 package, hash rejection, prerequisite detection, repair, restart and uninstall paths.'
         } else {
+            [PackageInspection]::CheckServerConfirmation($assembly)
+            Test-ServerAccountDialog $assembly
             Confirm-Check ($null -eq $assembly.GetType('BijouShare.Installer.DokanPrerequisite') -and
                 $assembly.GetManifestResourceNames() -notcontains 'BijouShare.Dokan.x64.msi') 'Server bootstrapper has no client driver prerequisite'
         }

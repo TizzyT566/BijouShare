@@ -95,7 +95,7 @@ public sealed partial class StateStore
 
     private static void ValidateInviteGroups(ServerState state, Guid[] groupIds)
     {
-        ValidateGroups(state, groupIds);
+        DemandLocalGroups(state, groupIds);
         if (groupIds.Contains(AdministratorGroupId))
             throw new ArgumentException("Invites cannot grant membership in the Administrator group. Assign it directly to an approved device.");
     }

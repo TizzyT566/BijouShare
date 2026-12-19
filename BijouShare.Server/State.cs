@@ -73,6 +73,7 @@ public sealed record PendingDevice(Guid Id, string Name, string ClientPublicKey,
 public sealed record AdminCredential(string Name, byte[] Salt, byte[] Hash, string Algorithm = "PBKDF2-HMAC-SHA3-256");
 public sealed class ServerState
 {
+    public FederationState Federation { get; set; } = new();
     public int SchemaVersion { get; set; } = 9;
     public int? FilePort { get; set; }
     public int? WebPort { get; set; }
@@ -170,8 +171,10 @@ public sealed partial class StateStore
         using var document = JsonDocument.Parse(bytes);
         if (document.RootElement.ValueKind != JsonValueKind.Object ||
             !document.RootElement.TryGetProperty("schemaVersion", out var version) ||
-            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (6 or 7 or 8 or 9 or 10 or 11))
+            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (6 or 7 or 8 or 9 or 10 or 11 or 12))
             throw new InvalidDataException("Unsupported server state format.");
+        if (number == 12 && (!document.RootElement.TryGetProperty("federation", out var federation) || federation.ValueKind != JsonValueKind.Object))
+            throw new InvalidDataException("Missing federation state.");
         if (number >= 10 && (!document.RootElement.TryGetProperty("vpns", out var vpns) || vpns.ValueKind != JsonValueKind.Array ||
             !document.RootElement.TryGetProperty("rules", out var rules) || rules.ValueKind != JsonValueKind.Array ||
             rules.EnumerateArray().Any(r => r.ValueKind != JsonValueKind.Object || !r.TryGetProperty("vpnRules", out var ports) ||
@@ -229,6 +232,8 @@ public sealed partial class StateStore
             RemoveExpired(copy, EnrollmentNow);
             var result = update(copy);
             // Keep pre-VPN state readable by older servers until the first VPN or VPN rule is saved.
+            if (copy.Federation.Parent != null || copy.Federation.Children.Count + copy.Federation.Invitations.Count + copy.Federation.Groups.Count + copy.Federation.Devices.Count > 0)
+                copy.SchemaVersion = 12;
             if (copy.SchemaVersion == 9 && (copy.Vpns?.Count > 0 || copy.Rules?.Any(r => r?.VpnRules?.Length > 0) == true))
                 copy.SchemaVersion = 11;
             Validate(copy);
@@ -385,7 +390,7 @@ public sealed partial class StateStore
     {
         if (!device.Enabled || !s.Shares.Any(share => share.Id == shareId && share.Enabled))
             return Permission.None;
-        var allow = device.GroupIds.Contains(AdministratorGroupId) ? Permission.FullControl : Permission.None;
+        var allow = Administrator(s, device) ? Permission.FullControl : Permission.None;
         var deny = Permission.None;
         foreach (var rule in s.Rules.Where(x => x.AppliesToShare(shareId) && device.GroupIds.Contains(x.GroupId)))
         {
@@ -541,7 +546,7 @@ public sealed partial class StateStore
             throw new ArgumentException("This request was replaced. Refresh and review the new request before approving it.");
         if (!string.Equals(pending.PublicIdentity, expectedFingerprint, StringComparison.Ordinal))
             throw new ArgumentException("The pending device identity changed. Refresh and verify its fingerprint again.");
-        ValidateGroups(s, groupIds);
+        DemandLocalGroups(s, groupIds);
         var binding = new DeviceBinding(id, pending.PublicIdentity, pending.ClientPublicKey, pending.ClientMlKemPublicKey);
         return CompleteEnrollment(s, binding, pending.Name, groupIds);
     });
@@ -599,6 +604,8 @@ public sealed partial class StateStore
             if (index < 0)
                 throw new ArgumentException("Only a blocked device can be removed. Refresh the device list.");
             var removed = s.Devices[index];
+            s.Federation.Devices.Remove(id);
+            s.Federation.Active.Remove(id);
             s.Devices.RemoveAt(index);
             return (removed.PublicIdentity, removed.EnrollmentId);
         });
@@ -610,7 +617,7 @@ public sealed partial class StateStore
     internal Device Enroll(EnrollmentRequest request, Guid[] groupIds) => Update(s =>
     {
         var binding = ValidateRegistration(request);
-        ValidateGroups(s, groupIds);
+        DemandLocalGroups(s, groupIds);
         EnsureIdentityAvailable(s, binding);
         if (s.Devices.Any(device => device.Id == binding.Id) || s.PendingDevices.Any(device => device.Id == binding.Id))
             throw new ArgumentException("Device identity already exists.");
@@ -732,12 +739,13 @@ public sealed partial class StateStore
             throw new ArgumentException("Ports must be between 1 and 65535.");
         if (s.FilePort.HasValue && s.FilePort == s.WebPort)
             throw new ArgumentException("The file service and web UI must use different ports.");
-        if ((legacyShares ? s.SchemaVersion != 6 : s.SchemaVersion is not (9 or 11)) || s.Groups is null || s.Shares is null || s.NetworkServices is null || s.Printers is null || s.Vpns is null || s.Rules is null || s.Devices is null || s.PendingDevices is null ||
+        if ((legacyShares ? s.SchemaVersion != 6 : s.SchemaVersion is not (9 or 11 or 12)) || s.Groups is null || s.Shares is null || s.NetworkServices is null || s.Printers is null || s.Vpns is null || s.Rules is null || s.Devices is null || s.PendingDevices is null ||
             s.Groups.Any(x => x is null) || s.Shares.Any(x => x is null) || s.NetworkServices.Any(x => x is null) || s.Printers.Any(x => x is null) ||
             s.Vpns.Any(x => x is null) || s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null))
             throw new ArgumentException("State collections cannot be null or contain null entries.");
         ValidateEnrollmentPolicy(s.PendingLifetimeMinutes, s.MaxPendingPerAddress);
         AuditRetention.Validate(s.AuditRetention);
+        ValidateFederation(s);
         ValidateInvites(s);
         if (s.Printers.Count > 1024) throw new ArgumentException("A server can share up to 1,024 printers.");
         ValidateServerName(s.ServerName);
@@ -786,7 +794,7 @@ public sealed partial class StateStore
         Unique(s.Rules.Select(x => x.Id), "rule ID");
         Unique(s.Rules.Select(x => (x.GroupId, x.ShareId)), "group/share permission assignment; edit the existing assignment to add a path");
         Unique(s.Devices.Select(x => x.Id).Concat(s.PendingDevices.Select(x => x.Id)), "device ID");
-        Unique(s.Groups.Select(x => x.Name), "group name", StringComparer.OrdinalIgnoreCase);
+        Unique(s.Groups.Where(x => !s.Federation.Groups.ContainsKey(x.Id)).Select(x => x.Name), "group name", StringComparer.OrdinalIgnoreCase);
         if (!s.Groups.Any(group => group.Id == AdministratorGroupId && group.Name == AdministratorGroupName))
             throw new ArgumentException("The built-in Administrator group cannot be removed or renamed.");
         Unique(s.Shares.Select(x => x.Name).Concat(s.NetworkServices.Select(x => x.Name)).Concat(s.Printers.Select(x => x.Name))

@@ -9,6 +9,53 @@ using System.Text;
 
 public static class PackageInspection
 {
+    public static void CheckServerConfirmation(Assembly setup)
+    {
+        var type = setup.GetType("BijouShare.Installer.Setup", true);
+        var method = type.GetMethod("ServerConfirmation", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (var account in new string[] { null, @"PC\Administrator", @"PC\RenamedAdmin",
+            @"NT AUTHORITY\LocalService", @"DOMAIN\ServerAccount$" })
+        foreach (var operation in new string[] { null, "/repair", "/uninstall" })
+        {
+            string text = (string)method.Invoke(null, new object[] { operation, account });
+            bool chooseAccount = operation == null;
+            if ((text == null) != chooseAccount)
+                throw new InvalidOperationException("Both new installations and upgrades must offer a service account choice.");
+            if (chooseAccount) continue;
+            if (operation == "/uninstall" ? !text.Contains("Remove") :
+                account == null ? !text.Contains("Local Service") :
+                !text.Contains(account) || !text.Contains("restart"))
+                throw new InvalidOperationException("Server setup did not explain its service account choice.");
+        }
+        var finish = type.GetMethod("FinishAccountChange", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (int code in new[] { 0, 3010, 1641, 1602, 1603, 1618, 1638 })
+        {
+            int calls = 0;
+            Action<bool> change = start =>
+            {
+                if (start != (code == 0)) throw new InvalidOperationException("Unexpected service start during account change.");
+                calls++;
+            };
+            finish.Invoke(null, new object[] { code, change });
+            if (calls != (code == 0 || code == 3010 || code == 1641 ? 1 : 0))
+                throw new InvalidOperationException("Wrong service account action after MSI exit " + code);
+        }
+        var accountType = setup.GetType("BijouShare.Installer.ServerInstallAccount", true);
+        var localUser = accountType.GetMethod("LocalUser", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (var prefix in new[] { "", @".\", Environment.MachineName + "\\" })
+            if (!Equals("Test Admin", localUser.Invoke(null, new object[] { prefix + "Test Admin" })))
+                throw new InvalidOperationException("A valid local administrator name was rejected.");
+        foreach (var input in new[] { "", @".\", @"\\remote\Admin", @"domain\user", @"name@domain", "a/b" })
+        {
+            try
+            {
+                localUser.Invoke(null, new object[] { input });
+                throw new InvalidOperationException("A malformed or nonlocal name was accepted.");
+            }
+            catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException) { }
+        }
+    }
+
     public static void CheckConsoleOwner(Assembly setup, string role)
     {
         var type = setup.GetType("BijouShare.Installer.ServerConsoleOwner");

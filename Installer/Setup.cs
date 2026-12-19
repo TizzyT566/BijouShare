@@ -60,7 +60,7 @@ namespace BijouShare.Installer
                 if (!unattended) Show("Run setup to install " + Product +
                     ". Use /repair to repair it or /uninstall to remove it. Use /quiet (or /qn) for silent setup, or /passive for unattended setup with progress. " +
 #if SERVER
-                    "Use /serviceaccount to change the installed server's Windows account and restart its service. " +
+                    "Choose the service account during interactive upgrades. Unattended upgrades and repairs keep the existing account. Use /serviceaccount to enter local administrator credentials and restart the service. " +
 #else
                     "Setup includes the x64 Dokan driver and runtime. Removing BijouShare leaves Dokan installed. " +
 #endif
@@ -96,41 +96,41 @@ namespace BijouShare.Installer
                     return 1618;
                 }
                 if (operation == "/serviceaccount") return ServerAccountMaintenance.Run();
+                ServerInstallAccount account = null;
+                string existing = null;
 #endif
-                if (!unattended
-#if SERVER
-                    && operation != null // The account dialog confirms an interactive install.
-#endif
-                    )
+                if (!unattended)
                 {
+#if SERVER
+                    if (operation != "/uninstall") existing = ServerAccountMaintenance.InstalledAccount();
+                    string confirmation = ServerConfirmation(operation, existing);
+                    if (confirmation == null && !ServerInstallAccount.Prompt(out account, existing)) return 1602;
+#else
                     string action = operation == "/uninstall" ? "Remove" : operation == "/repair" ? "Repair" : "Install";
                     string confirmation = action + " " + Product + " for this computer?";
-#if CLIENT
                     confirmation += operation == "/uninstall"
                         ? "\r\n\r\nDokan will remain installed for other applications."
                         : "\r\n\r\nSetup installs the bundled Dokan 2.3.1 x64 driver and runtime if needed. " +
                           "Compatible installations are kept.\r\n\r\nDokan uses the GNU LGPL v3. " +
                           "Source and licenses are included in ThirdParty\\Dokan in the client folder.";
 #endif
-                    if (MessageBox.Show(confirmation, Caption, MessageBoxButtons.OKCancel,
+                    if (confirmation != null && MessageBox.Show(confirmation, Caption, MessageBoxButtons.OKCancel,
                             MessageBoxIcon.Question) != DialogResult.OK) return 1602;
                 }
 #if SERVER
                 DateTime installStart = DateTime.UtcNow;
-                ServerInstallAccount account = null;
-                if (!unattended && operation == null && !ServerInstallAccount.Prompt(out account)) return 1602;
-                bool maintenance = false;
                 int code;
                 using (account)
                 {
+                    bool changeLogon = existing != null && account != null;
                     Func<string, int> installWithAccount = null;
-                    if (account != null)
-                        installWithAccount = package => InstallWithAccount(package, account, out maintenance);
+                    if (changeLogon || (account != null && !account.IsLocalService))
+                        installWithAccount = package => InstallWithAccount(package, account, changeLogon);
                     code = ServerConsoleOwner.Install(operation, unattended,
                         () => RunPackage(operation, quiet, passive, installWithAccount));
-                    if (maintenance) return code; // Maintenance reports its own service result.
-                    if (account != null && (code == 0 || code == 3010 || code == 1641))
-                        account.KeepLogonRight();
+                    if (changeLogon)
+                        FinishAccountChange(code, start => ServerAccountMaintenance.Apply(account, start));
+                    else if (account != null && (code == 0 || code == 3010 || code == 1641)) account.KeepLogonRight();
                 }
 #else
                 string issue;
@@ -163,8 +163,8 @@ namespace BijouShare.Installer
                         string reason = new System.ComponentModel.Win32Exception(code).Message;
 #if SERVER
                         reason = StorageFailure.Describe(operation, code, installStart, DateTime.UtcNow, StorageFailure.ReadEvent) ?? reason;
-                        if (account != null && operation == null)
-                            reason += "\r\nIf setup rolled back an upgrade and Windows reports a service logon failure, run this setup with /serviceaccount to re-enter the service password.";
+                        if (operation != "/uninstall" && code == 1603)
+                            reason += "\r\nIf Windows reports a service logon failure, check the Log On tab in Services or run setup with /serviceaccount to enter local administrator credentials.";
 #endif
                         Show("Windows Installer could not complete setup.\r\n\r\n" + reason +
                             " (" + code.ToString(CultureInfo.InvariantCulture) + ")", MessageBoxIcon.Error);
@@ -188,9 +188,31 @@ namespace BijouShare.Installer
         }
 
 #if SERVER
-        private static int InstallWithAccount(string package, ServerInstallAccount account, out bool maintenance)
+        // Interactive installations and upgrades use the account picker as confirmation.
+        internal static string ServerConfirmation(string operation, string existing)
         {
-            maintenance = false;
+            if (operation == "/uninstall") return "Remove " + Product + " from this computer?";
+            if (operation == null) return null;
+            string details = existing == null
+                ? "The Windows service is missing. Setup will recreate it as Local Service."
+                : "Setup will restart the service as " + existing + ". Active connections will be interrupted.";
+            return "Repair " + Product + " on this computer?\r\n\r\n" + details;
+        }
+
+        internal static void FinishAccountChange(int result, Action<bool> apply)
+        {
+            // A cancelled or rolled-back MSI must leave the original SCM logon intact.
+            if (result != 0 && result != 3010 && result != 1641) return;
+            try { apply(result == 0); }
+            catch (Exception error)
+            {
+                throw new InvalidOperationException("The server files were updated, but the service account change could not finish.\r\n\r\n" +
+                    error.Message + "\r\nCheck the Log On tab in Services before restarting the server.", error);
+            }
+        }
+
+        private static int InstallWithAccount(string package, ServerInstallAccount account, bool changeLogon)
+        {
             Application.OleRequired(); // MSI requires COM on the thread that opens the package.
             const int basicProgress = 3, rebootAtEnd = 6;
             int previousUi = MsiSetInternalUI(basicProgress, IntPtr.Zero);
@@ -199,21 +221,23 @@ namespace BijouShare.Installer
             {
                 int code = MsiOpenPackageExW(package, 0, out session);
                 if (code != 0) return code;
-                if (MsiEvaluateConditionW(session, "Installed") == 1)
-                {
-                    maintenance = true;
-                    return ServerAccountMaintenance.Apply(account);
-                }
-
-                // The password is set as a hidden session property, never serialized as
-                // command-line syntax. Quotes, whitespace and MSI-looking text stay literal.
                 code = MsiSetPropertyW(session, "REBOOT", "ReallySuppress");
                 if (code != 0) return code;
-                code = MsiSetPropertyW(session, "BIJOUSERVICEACCOUNT", account.AccountName);
-                if (code != 0) return code;
-                IntPtr password = Marshal.SecureStringToGlobalAllocUnicode(account.Password);
-                try { code = MsiSetPasswordProperty(session, "BIJOUSERVICEPASSWORD", password); }
-                finally { Marshal.ZeroFreeGlobalAllocUnicode(password); }
+                if (changeLogon)
+                {
+                    // The existing service stays stopped until the launcher applies the
+                    // validated logon. No upgrade credentials cross the MSI boundary.
+                    code = MsiSetPropertyW(session, "BIJOUCHANGELOGON", "1");
+                }
+                else
+                {
+                    // Fresh install only. Never serialize a password as command-line syntax.
+                    code = MsiSetPropertyW(session, "BIJOUSERVICEACCOUNT", account.AccountName);
+                    if (code != 0) return code;
+                    IntPtr password = Marshal.SecureStringToGlobalAllocUnicode(account.Password);
+                    try { code = MsiSetPasswordProperty(session, "BIJOUSERVICEPASSWORD", password); }
+                    finally { Marshal.ZeroFreeGlobalAllocUnicode(password); }
+                }
                 if (code != 0) return code;
                 code = MsiDoActionW(session, "INSTALL");
                 return code == 0 && MsiGetMode(session, rebootAtEnd) ? 3010 : code;
@@ -227,7 +251,6 @@ namespace BijouShare.Installer
 
         [DllImport("msi.dll", ExactSpelling = true)] private static extern int MsiSetInternalUI(int level, IntPtr window);
         [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int MsiOpenPackageExW(string path, uint options, out uint session);
-        [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int MsiEvaluateConditionW(uint session, string condition);
         [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int MsiSetPropertyW(uint session, string property, string value);
         [DllImport("msi.dll", EntryPoint = "MsiSetPropertyW", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern int MsiSetPasswordProperty(uint session, string property, IntPtr value);

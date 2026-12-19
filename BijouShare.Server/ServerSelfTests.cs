@@ -47,6 +47,7 @@ public static class ServerSelfTests
             count++;
             Console.WriteLine("PASS: " + label);
         }
+        await FederationSelfTests.RunAsync(Path.Combine(root, "federation"), Check);
         PrinterResolutionSelfTests.Run(Check);
         VpnPolicySelfTests.Run(root, Check);
         Check(SourceAddress.Key(IPAddress.Parse("::ffff:192.0.2.1")) == "192.0.2.1" &&

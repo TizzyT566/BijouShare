@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
-const tabs = ['overview', 'groups', 'shares', 'devices', 'invites', 'activity', 'settings'];
+const tabs = ['overview', 'groups', 'shares', 'devices', 'invites', 'federation', 'activity', 'settings'];
 const entityNames = { shares: 'share', devices: 'device', pendingDevices: 'device request', invites: 'invite' };
 const permissionLabels = {
   ListDirectory: 'List folders', ReadData: 'Read files', WriteData: 'Write files',
@@ -567,14 +567,14 @@ function render() {
   $('#server-name').title = serverFolderName();
   $('#crumb').textContent = label; document.title = `${state.serverName} · ${label} · BijouShare`;
   const renderers = {
-    overview: renderOverview, groups: renderGroupWorkspace,
+    federation: federationPage, overview: renderOverview, groups: renderGroupWorkspace,
     shares: () => heading('Shares', 'Choose which files, network services, VPNs, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
       (state.storageAccount ? `<p class="hint">Windows accesses these paths as <strong>${escapeHtml(state.storageAccount)}</strong>. This account needs NTFS write access on each folder where devices can create files or folders.</p>` : ''),
     devices: renderDeviceWorkspace, invites: renderInvites, activity: renderActivity, settings: renderSettings
   };
   stopTransferMonitor?.();
   $('#content').innerHTML = renderers[tab]();
-  stopTransferMonitor = tab === 'overview' ? monitorOverview() : null;
+  stopTransferMonitor = tab === 'overview' ? monitorOverview() : tab === 'federation' ? bindFederation() : null;
   if (tab === 'activity') showActivity();
   if (tab === 'settings') bindRetention();
   $('#device-enrollment')?.addEventListener('submit', changeEnrollment);
@@ -589,7 +589,7 @@ function field(name, label, value = '', hint = '') {
 }
 
 function inviteGroupFields() {
-  const groups = state.groups.filter(group => !group.isAdministrator);
+  const groups = state.groups.filter(group => !group.isAdministrator && !group.inherited);
   return `<fieldset class="memberships"><legend>Group memberships</legend><div class="check-grid">${groups.map(group => `<label class="check"><input type="checkbox" name="group" value="${group.id}">${escapeHtml(group.name)}</label>`).join('') || '<p class="hint">Create a custom group to include permissions in an invite.</p>'}</div></fieldset><p class="hint">Administrator can only be assigned directly to a device. An invite with no groups grants no file access.</p>`;
 }
 

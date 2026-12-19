@@ -1,0 +1,377 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using BijouShare.Shared;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace BijouShare.Client;
+
+internal sealed record Drive(Guid Id, string Name);
+internal sealed record Site(Guid Id, Guid Drive, string Pin, string? Name, FederationAddress[] Addresses,
+    Guid? Parent = null, bool Relay = false, string? Invite = null)
+{
+    public string Folder => ServerIdentityNaming.FolderName(Name ?? "Server", Pin);
+    public string Location => Addresses.FirstOrDefault() is { } address ? $"{address.Host}:{address.Port}" : "Relay only";
+    public override string ToString() => Folder;
+}
+internal sealed record RelaySetting(Guid Site, Guid Id, string Name, NetworkServiceProtocol Protocol, int Port);
+internal sealed record VpnSetting(Guid Site, Guid Id, string Name, string Subnet);
+internal sealed record Profile(string Name, string Fingerprint, byte[] ProtectedKeys)
+{
+    public Drive[] Drives { get; init; } = [];
+    public Site[] Servers { get; init; } = [];
+    public RelaySetting[] Listeners { get; init; } = [];
+    public VpnSetting[] Networks { get; init; } = [];
+    public string[] Hidden { get; init; } = [];
+    public long Read { get; init; }
+    public long Written { get; init; }
+}
+internal interface IProfileStore
+{
+    Profile? Load();
+    void Save(Profile profile);
+    byte[] Wrap(byte[] data);
+    byte[] Unwrap(byte[] data);
+}
+
+internal sealed record Catalog(NetworkServiceDescriptor[] Services, PrinterDescriptor[] Printers, VpnDescriptor[] Networks,
+    string Route, long Milliseconds, string? Failure = null);
+
+internal sealed class DirectoryClient(IProfileStore store)
+{
+    private readonly object gate = new();
+    private Profile? current = store.Load();
+    private readonly Dictionary<Guid, ClientSettings> connections = [];
+    private TransferMeter? meter;
+    public readonly ConcurrentDictionary<Guid, Catalog> Catalogs = new();
+    public TransferMeter Meter { get { lock (gate) return meter ??= new(Current.Read, Current.Written); } }
+    public bool Configured => Volatile.Read(ref current) != null;
+    public Profile Current => Volatile.Read(ref current) ?? throw new InvalidOperationException("Complete device setup first.");
+    public event Action? Changed;
+
+    public void Initialize(string name)
+    {
+        CheckName(name);
+        lock (gate)
+        {
+            if (current != null) throw new InvalidOperationException("This profile already exists.");
+            using var ec = KeyAgreement.NewKey();
+            byte[] seed = RandomNumberGenerator.GetBytes(64);
+            var key = ec.ExportPkcs8PrivateKey();
+            var bundle = new byte[64 + key.Length];
+            try
+            {
+                using var kem = HybridKem.ImportPrivateSeed(seed);
+                seed.CopyTo(bundle, 0);
+                key.CopyTo(bundle, 64);
+                var id = DeviceIdentity.Id(ec.ExportSubjectPublicKeyInfo(), kem.ExportPublicKey());
+                var profile = new Profile(name, id, store.Wrap(bundle));
+                store.Save(profile);
+                Volatile.Write(ref current, profile);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+                CryptographicOperations.ZeroMemory(seed);
+                CryptographicOperations.ZeroMemory(bundle);
+            }
+        }
+    }
+
+    public static void CheckName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 100 || name != name.Trim() || name.Any(char.IsControl))
+            throw new ArgumentException("Enter a name with 1 to 100 characters.");
+    }
+
+    internal byte[] Secret(bool kem)
+    {
+        var bytes = store.Unwrap(Current.ProtectedKeys);
+        try { return kem ? bytes[..64] : bytes[64..]; }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    public void Change(Func<Profile, Profile> update)
+    {
+        ClientSettings[] stale;
+        bool rootsChanged;
+        lock (gate)
+        {
+            var before = Current;
+            var next = update(before);
+            if (next == before) return;
+            var totals = Meter.Totals();
+            next = next with { Read = totals.ReadBytes, Written = totals.WriteBytes };
+            store.Save(next);
+            Volatile.Write(ref current, next);
+            rootsChanged = next.Drives != before.Drives || next.Servers != before.Servers;
+            stale = connections.Values.Where(c => !next.Servers.Any(s => s.Id == c.Id) ||
+                next.Name != before.Name).ToArray();
+            foreach (var c in stale)
+            {
+                connections.Remove(c.Id);
+                Catalogs.TryRemove(c.Id, out _);
+            }
+        }
+        foreach (var c in stale) c.Stop();
+        if (rootsChanged) Changed?.Invoke();
+    }
+
+    public void Checkpoint()
+    {
+        if (!Configured) return;
+        Change(p =>
+        {
+            var t = Meter.Totals();
+            return p.Read == t.ReadBytes && p.Written == t.WriteBytes ? p :
+                p with { Read = t.ReadBytes, Written = t.WriteBytes };
+        });
+    }
+
+    public void SaveDrive(Guid id, string name)
+    {
+        CheckName(name);
+        Change(p =>
+        {
+            if (p.Drives.Any(d => d.Id != id && d.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException("Choose a unique drive name.");
+            var drive = new Drive(id, name);
+            return p with { Drives = p.Drives.Any(d => d.Id == id)
+                ? p.Drives.Select(d => d.Id == id ? drive : d).ToArray() : [..p.Drives, drive] };
+        });
+    }
+
+    public Site Find(Guid id) => Current.Servers.FirstOrDefault(s => s.Id == id) ?? throw new FileNotFoundException("Server disconnected.");
+    public ClientSettings For(Guid id)
+    {
+        lock (gate)
+        {
+            _ = Find(id);
+            if (!connections.TryGetValue(id, out var connection)) connections.Add(id, connection = new(this, id));
+            return connection;
+        }
+    }
+
+    public Guid Connect(Guid drive, WadUri link)
+    {
+        var id = Guid.NewGuid();
+        Change(p =>
+        {
+            if (!p.Drives.Any(d => d.Id == drive)) throw new ArgumentException("Select a drive.");
+            var address = new FederationAddress(link.Host, link.Port);
+            address.Validate();
+            if (p.Servers.Any(s => s.Parent == null && s.Addresses.Any(a => a.Port == link.Port &&
+                a.Host.Equals(link.Host, StringComparison.OrdinalIgnoreCase)) && s.Pin != link.TrustedServerId))
+                throw new ServerIdentityMismatchException();
+            var known = p.Servers.FirstOrDefault(s => s.Drive == drive && s.Pin == link.TrustedServerId);
+            if (known != null) id = known.Id;
+            if (known == null && p.Servers.Length >= 64) throw new ArgumentException("Remove a server before adding another one.");
+            var site = new Site(id, drive, link.TrustedServerId, known?.Name, [address], Invite: link.InviteCode ?? known?.Invite);
+            return p with { Servers = [..p.Servers.Where(s => s.Id != id), site] };
+        });
+        return id;
+    }
+
+    public void Disconnect(Guid id) => Change(p =>
+    {
+        var removed = p.Servers.Single(s => s.Id == id);
+        return p with
+        {
+            Servers = p.Servers.Where(s => s.Id != id).ToArray(),
+            Networks = p.Networks.Where(n => n.Site != id).ToArray(),
+            Listeners = p.Listeners.Where(n => n.Site != id).ToArray(),
+            Hidden = removed.Parent == null ? p.Hidden.Where(h => !h.StartsWith(id.ToString("N"), StringComparison.Ordinal)).ToArray()
+                : [..p.Hidden, $"{removed.Parent:N}/{removed.Pin}"]
+        };
+    });
+
+    private void Adopt(Site parent, FederatedServer[] children)
+    {
+        if (parent.Parent != null || children.Length > 128) return;
+        Change(p =>
+        {
+            if (!p.Servers.Contains(parent)) return p;
+            var all = p.Servers.ToList();
+            var changed = false;
+            foreach (var child in children)
+            {
+                if (child == null || child.Id == parent.Pin || child.Addresses is not { Length: <= 2 } ||
+                    child.Addresses.Length == 0 && !child.Relay || p.Hidden.Contains($"{parent.Id:N}/{child.Id}")) continue;
+                ServerIdentityNaming.ValidateId(child.Id);
+                ServerIdentityNaming.ValidateName(child.Name);
+                foreach (var a in child.Addresses) { ArgumentNullException.ThrowIfNull(a); a.Validate(); }
+                var old = all.Find(s => s.Drive == parent.Drive && s.Pin == child.Id);
+                if (old != null)
+                {
+                    if (old.Parent != parent.Id || old.Relay == child.Relay && old.Addresses.SequenceEqual(child.Addresses)) continue;
+                    all.Remove(old);
+                }
+                if (all.Count == 64) break;
+                all.Add(new(old?.Id ?? Guid.NewGuid(), parent.Drive, child.Id, old?.Name, child.Addresses, parent.Id, child.Relay));
+                changed = true;
+            }
+            return changed ? p with { Servers = all.ToArray() } : p;
+        });
+    }
+
+    public async Task RefreshAsync(CancellationToken token)
+    {
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var sites = Current.Servers.Where(s => (s.Parent == null) == (pass == 0));
+            await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token },
+                async (s, ct) => await RefreshAsync(s.Id, ct));
+        }
+        Checkpoint();
+    }
+
+    public async Task RefreshAsync(Guid id, CancellationToken token)
+    {
+        try
+        {
+            var client = For(id);
+            var start = Stopwatch.GetTimestamp();
+            var result = (await client.Rpc.CallAsync(new() { Operation = "ListNetworkServices",
+                RasterPrintVersion = PrinterProtocol.Version, VpnVersion = VpnDhcp.Version }, token: token)).Response;
+            var elapsed = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            var printers = result.RasterPrintVersion == PrinterProtocol.Version
+                ? result.Printers?.Where(x => x.HasValidResolutions()).ToArray() : null;
+            if (result.Children is { Length: > 0 } children) Adopt(Find(id), children);
+            Catalogs[id] = new(result.NetworkServices ?? [], printers ?? [],
+                result.VpnVersion == VpnDhcp.Version ? result.Vpns ?? [] : [], client.Route, elapsed);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            Catalogs[id] = new([], [], [], "", 0, Describe(ex));
+        }
+    }
+
+    public static string Describe(Exception e) => e switch
+    {
+        ServerIdentityMismatchException => "Server fingerprint mismatch. Connection refused.",
+        CryptographicException => "Authentication failed. Verify the server fingerprint.",
+        RemoteException r => r.Code switch
+        {
+            "InviteRequired" => "Invite only. Paste a valid invitation.",
+            "DeviceBlocked" or "DeviceRejected" => "This device is blocked.",
+            "PendingApproval" => "Awaiting approval",
+            "Disconnected" or "Timeout" => "Server unreachable",
+            "OutcomeUnknown" => "Transfer interrupted. Check the destination before retrying.",
+            _ => r.Code
+        },
+        OperationCanceledException => "Connection timed out.",
+        _ => e.Message
+    };
+}
+
+public sealed class ClientSettings
+{
+    private readonly DirectoryClient owner;
+    private readonly CancellationTokenSource stopped = new();
+    internal Guid Id { get; }
+    internal RemoteConnection Rpc { get; }
+    internal string Route { get; private set; } = "Direct";
+    private Site Site => owner.Find(Id);
+    internal CancellationToken VerificationToken => stopped.Token;
+    internal bool IsVerificationCurrent => !stopped.IsCancellationRequested;
+    internal string TrustedServerId => Site.Pin;
+    internal string DeviceId => owner.Current.Fingerprint;
+    internal string Host => Site.Addresses.FirstOrDefault()?.Host ?? "relay";
+    internal int Port => Site.Addresses.FirstOrDefault()?.Port ?? 0;
+    internal int RequestTimeoutSeconds => 25;
+    internal ClientSettings(DirectoryClient owner, Guid id)
+    {
+        this.owner = owner;
+        Id = id;
+        Rpc = new(this, NullLogger<RemoteConnection>.Instance);
+    }
+    internal void Stop()
+    {
+        stopped.Cancel();
+        // EndSession can block on a network acknowledgement. Keep it off the Android UI thread.
+        if (SynchronizationContext.Current != null) _ = Task.Run(Rpc.Dispose);
+        else Rpc.Dispose();
+    }
+    internal byte[] OpenPrivateKey() => owner.Secret(false);
+    internal HybridKem OpenIdentityKem()
+    {
+        var seed = owner.Secret(true);
+        try { return HybridKem.ImportPrivateSeed(seed); }
+        finally { CryptographicOperations.ZeroMemory(seed); }
+    }
+    internal string? GetInviteCode() => Site.Invite;
+    internal void ClearInviteCode(string? invite)
+    {
+        if (invite != null) owner.Change(p => p with { Servers = p.Servers.Select(s =>
+            s.Id == Id && s.Invite == invite ? s with { Invite = null } : s).ToArray() });
+    }
+    internal void ObserveRelease(string? _) { } // A Windows MSI is never an Android update.
+    internal void RememberServerIdentity(string? id, string? name, byte[]? ec, byte[]? kem)
+    {
+        if (ec == null || kem == null || Site.Pin != id || id != ServerIdentityNaming.Id(ec, kem))
+            throw new ServerIdentityMismatchException();
+        ServerIdentityNaming.ValidateName(name);
+        if (Site.Name != name)
+            owner.Change(p => p with { Servers = p.Servers.Select(s => s.Id == Id ? s with { Name = name } : s).ToArray() });
+    }
+
+    internal async Task<(TcpClient Socket, SecureTransport Transport)> AuxiliaryAsync(CancellationToken token)
+    {
+        var key = OpenPrivateKey();
+        try
+        {
+            using var kem = OpenIdentityKem();
+            return await OpenRoutedAsync(key, kem, token, false, null);
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    internal async Task<(TcpClient Socket, SecureTransport Transport)> OpenRoutedAsync(byte[] key, HybridKem kem,
+        CancellationToken token, bool primary, string? invite)
+    {
+        var site = Site;
+        var name = primary ? owner.Current.Name : null;
+        if (site.Parent == null)
+            return await AuthenticatedClient.OpenAsync(s => AuthenticatedClient.ConnectCoreAsync(s, Host, Port, DeviceId,
+                name, key, kem, token, site.Pin, invite, true), token);
+        foreach (var address in site.Addresses)
+        {
+            bool reached = false;
+            try
+            {
+                var direct = await AuthenticatedClient.OpenAsync(async socket =>
+                {
+                    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    attempt.CancelAfter(TimeSpan.FromMilliseconds(1000));
+                    var ips = (await Dns.GetHostAddressesAsync(address.Host, attempt.Token)).Where(IsUnicast).ToArray();
+                    if (ips.Length == 0) throw new SocketException((int)SocketError.HostUnreachable);
+                    await socket.ConnectAsync(ips, address.Port, attempt.Token);
+                    reached = true;
+                    return await AuthenticatedClient.ConnectCoreAsync(socket, address.Host, address.Port, DeviceId,
+                        name, key, kem, token, site.Pin, null, true, socket.GetStream());
+                }, token);
+                if (primary) Route = "Direct";
+                return direct;
+            }
+            catch (Exception e) when (!reached && !token.IsCancellationRequested && e is SocketException or OperationCanceledException) { }
+        }
+        if (!site.Relay || owner.Current.Servers.FirstOrDefault(s => s.Id == site.Parent && s.Parent == null) is not { } parent)
+            throw new RemoteException("RelayUnavailable");
+        var a = parent.Addresses[0];
+        var tunnel = await AuthenticatedClient.OpenAsync(s => FederationStream.ConnectAsync(s, a.Host, a.Port,
+            parent.Pin, site.Pin, DeviceId, name, key, kem, token), token);
+        if (primary) Route = "Relayed";
+        return tunnel;
+    }
+
+    private static bool IsUnicast(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal || ip.IsIPv6Multicast) return false;
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6) return true;
+        var bytes = ip.GetAddressBytes();
+        return bytes[0] is > 0 and < 224 && !(bytes[0] == 169 && bytes[1] == 254);
+    }
+}

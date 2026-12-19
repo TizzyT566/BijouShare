@@ -243,6 +243,12 @@ public static class ClientManagementWeb
                 throw new ArgumentException("Specify whether elevated apps can access this drive."), token), management));
         app.MapPost("/api/servers", (ServerRequest request, ClientManagement management, CancellationToken token) =>
             Change(() => management.AddServerAsync(WadUri.Parse(request.Uri), request.MountPoint, token), management));
+        app.MapPost("/api/servers/restore-children", (ServerRemoval request, ClientManagement management, ClientSettings settings) =>
+            Change(() =>
+            {
+                settings.RestoreChildren(request.Host, request.Port, request.MountPoint);
+                return Task.CompletedTask;
+            }, management));
         app.MapPost("/api/servers/remove", (ServerRemoval request, ClientManagement management, CancellationToken token) =>
             Change(async () => await management.RemoveServerAsync(request.Host, request.Port, request.MountPoint, token), management));
         app.MapPost("/api/refresh", (ClientManagement management, CancellationToken token) =>

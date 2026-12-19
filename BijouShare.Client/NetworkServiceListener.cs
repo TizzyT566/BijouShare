@@ -310,7 +310,7 @@ internal sealed class NetworkServiceListener
             try
             {
                 var cancel = attempt.Token;
-                var (socket, remote) = await AuthenticatedClient.OpenAsync(s => ConnectAsync(s, cancel), cancel);
+                var (socket, remote) = await ConnectAsync(cancel);
                 try
                 {
                     if (!remote.SupportsNetworkServices || resume && !remote.SupportsRelayResume)
@@ -357,20 +357,19 @@ internal sealed class NetworkServiceListener
 
     internal static bool IsTransient(Exception error) => error switch
     {
-        RemoteException remote => remote.Code is "Disconnected" or "Timeout" or "GenerationChanged" or "ServerBusy" or "NetworkServiceBusy",
+        RemoteException remote => remote.Code is "Disconnected" or "Timeout" or "GenerationChanged" or "ServerBusy" or "NetworkServiceBusy" or "RelayUnavailable",
         InvalidDataException => false,
         IOException or SocketException or OperationCanceledException or ObjectDisposedException => true,
         _ => false
     };
 
-    private async Task<SecureTransport> ConnectAsync(TcpClient socket, CancellationToken stop)
+    private async Task<(TcpClient Socket, SecureTransport Transport)> ConnectAsync(CancellationToken stop)
     {
         var privateKey = UserSecrets.Unprotect(settings.ProtectedPrivateKey);
         try
         {
             using var kem = settings.OpenIdentityKem();
-            return await AuthenticatedClient.ConnectAsync(socket, settings.Host, settings.Port, settings.DeviceId, privateKey, kem,
-                settings.TrustedServerId!, stop);
+            return await settings.OpenRoutedAsync(privateKey, kem, stop);
         }
         finally { CryptographicOperations.ZeroMemory(privateKey); }
     }

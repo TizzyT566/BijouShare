@@ -11,10 +11,12 @@ namespace BijouShare.Installer
 {
     internal sealed class ServerInstallAccount : IDisposable
     {
+        internal const string LocalService = @"NT AUTHORITY\LocalService";
         private readonly SecurityIdentifier sid;
         private readonly string user;
         private bool grantedLogonRight;
-        internal string AccountName { get { return Environment.MachineName + "\\" + user; } }
+        internal bool IsLocalService { get { return user == null; } }
+        internal string AccountName { get { return IsLocalService ? LocalService : Environment.MachineName + "\\" + user; } }
         internal SecureString Password { get; private set; }
 
         private ServerInstallAccount(string user, SecurityIdentifier sid, SecureString password)
@@ -36,12 +38,9 @@ namespace BijouShare.Installer
             }
         }
 
-        internal static bool Prompt(out ServerInstallAccount account)
-        {
-            return Prompt(out account, false);
-        }
-
-        internal static bool Prompt(out ServerInstallAccount account, bool administratorOnly)
+        // A null result on OK means the user explicitly chose to keep the registration.
+        // Local Service is a separate, passwordless selection, including on upgrades.
+        internal static bool Prompt(out ServerInstallAccount account, string existing, bool administratorOnly = false)
         {
             account = null;
             string name = null, problem = null;
@@ -52,7 +51,7 @@ namespace BijouShare.Installer
                 if (!(ex is ManagementException || ex is COMException || ex is UnauthorizedAccessException)) throw;
                 problem = "Windows could not look up the local Administrator account. " + ex.Message;
             }
-            using (var dialog = new AccountDialog(administratorOnly, name, accountSid, problem))
+            using (var dialog = new AccountDialog(existing, administratorOnly, name, accountSid, problem))
             {
                 if (dialog.ShowDialog() != DialogResult.OK) return false;
                 account = dialog.Selection;
@@ -87,17 +86,32 @@ namespace BijouShare.Installer
             }
         }
 
+        internal static string LocalUser(string input)
+        {
+            string name = input.Trim();
+            if (name.StartsWith(@".\", StringComparison.Ordinal)) name = name.Substring(2);
+            else if (name.StartsWith(Environment.MachineName + "\\", StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(Environment.MachineName.Length + 1);
+            if (String.IsNullOrWhiteSpace(name) || name.IndexOfAny(new[] { '\\', '/', '@', '\0' }) >= 0)
+                throw new InvalidOperationException("Enter the name of a local Windows administrator on this computer.");
+            return name;
+        }
+
         private sealed class AccountDialog : Form
         {
-            private readonly string user;
-            private readonly SecurityIdentifier sid;
+            private readonly SecurityIdentifier localAdministrator;
+            private readonly RadioButton keep;
+            private readonly RadioButton localService;
             private readonly RadioButton administrator;
+            private readonly TextBox username;
             private readonly TextBox password;
+            private readonly Button ok;
             internal ServerInstallAccount Selection { get; private set; }
 
-            internal AccountDialog(bool administratorOnly, string user, SecurityIdentifier sid, string problem)
+            internal AccountDialog(string existing, bool administratorOnly, string user, SecurityIdentifier accountSid, string problem)
             {
-                this.user = user; this.sid = sid;
+                bool upgrading = existing != null;
+                localAdministrator = accountSid;
                 Text = "BijouShare Server Setup";
                 Font = SystemFonts.MessageBoxFont;
                 AutoScaleMode = AutoScaleMode.Font;
@@ -109,33 +123,66 @@ namespace BijouShare.Installer
                 ShowInTaskbar = true;
                 var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(14) };
                 Controls.Add(layout);
-                layout.Controls.Add(LabelFor(administratorOnly ? "Restart BijouShare Server as the local Administrator" :
+                layout.Controls.Add(LabelFor(administratorOnly ? "Restart BijouShare Server as a local administrator." :
+                    upgrading ? "Choose how the server will sign in after the update. Restarting the service interrupts active connections." :
                     "Choose the Windows account that will run BijouShare Server."));
-                if (!administratorOnly)
-                    layout.Controls.Add(new RadioButton { Text = "&Local Service (default)", AutoSize = true, Checked = true });
-                administrator = new RadioButton { Text = user == null ? "Local &Administrator" :
-                    "Local &Administrator (" + Environment.MachineName + "\\" + user.Replace("&", "&&") + ")",
-                    AutoSize = true, Enabled = problem == null, Checked = administratorOnly && problem == null };
+                if (upgrading)
+                {
+                    // Unchecked radio buttons normally opt out of keyboard navigation.
+                    // Give the group focus without choosing a logon on the user's behalf.
+                    keep = new RadioButton { Text = "&Keep current account and credentials", AutoSize = true };
+                    Shown += delegate {
+                        keep.Focus();
+                        keep.Checked = false;
+                        keep.TabStop = true;
+                    };
+                    layout.Controls.Add(keep);
+                    var current = LabelFor(existing);
+                    current.UseMnemonic = false;
+                    current.Margin = new Padding(23, 0, 3, 7);
+                    layout.Controls.Add(current);
+                }
+                if (!administratorOnly && !String.Equals(existing, LocalService, StringComparison.OrdinalIgnoreCase))
+                {
+                    localService = new RadioButton { Text = upgrading ? "Switch to &Local Service (no password)" :
+                        "&Local Service (default)", AutoSize = true, Checked = !upgrading };
+                    layout.Controls.Add(localService);
+                }
+                administrator = new RadioButton { Text = upgrading ? "Use &new credentials" : "Local &administrator",
+                    AutoSize = true, Enabled = accountSid != null, Checked = administratorOnly && accountSid != null };
                 layout.Controls.Add(administrator);
-                layout.Controls.Add(LabelFor(problem ?? "This account gives the server local administrator privileges."));
-                var label = LabelFor("&Windows account password");
-                layout.Controls.Add(label);
+                layout.Controls.Add(LabelFor("Use an existing local administrator on " + Environment.MachineName +
+                    ". The server will run with administrator privileges."));
+                var nameLabel = LabelFor("Windows &username");
+                layout.Controls.Add(nameLabel);
+                username = new TextBox { Width = 380, MaxLength = 256, Text = problem == null ? user : "",
+                    AccessibleName = "Windows username" };
+                layout.Controls.Add(username);
+                if (problem != null) layout.Controls.Add(LabelFor(problem + (accountSid == null ? "" : " Enter another local administrator.")));
+                var passwordLabel = LabelFor("Windows &password");
+                layout.Controls.Add(passwordLabel);
                 password = new TextBox { UseSystemPasswordChar = true, Width = 380, MaxLength = 256,
                     AccessibleName = "Windows account password" };
                 layout.Controls.Add(password);
-                layout.Controls.Add(LabelFor("Use the Windows password for this account. The BijouShare web console has a separate sign-in."));
+                layout.Controls.Add(LabelFor("The BijouShare web console has a separate sign-in."));
                 var actions = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right, WrapContents = false,
                     Padding = new Padding(0, 7, 0, 0) };
-                var ok = new Button { AutoSize = true, Text = administratorOnly ? "Restart service" : "Continue",
-                    Enabled = !administratorOnly || problem == null };
+                ok = new Button { AutoSize = true, Text = administratorOnly ? "Restart service" : upgrading ? "Update" : "Install" };
                 var cancel = new Button { AutoSize = true, Text = "Cancel", DialogResult = DialogResult.Cancel };
                 actions.Controls.Add(ok); actions.Controls.Add(cancel); layout.Controls.Add(actions);
                 AcceptButton = ok; CancelButton = cancel;
-                password.Enabled = label.Enabled = administrator.Checked;
-                administrator.CheckedChanged += delegate {
-                    password.Enabled = label.Enabled = administrator.Checked;
-                    if (administrator.Checked) password.Focus(); else ClearPassword();
+                EventHandler update = delegate {
+                    username.Enabled = password.Enabled = nameLabel.Enabled = passwordLabel.Enabled = administrator.Checked;
+                    if (!administrator.Checked) ClearPassword();
+                    ok.Enabled = (keep != null && keep.Checked) || (localService != null && localService.Checked) ||
+                        (administrator.Enabled && administrator.Checked && !String.IsNullOrWhiteSpace(username.Text) && password.TextLength > 0);
                 };
+                if (keep != null) keep.CheckedChanged += update;
+                if (localService != null) localService.CheckedChanged += update;
+                administrator.CheckedChanged += update;
+                username.TextChanged += delegate { ClearPassword(); update(null, EventArgs.Empty); };
+                password.TextChanged += update;
+                update(null, EventArgs.Empty);
                 FormClosing += delegate { ClearPassword(); };
                 ok.Click += delegate { Submit(); };
             }
@@ -147,7 +194,34 @@ namespace BijouShare.Installer
 
             private void Submit()
             {
-                if (!administrator.Checked) { DialogResult = DialogResult.OK; return; }
+                if (!ok.Enabled) return;
+                if (keep != null && keep.Checked) { DialogResult = DialogResult.OK; return; }
+                if (localService != null && localService.Checked)
+                {
+                    Selection = new ServerInstallAccount(null, null, null);
+                    DialogResult = DialogResult.OK;
+                    return;
+                }
+                if (!administrator.Checked) return;
+                string user;
+                try { user = LocalUser(username.Text); }
+                catch (InvalidOperationException error)
+                {
+                    MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    username.Focus(); return;
+                }
+                SecurityIdentifier sid;
+                try { sid = (SecurityIdentifier)new NTAccount(Environment.MachineName, user).Translate(typeof(SecurityIdentifier)); }
+                catch (IdentityNotMappedException)
+                {
+                    MessageBox.Show(this, "Windows could not find that local account.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    username.Focus(); return;
+                }
+                if (!localAdministrator.IsEqualDomainSid(sid))
+                {
+                    MessageBox.Show(this, "Choose an account on this computer.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    username.Focus(); return;
+                }
                 var typed = ReadPassword(password);
                 ClearPassword();
                 if (typed.Length == 0)
@@ -174,7 +248,8 @@ namespace BijouShare.Installer
 
             private void ClearPassword()
             {
-                if (password.IsHandleCreated) SendMessageW(password.Handle, 0x000C /* WM_SETTEXT */, IntPtr.Zero, IntPtr.Zero);
+                if (password.IsHandleCreated && password.TextLength != 0)
+                    SendMessageW(password.Handle, 0x000C /* WM_SETTEXT */, IntPtr.Zero, IntPtr.Zero);
             }
         }
 
@@ -228,7 +303,11 @@ namespace BijouShare.Installer
             try
             {
                 using (var identity = new WindowsIdentity(token))
+                {
                     if (!sid.Equals(identity.User)) throw new InvalidOperationException("The Windows account identity changed. Reopen setup.");
+                    if (logonType == 5 && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new InvalidOperationException("This account cannot access the protected server settings. Choose a local administrator or Local Service.");
+                }
                 return 0;
             }
             finally { CloseHandle(token); }

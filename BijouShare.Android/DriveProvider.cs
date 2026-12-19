@@ -1,0 +1,205 @@
+using Android.App;
+using Android.Content;
+using Android.Database;
+using Android.OS;
+using Android.OS.Storage;
+using Android.Provider;
+using Android.Systems;
+using Android.Webkit;
+using BijouShare.Client;
+using BijouShare.Shared;
+using Permission = BijouShare.Shared.Permission;
+using Handler = Android.OS.Handler;
+
+namespace BijouShare.Mobile;
+
+[ContentProvider([Phone.Authority], Exported = true, GrantUriPermissions = true,
+    Permission = "android.permission.MANAGE_DOCUMENTS")]
+[IntentFilter(["android.content.action.DOCUMENTS_PROVIDER"])]
+public sealed class DriveProvider : DocumentsProvider
+{
+    private static readonly string[] RootColumns = ["root_id", "document_id", "title", "flags", "icon", "mime_types"];
+    private static readonly string[] Columns = ["document_id", "_display_name", "mime_type", "_size", "last_modified", "flags"];
+    public override bool OnCreate() => true;
+
+    internal static string Mime(string name) =>
+        MimeTypeMap.Singleton?.GetMimeTypeFromExtension(Path.GetExtension(name).TrimStart('.').ToLowerInvariant())
+        ?? "application/octet-stream";
+
+    private static T Call<T>(Func<T> action)
+    {
+        try
+        {
+            // Local provider calls may arrive on the activity's synchronization context.
+            return SynchronizationContext.Current == null ? action() : Task.Run(action).GetAwaiter().GetResult();
+        }
+        catch (Exception e) { throw new Java.IO.FileNotFoundException(DirectoryClient.Describe(e)); }
+    }
+
+    public override ICursor QueryRoots(string[]? projection) => Call(() =>
+    {
+        var fields = projection ?? RootColumns;
+        var cursor = new MatrixCursor(fields);
+        if (Phone.Client.Configured)
+            foreach (var drive in Phone.Client.Current.Drives)
+            {
+                var row = cursor.NewRow()!;
+                foreach (var key in fields)
+                    row.Add(key switch
+                    {
+                        "root_id" or "document_id" => new Java.Lang.String(drive.Id.ToString("N")),
+                        "title" => new Java.Lang.String(drive.Name),
+                        "summary" => new Java.Lang.String("BijouShare"),
+                        "mime_types" => new Java.Lang.String("*/*"),
+                        "flags" => Java.Lang.Integer.ValueOf((int)(DocumentRootFlags.SupportsCreate | DocumentRootFlags.SupportsIsChild)),
+                        "icon" => Java.Lang.Integer.ValueOf(Resource.Drawable.diamond),
+                        _ => null
+                    });
+            }
+        return cursor;
+    });
+
+    private ICursor Rows(string[]? projection, IEnumerable<Item> items)
+    {
+        var fields = projection ?? Columns;
+        var cursor = new MatrixCursor(fields);
+        foreach (var item in items)
+        {
+            DocumentContractFlags flags = 0;
+            if (!item.Doc.Root)
+            {
+                if (item.Directory && (item.Rights & (Permission.CreateFiles | Permission.CreateDirectories)) != 0)
+                    flags |= DocumentContractFlags.DirSupportsCreate;
+                if (!item.Directory && item.Has(Permission.WriteData)) flags |= DocumentContractFlags.SupportsWrite;
+                if (!item.Doc.Share && item.Has(Permission.Rename)) flags |= DocumentContractFlags.SupportsRename | DocumentContractFlags.SupportsMove;
+                if (!item.Doc.Share && item.Has(Permission.Delete)) flags |= DocumentContractFlags.SupportsDelete;
+            }
+            var row = cursor.NewRow()!;
+            foreach (var key in fields)
+                row.Add(key switch
+                {
+                    "document_id" => new Java.Lang.String(item.Doc.ToString()),
+                    "_display_name" => new Java.Lang.String(item.Name),
+                    "mime_type" => new Java.Lang.String(item.Directory ? DocumentsContract.Document.MimeTypeDir! : Mime(item.Name)),
+                    "_size" when !item.Directory => Java.Lang.Long.ValueOf(item.Size),
+                    "last_modified" when item.Modified > 0 => Java.Lang.Long.ValueOf(item.Modified),
+                    "flags" => Java.Lang.Integer.ValueOf((int)flags),
+                    _ => null
+                });
+        }
+        cursor.SetNotificationUri(Context!.ContentResolver!, Android.Net.Uri.Parse("content://" + Phone.Authority + "/document")!);
+        return cursor;
+    }
+
+    public override ICursor QueryDocument(string? documentId, string[]? projection) =>
+        Call(() => Rows(projection, [Phone.Files.Stat(Document.Parse(documentId)).GetAwaiter().GetResult()]));
+
+    public override ICursor QueryChildDocuments(string? parentDocumentId, string[]? projection, string? sortOrder) =>
+        Call(() => Rows(projection, Phone.Files.List(Document.Parse(parentDocumentId)).GetAwaiter().GetResult()));
+
+    public override bool IsChildDocument(string? parentDocumentId, string? documentId)
+    {
+        try { return Document.Parse(parentDocumentId).Contains(Document.Parse(documentId)); }
+        catch (Exception) { return false; }
+    }
+
+    public override string CreateDocument(string? parentDocumentId, string? mimeType, string? displayName) => Call(() =>
+    {
+        var doc = Document.Parse(parentDocumentId).Child(displayName!);
+        Phone.Files.Create(doc, mimeType == DocumentsContract.Document.MimeTypeDir).GetAwaiter().GetResult();
+        Phone.NotifyFiles();
+        return doc.ToString();
+    });
+
+    public override void DeleteDocument(string? documentId) => Call(() =>
+    {
+        var doc = Document.Parse(documentId);
+        var info = Phone.Files.Stat(doc).GetAwaiter().GetResult();
+        Phone.Files.Remove(doc, info.Directory).GetAwaiter().GetResult();
+        RevokeDocumentPermission(documentId!);
+        Phone.NotifyFiles();
+        return true;
+    });
+
+    public override string RenameDocument(string? documentId, string? displayName) => Call(() =>
+    {
+        var doc = Document.Parse(documentId);
+        return Move(doc, doc.Parent!.Value.Child(displayName!));
+    });
+
+    public override string MoveDocument(string? sourceDocumentId, string? sourceParentDocumentId, string? targetParentDocumentId) => Call(() =>
+    {
+        var from = Document.Parse(sourceDocumentId);
+        if (from.Parent != Document.Parse(sourceParentDocumentId)) throw new UnauthorizedAccessException();
+        return Move(from, Document.Parse(targetParentDocumentId).Child(from.Path.Split('/')[^1]));
+    });
+
+    private string Move(Document from, Document to)
+    {
+        Phone.Files.Move(from, to).GetAwaiter().GetResult();
+        RevokeDocumentPermission(from.ToString());
+        Phone.NotifyFiles();
+        return to.ToString();
+    }
+
+    public override ParcelFileDescriptor OpenDocument(string? documentId, string? mode, CancellationSignal? signal) => Call(() =>
+    {
+        signal?.ThrowIfCanceled();
+        if (mode is not ("r" or "rw" or "w" or "wt" or "rwt")) throw new IOException("Unsupported file mode.");
+        var doc = Document.Parse(documentId);
+        var file = Phone.Files.Open(doc, mode.Contains('r'), mode.Contains('w'),
+            mode is "wt" or "w" or "rwt" ? FileMode.Truncate : FileMode.Open).GetAwaiter().GetResult();
+        var worker = new HandlerThread("BijouShare file");
+        try
+        {
+            worker.Start();
+            signal?.ThrowIfCanceled();
+            var storage = (StorageManager)Context!.GetSystemService(Context.StorageService)!;
+            var access = mode == "r" ? ParcelFileMode.ReadOnly : mode.Contains('r') ? ParcelFileMode.ReadWrite : ParcelFileMode.WriteOnly;
+            return storage.OpenProxyFileDescriptor(access, new Proxy(file, worker), new Handler(worker.Looper!))!;
+        }
+        catch
+        {
+            worker.QuitSafely();
+            file.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
+    });
+
+    // One serialized Android handler per file. Open once, preserve the authenticated
+    // handle across seeks and use the same generation checks as the desktop client.
+    private sealed class Proxy(RemoteFile file, HandlerThread thread) : ProxyFileDescriptorCallback
+    {
+        private bool dirty;
+        public override long OnGetSize() => Io(() => file.Size().GetAwaiter().GetResult());
+        public override int OnRead(long offset, int size, byte[]? data) =>
+            Io(() => file.Read(offset, data.AsMemory(0, size)).GetAwaiter().GetResult());
+        public override int OnWrite(long offset, int size, byte[]? data) => Io(() =>
+        {
+            file.Write(offset, data!, size).GetAwaiter().GetResult();
+            dirty = true;
+            return size;
+        });
+        public override void OnFsync() => Io(() => file.Command(new() { Operation = "Flush" }).GetAwaiter().GetResult());
+        private static T Io<T>(Func<T> work)
+        {
+            try { return work(); }
+            catch (Exception) { throw new ErrnoException("BijouShare", OsConstants.Eio); }
+        }
+        public override void OnRelease()
+        {
+            try { file.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch (Exception) { /* Android has already closed this descriptor. */ }
+            finally
+            {
+                thread.QuitSafely();
+                try
+                {
+                    if (dirty) Phone.NotifyFiles();
+                    Phone.Client.Checkpoint();
+                }
+                catch (Exception) { Android.Util.Log.Warn("BijouShare", "Could not persist the latest transfer totals."); }
+            }
+        }
+    }
+}

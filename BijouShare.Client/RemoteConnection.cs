@@ -135,7 +135,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, shutdown);
         var budget = TimeSpan.FromSeconds(Math.Clamp(settings.RequestTimeoutSeconds, 5, 45));
         var started = Stopwatch.GetTimestamp();
-        if (!QueryUnbiasedInterruptTime(out var awakeStart)) awakeStart = -1;
+        long awakeStart = -1;
+        if (OperatingSystem.IsWindows() && !QueryUnbiasedInterruptTime(out awakeStart)) awakeStart = -1;
         timeout.CancelAfter(budget);
         Connection? active = null;
         UnclaimedOpens? openReservation = null;
@@ -264,7 +265,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         }
     }
 
-    private static bool IsTransportLoss(Exception error) => error.GetBaseException() is SocketException or EndOfStreamException or SessionExpiredException;
+    private static bool IsTransportLoss(Exception error) => error.GetBaseException() is SocketException or EndOfStreamException or
+        SessionExpiredException or RemoteException { Code: "RelayUnavailable" };
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -354,16 +356,14 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
 
     private async Task<Connection> ConnectAsync(CancellationToken token)
     {
-        if (settings.TrustedServerId is not { } expectedId)
+        if (settings.TrustedServerId is null)
             throw new RemoteException("ServerLinkRequired");
-        var privateKey = UserSecrets.Unprotect(settings.ProtectedPrivateKey);
+        var privateKey = settings.OpenPrivateKey();
         try
         {
             using var identityKem = settings.OpenIdentityKem();
             var inviteCode = settings.GetInviteCode();
-            var (socket, transport) = await AuthenticatedClient.OpenAsync(s =>
-                AuthenticatedClient.ConnectDeviceAsync(s, settings.Host, settings.Port, settings.DeviceId,
-                    settings.DeviceName, privateKey, identityKem, token, expectedId, inviteCode), token);
+            var (socket, transport) = await settings.OpenRoutedAsync(privateKey, identityKem, token, primary: true, invite: inviteCode);
             try
             {
                 try
