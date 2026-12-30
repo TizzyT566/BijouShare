@@ -64,7 +64,7 @@ function bindFederation() {
     const invite = `<section class="panel"><div class="panel-title"><h2>${icon('key')}Invite a child server</h2></div>
       <form data-link-form="invite" class="password-form">
       <label>Invitation name<input name="label" placeholder="Child server or location" maxlength="100" required></label>
-      <label>This server’s address for pairing<input name="parentHost" placeholder="LAN hostname or public address" value="${esc(isLoopbackAddress(connectionHost) ? '' : connectionHost)}" maxlength="253" required></label>
+      <label>This server’s address for pairing<input name="parentHost" placeholder="LAN hostname or public address" value="${esc(isLoopbackAddress(state.linkHost) ? '' : state.linkHost)}" maxlength="253" required></label>
       <label>Expires in minutes<input name="minutes" type="number" min="1" max="10080" value="30" required></label>
       <label class="check"><input type="checkbox" name="approval" checked>Require approval after pairing</label>
       ${policyFields()}<button class="primary">Create single-use invitation</button></form></section>`;

@@ -61,7 +61,8 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
         var token = deadline.Token;
         long stage = 1;
         string targetName = request.Handle.ToString();
-        Task Reply(string? error = null) => transport.SendAsync(new RpcResponse { RequestId = stage, Error = error }, token);
+        Task Reply(string? error = null) => transport.SendAsync(new RpcResponse { RequestId = stage, Error = error,
+            Compression = stage == 1 && error == null && transport.CompressRelay }, token);
         async Task Reject(string error)
         {
             audit.WriteFrequent(device, "Print", targetName, error);
@@ -81,6 +82,7 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
             {
                 long revision = store.Revision;
                 var target = store.AuthorizePrinter(device, request.Handle);
+                transport.CompressRelay = request.AcceptCompression && target.Compression;
                 targetName = target.Name;
                 void Demand()
                 {

@@ -4,7 +4,7 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-public sealed record VpnShare(Guid Id, string Name, string Subnet, bool Enabled);
+public sealed record VpnShare(Guid Id, string Name, string Subnet, bool Enabled, bool Compression = false);
 public sealed record VpnPortRule(string Name, bool Enabled, NetworkServiceProtocol Protocol,
     int? SourcePort, int? DestinationPort, bool Broadcast);
 
@@ -17,8 +17,10 @@ internal sealed class VpnGrant
     internal string MemberName { get; }
     internal IReadOnlyList<VpnPortRule> ActiveRules { get; }
 
+    internal bool Compression { get; }
     internal VpnGrant(VpnShare share, string memberName, bool administrator, IEnumerable<VpnPortRule> rules)
     {
+        Compression = share.Compression;
         Name = share.Name;
         MemberName = memberName;
         Subnet = VpnSubnet.Parse(share.Subnet);

@@ -13,7 +13,7 @@ internal static class NetworkRelaySelfTests
         target.Start();
         var port = ((IPEndPoint)target.LocalEndpoint).Port;
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
-        var share = new NetworkServiceShare(Guid.NewGuid(), "Fixture service", "127.0.0.1", port, NetworkServiceProtocol.Both, true);
+        var share = new NetworkServiceShare(Guid.NewGuid(), "Fixture service", "127.0.0.1", port, NetworkServiceProtocol.Both, true, Compression: true);
         var rule = new AccessRule(Guid.NewGuid(), device.GroupIds[0], share.Id, "", Permission.None, Permission.None, false)
             { NetworkAllow = NetworkServiceAccess.Both };
         store.Update(s => { s.NetworkServices.Add(share); s.Rules.Add(rule); return true; });
@@ -62,8 +62,10 @@ internal static class NetworkRelaySelfTests
                 {
                     if (!link.SupportsRelayResume) throw new InvalidOperationException("Missing relay resume capability.");
                     await link.SendAsync(new RpcRequest { Operation = "OpenNetworkService", RequestId = 1, Handle = share.Id,
+                        AcceptCompression = link.SupportsCompression,
                         NetworkProtocol = protocol, RelayVersion = RelayChannel.Version, RelayTicket = ticket, RelayReceived = received }, token);
                     var reply = await link.ReceiveAsync<RpcResponse>(token);
+                    link.CompressRelay = reply.Compression;
                     if (reply.Error != "NetworkServiceBusy" || !waitForDetach || i >= 10) return (link, reply);
                 }
                 catch { link.Dispose(); throw; }
@@ -75,6 +77,7 @@ internal static class NetworkRelaySelfTests
         async Task CheckResumeAsync()
         {
             var (first, opened) = await Attach(NetworkServiceProtocol.Tcp);
+            check(first.CompressRelay, "A network service opts in to compression on the authenticated attachment");
             using var initial = first;
             using var targetSocket = await target.AcceptTcpClientAsync(token);
             var stream = targetSocket.GetStream();

@@ -107,6 +107,7 @@ internal sealed class VpnGamePath : IDisposable
     private readonly Socket socket;
     private readonly IPAddress expected;
     private readonly bool server;
+    private readonly bool compression;
     private readonly Lock gate = new();
     private readonly byte[] cookie = new byte[16], challenge = new byte[16];
     private IPEndPoint? endpoint;
@@ -120,6 +121,7 @@ internal sealed class VpnGamePath : IDisposable
     {
         this.socket = socket;
         this.server = server;
+        compression = transport.CompressRelay;
         this.expected = expected;
         if (server) RandomNumberGenerator.Fill(cookie);
         cipher = transport.OpenDatagrams(share, id, server);
@@ -131,7 +133,17 @@ internal sealed class VpnGamePath : IDisposable
 
     internal bool TrySend(ReadOnlySpan<byte> packet)
     {
-        lock (gate) return !closed && Active && Send(packet);
+        lock (gate)
+        {
+            if (closed || !Active) return false;
+            if (compression && packet.Length is >= 512 and <= VpnDatagramCipher.Maximum)
+            {
+                Span<byte> packed = stackalloc byte[packet.Length];
+                int length = FilePayload.Pack(packet, packed);
+                if (length >= 28) return Send(packed[..length]);
+            }
+            return Send(packet);
+        }
     }
 
     private bool Send(ReadOnlySpan<byte> packet)
@@ -167,14 +179,29 @@ internal sealed class VpnGamePath : IDisposable
     }
 
     // Only unicast IP packets are returned. Challenge traffic stays on this hop.
-    internal bool Receive(IPEndPoint source, ReadOnlySpan<byte> wire, Span<byte> plain)
+    internal int ReceivePacket(IPEndPoint source, ReadOnlySpan<byte> wire, Span<byte> buffer)
+    {
+        var size = wire.Length - VpnDatagramCipher.Overhead;
+        if (size < 28 || size > buffer.Length || !Receive(source, wire, buffer[..size])) return 0;
+        if (buffer[0] == 0x45) return size;
+        Span<byte> packed = stackalloc byte[VpnDatagramCipher.Maximum];
+        buffer[..size].CopyTo(packed);
+        try
+        {
+            var length = FilePayload.Unpack(packed[..size], buffer);
+            return buffer[0] == 0x45 ? length : 0;
+        }
+        catch (InvalidDataException) { return 0; }
+    }
+
+    private bool Receive(IPEndPoint source, ReadOnlySpan<byte> wire, Span<byte> plain)
     {
         if (!expected.Equals(source.Address) || plain.Length < 28) return false;
         lock (gate)
         {
             if (closed || server && endpoint != null && !endpoint.Equals(source) ||
                 !cipher.Open(wire, plain)) return false;
-            if (plain[0] == 0x45) return Active;
+            if (plain[0] == 0x45 || compression && plain[0] == FilePayload.Marker) return Active;
             if (plain.Length is not (ProbeSize or VpnDatagramCipher.Maximum) ||
                 plain[ProbeSize..].ContainsAnyExcept((byte)0)) return false;
             if (server)

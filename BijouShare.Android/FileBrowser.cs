@@ -14,6 +14,15 @@ public sealed partial class MainActivity
 {
     private ListView fileList = null!;
     private LinearLayout fileHeader = null!;
+    private CancellationTokenSource? listing;
+    private readonly Dictionary<Document, (int First, int Top)> parents = [];
+
+    private void StopBrowsing()
+    {
+        listing?.Cancel();
+        listing = null;
+        if (folder == null) parents.Clear();
+    }
 
     private void BuildFileList(LinearLayout root)
     {
@@ -29,27 +38,37 @@ public sealed partial class MainActivity
 
     private async void Browse(Document doc, int currentPage, bool keep)
     {
-        int first = keep ? fileList.FirstVisiblePosition : 0;
-        int offset = keep ? fileList.GetChildAt(0)?.Top ?? 0 : 0;
+        parents.Remove(doc, out var saved);
+        int first = keep ? fileList.FirstVisiblePosition : saved.First;
+        int offset = keep ? fileList.GetChildAt(0)?.Top ?? 0 : saved.Top;
         fileList.Adapter = new FileAdapter(this, []);
         var header = Stack(fileHeader, true);
         IconAction(header, Icons.bs_back, "Up one folder", OnBackPressed);
-        Label(header, Phone.Client.Find(doc.Site!.Value).Name ?? "Shares", 21, true, true);
-        if (!doc.Root) Label(fileHeader, doc.Path.Replace("/", "  /  "));
+        var server = Label(header, "Shares", 21, true, true);
+        if (!doc.Root) Label(fileHeader, doc.Path[1..].Replace("/", "  /  "));
         var status = Label(fileHeader, "Reading folder…");
+        using var view = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        listing = view;
         try
         {
+            server.Text = Phone.Client.Find(doc.Site!.Value).Name ?? "Shares";
             var (info, rows) = await Task.Run(async () =>
             {
-                var parent = await Phone.Files.Stat(doc, lifetime.Token);
-                var children = await Phone.Files.List(doc, lifetime.Token);
-                return (parent, children.OrderByDescending(i => i.Directory)
-                    .ThenBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase).ToArray());
-            });
+                var files = Phone.Files;
+                var parent = files.Stat(doc);
+                var children = files.List(doc, stopAfterPage: view.Token);
+                await Task.WhenAll(parent, children);
+                view.Token.ThrowIfCancellationRequested();
+                var items = await children;
+                var names = StringComparer.CurrentCultureIgnoreCase;
+                items.Sort((a, b) => a.Directory == b.Directory
+                    ? names.Compare(a.Name, b.Name) : b.Directory.CompareTo(a.Directory));
+                return (await parent, items);
+            }, view.Token);
             if (page != currentPage || lifetime.IsCancellationRequested) return;
             if (!doc.Root)
             {
-                var actions = Stack(fileHeader, true);
+                var actions = Stack(fileHeader, !Compact);
                 if (info.Has(Permission.CreateDirectories))
                     ActionButton(actions, "New folder", () => Ask("New folder", "", "Folder name",
                         name => Modify(ct => Phone.Files.Create(doc.Child(name), true, ct)), submit: "Create"), icon: Icons.bs_plus);
@@ -62,28 +81,33 @@ public sealed partial class MainActivity
                             .SetType("*/*")!, PickUpload);
                     }, true, icon: Icons.bs_upload);
             }
-            status.Text = rows.Length == 0 ? "This folder is empty." : rows.Length == 1 ? "1 item" : $"{rows.Length:N0} items";
-            if (rows.Length == 0) return;
+            status.Text = rows.Count == 0 ? "This folder is empty." : rows.Count == 1 ? "1 item" : $"{rows.Count:N0} items";
+            if (rows.Count == 0) return;
             fileList.Adapter = new FileAdapter(this, rows);
             if (first > 0 || offset != 0)
-                fileList.SetSelectionFromTop(Math.Clamp(first, 0, rows.Length), offset);
+                fileList.SetSelectionFromTop(Math.Clamp(first, 0, rows.Count), offset);
         }
         catch (Exception ex)
         {
-            if (!lifetime.IsCancellationRequested && page == currentPage) status.Text = DirectoryClient.Describe(ex);
+            if (!view.IsCancellationRequested && page == currentPage)
+            {
+                status.Text = DirectoryClient.Describe(ex);
+                ActionButton(fileHeader, "Try again", Reload, icon: Icons.bs_refresh);
+            }
         }
+        finally { if (listing == view) listing = null; }
     }
 
-    private sealed class FileAdapter(MainActivity owner, Item[] rows) : BaseAdapter<Item>
+    private sealed class FileAdapter(MainActivity owner, List<Item> rows) : BaseAdapter<Item>
     {
-        public override int Count => rows.Length;
+        public override int Count => rows.Count;
         public override Item this[int position] => rows[position];
         public override long GetItemId(int position) => position;
 
         public override View GetView(int position, View? convertView, ViewGroup? parent)
         {
             var row = convertView as FileRow ?? new FileRow(owner);
-            row.Bind(rows[position], position == 0, position == rows.Length - 1);
+            row.Bind(rows[position], position == 0, position == rows.Count - 1);
             return row;
         }
     }
@@ -132,14 +156,21 @@ public sealed partial class MainActivity
             detail.Text = item.Directory ? item.Doc.Share ? "Shared folder" : "Folder" : Bytes(item.Size);
             next.Visibility = item.Directory ? ViewStates.Visible : ViewStates.Gone;
             open.ContentDescription = "Open " + item.Name;
-            options.Visibility = item.Doc.Share ? ViewStates.Gone : ViewStates.Visible;
+            options.Visibility = item.CanCopy || item.CanRename || item.CanDelete ? ViewStates.Visible : ViewStates.Gone;
             options.ContentDescription = options.TooltipText = "Options for " + item.Name;
         }
     }
 
     private void OpenItem(Item item)
     {
-        if (item.Directory) { folder = item.Doc; Render(); return; }
+        if (item.Directory)
+        {
+            if (folder is { } parent) parents[parent] = (fileList.FirstVisiblePosition, fileList.GetChildAt(0)?.Top ?? 0);
+            folder = item.Doc;
+            Render();
+            return;
+        }
+        if (!item.CanCopy) throw new UnauthorizedAccessException("You don't have permission to read this file.");
         var uri = DocumentsContract.BuildDocumentUri(Phone.Authority, item.Doc.ToString());
         var view = new Intent(Intent.ActionView).SetDataAndType(uri, DriveProvider.Mime(item.Name))!
             .AddFlags(ActivityFlags.GrantReadUriPermission);
@@ -150,7 +181,7 @@ public sealed partial class MainActivity
     private void Options(Item item)
     {
         var options = new Dictionary<string, Action>();
-        if (!item.Directory && item.Has(Permission.ReadData))
+        if (item.CanCopy)
             options["Save a copy"] = () =>
             {
                 if (busy) throw new IOException("Wait for the current operation to finish.");
@@ -158,22 +189,36 @@ public sealed partial class MainActivity
                 Launch(new Intent(Intent.ActionCreateDocument).AddCategory(Intent.CategoryOpenable)!
                     .SetType(DriveProvider.Mime(item.Name))!.PutExtra(Intent.ExtraTitle, item.Name)!, PickDownload);
             };
-        if (item.Has(Permission.Rename))
+        if (item.CanRename)
             options["Rename"] = () => Ask("Rename", item.Name, "New name",
-                name => Modify(ct => Phone.Files.Move(item.Doc, item.Doc.Parent!.Value.Child(name), ct)));
-        if (item.Has(Permission.Delete))
+                name =>
+                {
+                    if (name == item.Name) return;
+                    var target = item.Doc.Parent!.Value.Child(name);
+                    Modify(ct => Phone.Files.Move(item.Doc, target, ct), item.Doc);
+                });
+        if (item.CanDelete)
             options["Delete"] = () => Confirm("Delete " + item.Name + "?", "This removes it from the server for everyone.",
-                "Delete", () => Modify(ct => Phone.Files.Remove(item.Doc, item.Directory, ct)));
+                "Delete", () => Modify(ct => Phone.Files.Remove(item.Doc, item.Directory, ct), item.Doc));
         if (options.Count == 0) { Toast.MakeText(this, "No actions available", ToastLength.Short)!.Show(); return; }
         new AlertDialog.Builder(this)!.SetTitle(item.Name)!.SetItems(options.Keys.ToArray(),
             (_, e) => Guard(options.Values.ElementAt(e.Which)))!.Show();
     }
 
-    private void Modify(Func<CancellationToken, Task> work) => Work(work, () =>
+    private void Modify(Func<CancellationToken, Task> work, Document? removed = null) => Work(async ct =>
     {
+        await work(ct);
+        if (removed is { } old)
+        {
+            // In-app changes bypass DocumentsProvider's grant revocation. An
+            // old URI should not open a new file created later at the same path.
+            const ActivityFlags access = ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission;
+            var context = Android.App.Application.Context;
+            context.RevokeUriPermission(DocumentsContract.BuildDocumentUri(Phone.Authority, old.ToString())!, access);
+            context.RevokeUriPermission(DocumentsContract.BuildTreeDocumentUri(Phone.Authority, old.ToString())!, access);
+        }
         Phone.NotifyFiles();
-        Render(true);
-    });
+    }, () => Render(true));
 
     private void Upload(Document parent, Uri uri)
     {
@@ -185,14 +230,7 @@ public sealed partial class MainActivity
             using var input = ContentResolver.OpenInputStream(uri) ?? throw new IOException("Cannot open this file.");
             // CreateNew protects existing data, including a file selected from the same folder.
             await using var output = await Phone.Files.Open(dest, false, true, FileMode.CreateNew, token: ct);
-            var buffer = new byte[Wire.MaxChunk];
-            long position = 0;
-            while (await input.ReadAsync(buffer, ct) is > 0 and var n)
-            {
-                await output.Write(position, buffer, n, ct);
-                position += n;
-            }
-            await output.Command(new() { Operation = "Flush" }, ct);
+            await output.CopyFrom(input, ct);
             Phone.Client.Checkpoint();
         }, () =>
         {
@@ -206,16 +244,12 @@ public sealed partial class MainActivity
     {
         Work(async ct =>
         {
-            await using var input = await Phone.Files.Open(source.Doc, true, false, FileMode.Open, token: ct);
+            // The system picker may point back at this file through another URI.
+            // Deny writes to the source until the copy closes to prevent truncation.
+            await using var input = await Phone.Files.Open(source.Doc, true, false, FileMode.Open,
+                token: ct, share: FileShare.Read | FileShare.Delete);
             using var output = ContentResolver!.OpenOutputStream(destination, "wt") ?? throw new IOException("Cannot open the destination.");
-            var buffer = new byte[Wire.MaxChunk];
-            long position = 0;
-            while (await input.Read(position, buffer, ct) is > 0 and var n)
-            {
-                await output.WriteAsync(buffer.AsMemory(0, n), ct);
-                position += n;
-            }
-            await output.FlushAsync(ct);
+            await input.CopyTo(output, ct);
             Phone.Client.Checkpoint();
         }, () => Toast.MakeText(this, "Copy saved", ToastLength.Short)!.Show(), "Saving…");
     }

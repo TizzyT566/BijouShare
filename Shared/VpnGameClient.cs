@@ -46,7 +46,8 @@ internal sealed class VpnGameClient : IDisposable
     internal bool TrySend(ReadOnlySpan<byte> bytes) =>
         VpnGamePath.Eligible(bytes, subnet) && path.TrySend(bytes);
 
-    internal async Task RunAsync(Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> deliver, CancellationToken token)
+    internal async Task RunAsync(Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> deliver, CancellationToken token,
+        Func<CancellationToken, Task>? waitForTraffic = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var receive = ReceiveAsync();
@@ -66,6 +67,7 @@ internal sealed class VpnGameClient : IDisposable
             while (true)
             {
                 stop.Token.ThrowIfCancellationRequested();
+                if (waitForTraffic != null) await waitForTraffic(stop.Token);
                 path.Probe();
                 await Task.Delay(Active ? 250 : 750, stop.Token);
             }
@@ -84,9 +86,9 @@ internal sealed class VpnGameClient : IDisposable
                     catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.MessageSize)
                     { continue; }
                     if (size is < VpnDatagramCipher.Overhead + 28 or > VpnDatagramCipher.WireSize) continue;
-                    var packet = plain.AsMemory(0, size - VpnDatagramCipher.Overhead);
-                    if (path.Receive(endpoint, wire.AsSpan(0, size), packet.Span) &&
-                        VpnGamePath.Eligible(packet.Span, subnet) &&
+                    var length = path.ReceivePacket(endpoint, wire.AsSpan(0, size), plain);
+                    var packet = plain.AsMemory(0, length);
+                    if (VpnGamePath.Eligible(packet.Span, subnet) &&
                         VpnPacket.AllowedAtAdapter(packet.Span, subnet, address, inbound: true))
                         await deliver(packet, stop.Token);
                 }

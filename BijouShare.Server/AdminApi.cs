@@ -10,6 +10,7 @@ namespace BijouShare.Server;
 public static partial class AdminApi
 {
     public sealed record ServerNameUpdate(string Name);
+    public sealed record LinkHostUpdate(string LinkHost);
     public sealed record EnrollmentSettings(bool InviteOnly, int? PendingLifetimeMinutes = null,
         int? MaxPendingPerAddress = null);
     public sealed record Login(string Name, string Password);
@@ -19,12 +20,12 @@ public static partial class AdminApi
     public sealed record InviteCreation(string Name, Guid[] GroupIds, int? MaxUses, DateTimeOffset? ExpiresUtc);
     private sealed record ShareSummary(Guid Id, string Name, string? LocalPath, bool Enabled, bool IsAggregate,
         string Kind = "filesystem", string? Host = null, int? Port = null, NetworkServiceProtocol? Protocol = null,
-        string? QueueName = null, string? Subnet = null);
+        string? QueueName = null, string? Subnet = null, bool Compression = false, bool Prefetch = false);
     public sealed record PermissionRuleUpdate(Guid Id, Guid GroupId, Guid ShareId, string Path,
         Permission Allow, Permission Deny, bool Inherit, AccessScope[]? AdditionalScopes = null,
         NetworkServiceAccess? NetworkAllow = null, NetworkServiceAccess? NetworkDeny = null,
         bool? PrintAllow = null, bool? PrintDeny = null, VpnPortRule[]? VpnRules = null);
-    public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword);
+    public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword, string LinkHost);
     public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(System.Security.Cryptography.SHA3_256.HashData(admin.Hash));
     public static void MapAdminApi(this WebApplication app)
     {
@@ -53,7 +54,7 @@ public static partial class AdminApi
                 });
             try
             {
-                if (!store.TryCompleteSetup(setup.ServerName, setup.AdminName, setup.Password, setup.ConfirmPassword))
+                if (!store.TryCompleteSetup(setup.ServerName, setup.AdminName, setup.Password, setup.ConfirmPassword, setup.LinkHost))
                     return Results.Conflict(new
                     {
                         error = "Server setup is already complete. Sign in to manage it."
@@ -90,8 +91,18 @@ public static partial class AdminApi
         MapFederation(api);
         api.MapPost("/server/name", (ServerNameUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "RenameServer", update.Name, () => { store.RenameServer(update.Name); return true; }));
+        api.MapPost("/server/link-host", (LinkHostUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "ChangeLinkHost", update.LinkHost, () =>
+                store.Update(s => new { linkHost = s.LinkHost = StateStore.NormalizeLinkHost(update.LinkHost) })));
         api.MapPost("/server/ports", (PortUpdate update, ServerPortSettings ports, HttpContext context) =>
             ports.SaveAsync(update, context));
+        api.MapGet("/server/cache-usage", (StateStore store) => Results.Ok(new
+        {
+            usedBytes = store.ReadCache.Bytes, store.ReadCache.Hits
+        }));
+        api.MapPost("/server/performance", (ServerPerformance settings, StateStore store, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "ChangeRamCache", settings.RamCache ? $"{settings.LimitMiB} MiB" : "Disabled",
+                () => store.Update(s => s.Performance = settings)));
         api.MapPost("/server/enrollment", (EnrollmentSettings settings, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "ChangeEnrollment", settings.InviteOnly ? "Invite only" : "Manual approval and invites", () =>
             {
@@ -109,6 +120,16 @@ public static partial class AdminApi
         api.MapPost("/logout", async (HttpContext context) => { await context.SignOutAsync(); return Results.Ok(); });
         api.MapPost("/server/audit-retention", (AuditRetention settings, AuditLog audit, HttpContext context) =>
             Save(context, audit, "ChangeAuditRetention", $"{settings.Count} {settings.Unit}", () => audit.SetRetention(settings)));
+        api.MapGet("/activity/recent", (StateStore store, AuditLog audit) =>
+        {
+            var now = DateTime.UtcNow;
+            return Results.Ok(new
+            {
+                events = audit.Recent(),
+                activityFrom = store.Read(s => DateOnly.FromDateTime(s.AuditRetention.Cutoff(now))),
+                activityThrough = DateOnly.FromDateTime(now)
+            });
+        });
         api.MapGet("/activity", (DateOnly day, long? before, AuditLog audit) =>
         {
             try { return Results.Ok(audit.ReadDay(day, before)); }
@@ -124,14 +145,16 @@ public static partial class AdminApi
             var traffic = transfers.Snapshot(store);
             return Results.Ok(new { traffic.Aggregate, traffic.Devices, vpns = server.VpnOverview() });
         });
-        api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context) => store.Read(s => Results.Ok(new
+        api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context, bool? summary) => store.Read(s => Results.Ok(new
         {
             s.ServerName,
+            linkHost = s.LinkHost ?? Environment.MachineName,
             s.ServerId,
             s.InviteOnly,
             s.PendingLifetimeMinutes,
             s.MaxPendingPerAddress,
             s.AuditRetention,
+            s.Performance,
             activityFrom = DateOnly.FromDateTime(s.AuditRetention.Cutoff(DateTime.UtcNow)),
             activityThrough = DateOnly.FromDateTime(DateTime.UtcNow),
             s.ServerPublicKey,
@@ -150,13 +173,14 @@ public static partial class AdminApi
                 group.Name,
                 isAdministrator = group.Id == StateStore.AdministratorGroupId
             }),
-            shares = s.Shares.Select(share => new ShareSummary(share.Id, share.Name, share.LocalPath, share.Enabled, false))
+            shares = s.Shares.Select(share => new ShareSummary(share.Id, share.Name, share.LocalPath, share.Enabled, false,
+                    Compression: share.Compression, Prefetch: share.Prefetch))
                 .Concat(s.NetworkServices.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "network", share.Host, share.Port, share.Protocol)))
+                    "network", share.Host, share.Port, share.Protocol, Compression: share.Compression)))
                 .Concat(s.Printers.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "printer", QueueName: share.QueueName)))
+                    "printer", QueueName: share.QueueName, Compression: share.Compression)))
                 .Concat(s.Vpns.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "vpn", Subnet: share.Subnet)))
+                    "vpn", Subnet: share.Subnet, Compression: share.Compression)))
                 .Prepend(new(StateStore.AllSharesId, StateStore.AllSharesName, null, true, true, "all")),
             s.Rules,
             devices = s.Devices.Select(d => new
@@ -192,7 +216,8 @@ public static partial class AdminApi
             }),
             permissions = Enum.GetValues<Permission>().Where(p => p != Permission.None && p != Permission.FullControl)
                 .Select(p => new { name = p.ToString(), value = (int)p }),
-            activity = audit.Recent()
+            // Background device and invite refreshes only need the overview preview.
+            activity = audit.Recent(summary == true ? 3 : 200)
         })));
         api.MapPut("/groups/{id:guid}", (Guid id, AppGroup group, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "Group", group.Name, () => store.Update(s =>

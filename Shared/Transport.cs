@@ -15,6 +15,7 @@ public sealed class SecureTransport : IDisposable
     private byte[]? vpnRoot;
     internal bool SupportsVpnDatagrams { get; set; }
     internal string? ClientUpdateVersion { get; set; }
+    internal int? AndroidUpdateBuild { get; set; }
     private readonly TimeProvider clock;
     private readonly long started;
     private readonly TimeSpan duration;
@@ -128,6 +129,10 @@ public sealed class SecureTransport : IDisposable
         get;
     }
     public bool SupportsSessionResume { get; internal set; }
+    internal bool SupportsCompression { get; set; }
+    internal bool SupportsReadOptions { get; set; }
+    internal bool SupportsExtendedReadHash { get; set; }
+    internal bool CompressRelay { get; set; }
     public bool SupportsNetworkServices { get; internal set; }
     public bool SupportsRelayResume { get; internal set; }
     public string? RemoteUserName
@@ -204,6 +209,20 @@ public sealed class SecureTransport : IDisposable
             }
             if (clearLength > Wire.MaxFrame - 16)
                 throw new InvalidDataException("Message too large.");
+            if (CompressRelay && clearLength >= 512 && message is RelayRecord or RelayFrame)
+            {
+                var packed = ArrayPool<byte>.Shared.Rent(clearLength + 20);
+                var length = FilePayload.Pack(borrowed.IsEmpty ? plaintext.AsSpan(4, clearLength) : borrowed.Span,
+                    packed.AsSpan(4, clearLength));
+                if (length == 0) ArrayPool<byte>.Shared.Return(packed, clearArray: true);
+                else
+                {
+                    if (plaintext != null) ArrayPool<byte>.Shared.Return(plaintext, clearArray: true);
+                    output = plaintext = packed;
+                    borrowed = default;
+                    clearLength = length;
+                }
+            }
             var frameLength = clearLength + 16;
             output ??= ArrayPool<byte>.Shared.Rent(frameLength + 4);
             BinaryPrimitives.WriteInt32BigEndian(output, frameLength);
@@ -267,6 +286,15 @@ public sealed class SecureTransport : IDisposable
             DemandActive();
             SealIfFinal(FramesDecrypted, BytesDecrypted);
             if (Volatile.Read(ref exhausted) != 0) Retire("Expired");
+            if (CompressRelay && clearLength > 0 && clear[0] == FilePayload.Marker &&
+                (typeof(T) == typeof(RelayFrame) || typeof(T) == typeof(RelayRecord)))
+            {
+                var packed = clear;
+                var rawLength = FilePayload.UnpackedLength(packed.AsSpan(0, clearLength), maximum - 16);
+                clear = ArrayPool<byte>.Shared.Rent(rawLength);
+                try { clearLength = FilePayload.Unpack(packed.AsSpan(0, clearLength), clear.AsSpan(0, rawLength)); }
+                finally { ArrayPool<byte>.Shared.Return(packed, clearArray: true); }
+            }
             var result = RpcEncoding.Decode<T>(clear, clearLength, BinaryPayloads, borrowResponse);
             if (result is RpcRequest { OwnsFrame: true } or RpcResponse { ReceivedPayload.Array: not null } or RelayRecord)
                 clear = null; // The consumer releases the authenticated payload after execution.

@@ -112,7 +112,11 @@ A parent server can introduce approved devices to multiple independent child ser
 ### Performance and recovery
 
 - **Browse large folders in pages.** The server filters filename patterns and sends compact entries with basic attributes, sizes, and timestamps. Explorer can still request file contents separately for previews or thumbnails.
-- **Extract ZIP files directly from a mounted drive.** When an extractor makes small reads close together, the client can fetch up to 256 KiB at once and reuse those bytes in memory. The server grants read-ahead only while Windows can protect the archive from conflicting changes. Use the usual extraction command on the client.
+- **Speed up repeat game launches.** With the Windows disk cache enabled and both endpoints on 3.0.5 or later, BijouShare can reuse executable files, DLLs, mapped pages and prefetched data. The first launch warms the cache. Choose a limit large enough for the data the game reads at startup and keep the client running between launches. The server checks permissions and confirms the current contents before reuse. This saves bandwidth. On a very fast network, the round trip and local disk work can cost as much time as downloading the data.
+- **Cache frequent reads on disk.** In the Windows client, open **Device settings → File performance**, choose an existing local folder and set a limit of 16 to 65,536 MiB (default 1,024). New blocks enter the cache on the first read. Reused blocks have priority for up to 75% of capacity, so a large download is less likely to displace them. The cache is encrypted and clears when you exit the client, disable caching, or change its location or size. Changing prefetch alone keeps cached data. The client shows cache usage and hits.
+- **Share a RAM cache across readers.** In **Server → Settings → File read cache**, set a limit of 16 to 8,192 MiB (default 256). Three requests from one device or a request from a second device qualify a block. Each read still requires permission. Only blocks protected by a live Windows file lock can be reused. The server evicts the least recently used blocks first.
+- **Read ahead on selected shares.** Edit a file share under **Shares → Advanced settings** and allow adaptive prefetching. Also enable it in the Windows client's **Device settings → File performance**. Reopen the file. Small sequential reads, including ZIP extraction, can fetch up to 256 KiB at once. Seeking resets the prediction. Extra bytes can arrive before an app requests them.
+- **Compress individual shares.** Expand **Advanced settings** when creating or editing a file share, network service, printer or VPN. Compatible Windows and Android clients use Brotli before AES-GCM for blocks that shrink enough. Reopen files or start a new connection or print job after changing this setting. Compression costs CPU and packet lengths can reveal patterns. Leave it off for sensitive traffic and latency-sensitive games.
 - **Overlap file requests.** The binary transfer protocol supports up to 16 requests in flight per connection and file payloads up to 1 MiB per request. Independent reads can overlap while the server preserves the order of changes.
 - **Reconnect without losing drive layout.** The client keeps a previously connected server’s folder visible briefly while Wi-Fi returns. If the outage continues, it hides that folder and keeps retrying. Other servers on the drive stay available.
 - **Keep open files across sleep.** With client and server 2.0.20 or later, the client can reconnect to the original open files and byte-range locks. If a write loses its reply, the client checks what the server recorded before continuing. An operation reports an error if recovery exceeds its timeout or the server can no longer confirm the outcome.
@@ -153,7 +157,7 @@ flowchart LR
     S -->|Print permission| Q["Server printer and driver"]
 ```
 
-**Version 3.0.0** introduces [server federation](#server-federation). Server Setup also lets you keep or change the Windows service account when upgrading. The offline x64 client installer includes Dokan, and signed client updates delivered by connected servers leave the installed driver alone.
+**Version 3.0.7** adds Android updates to the server installer alongside Windows client updates. Install the new Android APK over the current app once to get future updates through BijouShare. Disk and RAM caching, per-share compression and adaptive prefetching remain off by default. The offline x64 client installer includes Dokan, and signed client updates delivered by connected servers leave the installed driver alone.
 
 **Use 2.9.0 or later on both endpoints for live stream recovery.** Earlier versions can still connect, but both ends must negotiate relay resumption to keep streams open during key rotation. Saved VPN joins from 2.8.3 and 2.8.4 carry over. When upgrading from an earlier version, join each VPN once to save it for future restarts and updates. The existing v7 file and network protocol remains compatible. Back up server state before upgrading. Servers with VPNs or VPN rules use schema 11, which earlier releases cannot load. Upgrading from 2.8.0 clears the old VPN port rules and keeps the shares. VPNs covered by a previous deny are switched off for review. Recreate the desired VPN rules in Groups before re-enabling those shares. Printer discovery requires support for the new raster protocol. There is no legacy print fallback. Existing device keys, server fingerprints, links and enrollments stay valid. Plan for a server restart and reopen active files after upgrading.
 
@@ -185,27 +189,37 @@ This option requires a Windows administrator account with UAC's paired normal an
 
 ## Automatic client updates
 
+### Android
+
+Install server and Android version 3.0.7 or later. Open **Device → App updates** to control automatic downloads, enabled by default on Wi-Fi and mobile data. Connected servers can supply a newer signed APK through the existing encrypted connection. Tap **Review changes** on Overview to read the release notes, then **Install now** to open Android’s confirmation screen. Keep the existing app installed to preserve your identity and connections. See [Android updates](docs/android.md#app-updates) for more details.
+
+### Windows
+
 Install 2.11.0 or later manually once on the client and server. **Device settings → Automatic client updates** is on by default. The setting applies to every Windows user on the PC and requires administrator approval to change. Automatic updating requires the installed Windows service and ML-DSA support.
 
 When a connected server offers a newer version, the client downloads the matching x64 client package over its authenticated BijouShare connection. The server installer already includes it. No additional share, port, update URL or Internet download is needed. With multiple servers the client prefers the newest trusted release. Older servers cannot trigger a downgrade.
 
-The service verifies the release signature and package digest before staging and again before installation. The update applies at the next Windows restart. Restarting just the service, signing out or waking from sleep leaves it queued. **Install now** requests an earlier upgrade with administrator approval and disconnects active sessions on this PC. Save open files first. Turning updates off pauses downloads and prevents installation of a pending update. A package signed by a different publisher requires a manual installation.
+**Review an update.** Starting with the Windows client in version 3.0.3, a **Review changes** notice appears when an update is ready. You can also open **Device settings → Automatic client updates**. Read the latest changes above **Install now** and expand earlier versions to see anything you skipped. The notes come with the signed package and remain available offline. Clients on older versions gain this screen after upgrading, so their first chance to use it is the following update.
+
+The service verifies the release signature and package digest before staging and again before installation. The update applies at the next Windows restart. Restarting just the service, signing out or waking from sleep leaves it queued. **Install now** requests an earlier upgrade with administrator approval and disconnects active sessions on this PC. Save open files first. If a newer update replaces the one you reviewed during approval, review the new version and click **Install now** again. Turning updates off pauses downloads and prevents installation of a pending update. A package signed by a different publisher requires a manual installation.
 
 ## Setup
 
-1. **Install the server.** On the computer hosting the files, run `BijouShare.Server-3.0.0-win-x64-Setup.exe` and approve elevation. Choose **Local Service** or **Local administrator** as the Windows service account. For a local administrator, enter the account’s Windows username and password. Open **BijouShare Server** from the system tray, under **Show hidden icons** if needed. Enter a server name, an administrator name, and a password of at least 14 characters. Sign in.
+1. **Install the server.** On the host PC, run `BijouShare.Server-3.0.7-win-x64-Setup.exe` and approve elevation. Enter a server name, a hostname or IP address clients can reach, a console administrator name and a password of at least 14 characters. Omit the scheme, port and path from the address. Choose the Windows service account separately. After installation, open **BijouShare Server** from the system tray and sign in with the console credentials.
 2. **Publish a share.** Choose **Shares → Add share**, name the share, and enter its local path. Give the server's Windows account (by default, **LOCAL SERVICE**) the NTFS access it needs there. Under **Groups**, add a group and set its permissions for that share. [Changing the server service account](#changing-the-server-service-account)
-3. **Invite the client.** On **Overview**, enter a LAN hostname or IP address the client can reach. Under **Invites → Create invite**, select the group and set the use limit and expiration. Send the complete invite link through a trusted channel. It contains the server fingerprint and a code that approves the device.
-4. **Install the client.** Run `BijouShare.Client-3.0.0-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
+3. **Invite the client.** Under **Invites → Create invite**, select the group and set the use limit and expiration. Check the address in the generated link. You can change it for this invite alone. Send the complete link privately. It contains the server fingerprint and a code that approves the device.
+4. **Install the client.** Run `BijouShare.Client-3.0.7-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
 5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and browse to the server folder and share.
 
 For manual approval, open **Settings → Device enrollment**, turn off **Invite only**, and save. In step 3, send the connection link from **Overview → Connect a client → Copy link**. After the client connects, open **Devices**, choose its groups, and approve it. Turning **Invite only** back on pauses manual approval, including requests already waiting. Upgrades preserve your existing enrollment setting.
+
+**Upgrades** reuse your server configuration, including its identity, console login, shares and permissions. The installer still lets you keep or change the Windows service account. Servers without a saved link address use the Windows computer name. Change it under **Settings → Client links** to set the default for new invites and connection links. This leaves existing links and connections unchanged.
 
 To change ports, open **Settings → Listening ports** on the server. The file service defaults to TCP **7443** and the local web UI to **5080**. After a web UI port change, the console reopens on the new port and the tray icon uses that address. Keep the web port private. Remote and proxied management are unsupported.
 
 ### Link a child server
 
-1. Install 3.0.0 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
+1. Install 3.0.7 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
 2. On the parent, open **Federation → Invite a child server**. Enter the parent hostname reachable from the child, select the groups to export, then enter the child’s LAN and/or public address as reachable from clients. Both addresses are optional if you enable the relay. Use each server’s file service port.
 3. Create a single-use invitation and deliver it privately to the child operator. On the child, paste it under **Federation → Connect to a parent**. Confirm the full parent fingerprint with its owner. Leave Administrator trust off unless you intend to delegate full control.
 4. If approval is required, verify the child fingerprint on the parent before clicking **Approve**. On the child, open **Groups**, expand a group marked **Parent**, and add a rule for a child share. Alternatively, add an adopted device to a local group under **Devices**.
@@ -229,7 +243,7 @@ Server Setup records the Windows account on the first installation or first upgr
 
 After a file service port change, existing connections can finish on the old port. Update your firewall rule and copy a fresh connection link from **Overview**. Once file transfers finish, clients can disconnect the old server entry from their drive and reconnect using the new link. Device approvals and group memberships carry over.
 
-For unattended installation, run either installer from an elevated terminal with `/quiet /norestart`. Both services start automatically with Windows.
+For unattended installation, run either installer from an elevated terminal with `/quiet /norestart`. Both services start automatically with Windows. On a new server, `/quiet` and `/passive` skip the interactive account and profile screens. Open the local server console from the tray or Start menu to finish setup before clients can connect. Portable servers also use console setup.
 
 ### Changing the server service account
 
@@ -244,7 +258,7 @@ Unattended upgrades and repairs keep the current account. A fresh unattended ins
 To enter local administrator credentials without upgrading, finish active transfers and run this from the folder containing Server Setup.
 
 ```powershell
-.\BijouShare.Server-3.0.0-win-x64-Setup.exe /serviceaccount
+.\BijouShare.Server-3.0.7-win-x64-Setup.exe /serviceaccount
 ```
 
 Approve elevation and enter the Windows username and password. Setup suggests the built-in Administrator when it is enabled, including when it has been renamed. You can enter another local administrator. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The web console has its own administrator login.
@@ -260,7 +274,7 @@ If a device can browse a share but cannot create a folder, check **Activity** in
 
 ## Build from source
 
-From the repository root on x64 Windows, run the following in 64-bit PowerShell 7.6 or later. The build needs the .NET 10 SDK, the Windows .NET Framework 4.x compiler, and Windows support for SHA3-256 and ML-DSA-65.
+From the repository root on x64 Windows, run the following in 64-bit PowerShell 7.6 or later. The build needs the .NET 10 SDK, the Windows .NET Framework 4.x compiler, Windows support for SHA3-256 and ML-DSA-65, and the [Android toolchain](docs/android.md#build). With a prebuilt APK, Android SDK Build Tools and Java are still needed for verification.
 
 ```powershell
 .\Installer\Build.ps1
@@ -271,5 +285,9 @@ The first build downloads the official Dokan x64 MSI, matching source archive an
 The client setup bundles the official signed Wintun 0.14.1 x64 DLL and its license. The build downloads the [official package](https://www.wintun.net/) on first use and verifies both archive and DLL SHA-256 values. To join a VPN, install the client and open the console from its tray icon. Only a worker started by the installed Windows service can request a Wintun adapter. A standalone build can run the VPN self-tests.
 
 The script restores its dependencies, including WiX 5.0.2 and its Util extension, so the first build needs access to NuGet. It publishes the client and server, builds both setup executables, and verifies the files inside each package. The installers and checksums are written to `artifacts\bijoushare\installers\`.
+
+**Build the Android update.** The server build uses the [Android build tools](docs/android.md#build) and packages an APK automatically. To supply an existing signed APK, pass `-AndroidApk <path>` to `Installer/Build.ps1`. The build checks the APK signature, version, ABI support, release verification key and changelog. Set `BIJOUSHARE_ANDROID_SIGNER_SHA256` to the expected signing certificate digest in hexadecimal to enforce a specific Android signer during packaging.
+
+**Write both changelogs.** When bumping the version, increment `ApplicationVersion` in the Android project and prepend entries to [Installer/ClientChangelog.json](Installer/ClientChangelog.json) and [BijouShare.Android/AndroidChangelog.json](BijouShare.Android/AndroidChangelog.json). Describe what changed for users and any action they need to take. Keep previous releases in descending version order so clients can show changes across skipped updates.
 
 **Keep the release signing profile.** On first build the script creates an ML-DSA-65 signing key protected with Windows DPAPI for the current account in `%LOCALAPPDATA%\BijouShare\ReleaseSigning\client-v1.dpapi`. Protect and back up the Windows profile including its DPAPI keys. Use the same build account and key for future releases and check the printed public-key fingerprint. A missing key creates a new publisher. Existing installations will reject those updates until manually reinstalled from a trusted package. Never distribute the private key. Only the public key goes into the packages. This signature is separate from Windows Authenticode.

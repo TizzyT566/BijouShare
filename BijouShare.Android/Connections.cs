@@ -40,20 +40,38 @@ public sealed partial class MainActivity
         row.SetPadding(Dp(12), 0, 0, 0);
         row.SetMinimumHeight(Dp(48));
         var text = Expand(row);
-        Label(text, label, 11);
+        var caption = Label(text, label, 11);
         var value = Label(text, "", 13, true);
         value.Typeface = Typeface.Monospace;
-        var copy = IconAction(row, Icons.bs_copy, "Copy " + label, () => Copy(label, current()));
+        var copy = IconAction(row, Icons.bs_copy, "Copy " + label, () => Copy(label, value.Text!));
         void Update()
         {
             var status = current();
             if (value.Text == status) return;
             value.Text = status;
-            copy.Visibility = System.Net.IPAddress.TryParse(status, out _) ||
-                status.StartsWith("127.0.0.1:", StringComparison.Ordinal) ? ViewStates.Visible : ViewStates.Gone;
+            bool address = System.Net.IPAddress.TryParse(status, out _) ||
+                status.StartsWith("127.0.0.1:", StringComparison.Ordinal);
+            copy.Visibility = address ? ViewStates.Visible : ViewStates.Gone;
+            caption.Text = address ? label : "Status";
         }
         onTick += Update;
         Update();
+    }
+
+    private void EmptyCatalog(Profile data, int icon, string title, string detail)
+    {
+        if (data.Servers.Length == 0)
+        {
+            Empty(icon, title, "Connect a server in Drives to see what’s available.");
+            return;
+        }
+        if (network?.Available == false)
+            Empty(icon, "Offline", "BijouShare will check again when your network returns.");
+        else if (checking && data.Servers.Any(s => !Phone.Client.Catalogs.ContainsKey(s.Id)))
+            Empty(icon, "Checking servers…", "Waiting for a response.");
+        else if (data.Servers.All(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id)?.Failure != null))
+            Empty(icon, "No servers online", "Check the connection details in Drives.");
+        else Empty(icon, title, detail);
     }
 
     private void ListServices(Profile data)
@@ -67,7 +85,7 @@ public sealed partial class MainActivity
             foreach (var setting in data.Listeners.Where(n => n.Site == site.Id))
             {
                 var (row, _) = Entry(group ??= Card(vertical: 6), Icons.bs_network, setting.Name,
-                    $"{site.Name}  ·  {Protocols(setting.Protocol)}");
+                    $"{data.ServerLabel(site)}  ·  {Protocols(setting.Protocol)}");
                 ActionButton(row, "Disable", () =>
                 {
                     Phone.Client.Change(p => p with { Listeners = p.Listeners.Except([setting]).ToArray() });
@@ -80,7 +98,7 @@ public sealed partial class MainActivity
             {
                 if (data.Listeners.Any(s => s.Site == site.Id && s.Id == service.Id)) continue;
                 var (row, detail) = Entry(group ??= Card(vertical: 6), Icons.services, service.Name,
-                    $"{site.Name}  ·  {Protocols(service.Protocol)}");
+                    $"{data.ServerLabel(site)}  ·  {Protocols(service.Protocol)}");
                 Label(detail, service.Access == NetworkServiceAccess.Both ? "Send and receive" : service.Access + " only", 12);
                 ActionButton(row, "Enable", () => Ask("Local port for " + service.Name, service.Port.ToString(), "1024 – 65535", text =>
                 {
@@ -96,18 +114,18 @@ public sealed partial class MainActivity
                 }, true, "Other apps on this device can use this port with your access. Enable only if you trust them. It stays enabled until you disable it.", "Enable"), true);
             }
         }
-        if (group == null) Empty(Icons.services, "No network services", "Services shared with this device will appear here.");
+        if (group == null) EmptyCatalog(data, Icons.services, "No network services", "No connected server shares a service with this device.");
         var heading = Heading("Printers", 21, 17);
         ActionButton(heading, "Print settings", PrintSettings, icon: Icons.bs_external);
         LinearLayout? printers = null;
         foreach (var site in data.Servers)
         foreach (var printer in Phone.Client.Catalogs.GetValueOrDefault(site.Id)?.Printers ?? [])
         {
-            var (_, detail) = Entry(printers ??= Card(4, 5), Icons.bs_printer, printer.Name, site.Name ?? site.Location);
+            var (_, detail) = Entry(printers ??= Card(4, 5), Icons.bs_printer, printer.Name, data.ServerLabel(site));
             Label(detail, string.Join(", ", printer.Resolutions!.Select(r => $"{r.X}×{r.Y}")) + " dpi", 12);
         }
-        if (printers == null) Empty(Icons.bs_printer, "No shared printers", "Printers available to this device will appear here.");
-        else Hint("Enable BijouShare in Android print settings to use these printers from other apps.");
+        if (printers == null) Empty(Icons.bs_printer, "No shared printers", "Printers from connected servers appear here.");
+        else Hint("If a printer is missing from the print dialog, enable BijouShare in Print settings.");
     }
 
     private void PrintSettings() => StartActivity(new Intent(Settings.ActionPrintSettings));
@@ -118,13 +136,13 @@ public sealed partial class MainActivity
     private void Networks(Profile data)
     {
         Heading("Private networks");
-        Label(content, "Join a VPN to access devices on its subnet.");
+        Label(content, "Other members can see your device name, fingerprint and VPN address.");
         LinearLayout? group = null;
         foreach (var site in data.Servers)
         {
             foreach (var choice in data.Networks.Where(n => n.Site == site.Id))
             {
-                var (row, detail) = Entry(group ??= Card(vertical: 7), Icons.vpn, choice.Name, site.Name ?? site.Location);
+                var (row, detail) = Entry(group ??= Card(vertical: 7), Icons.vpn, choice.Name, data.ServerLabel(site));
                 Label(detail, choice.Subnet, 13);
                 ActionButton(row, "Leave", () =>
                 {
@@ -139,12 +157,12 @@ public sealed partial class MainActivity
             foreach (var vpn in Phone.Client.Catalogs.GetValueOrDefault(site.Id)?.Networks ?? [])
             {
                 if (data.Networks.Any(v => v.Site == site.Id && v.Id == vpn.Id)) continue;
-                var (row, detail) = Entry(group ??= Card(vertical: 7), Icons.vpn, vpn.Name, site.Name ?? site.Location);
+                var (row, detail) = Entry(group ??= Card(vertical: 7), Icons.vpn, vpn.Name, data.ServerLabel(site));
                 Label(detail, vpn.Subnet, 13);
                 ActionButton(row, "Join", () => RequestVpn(new(site.Id, vpn.Id, vpn.Name, vpn.Subnet)), true);
             }
         }
-        if (group == null) Empty(Icons.vpn, "No private networks", "Your server administrator can share a VPN with this device.");
+        if (group == null) EmptyCatalog(data, Icons.vpn, "No private networks", "No connected server shares a VPN with this device.");
         else Hint("Joined subnets share one Android VPN connection. Other traffic keeps its normal route.");
     }
 
@@ -159,10 +177,11 @@ public sealed partial class MainActivity
     {
         if (VpnService.Prepare(this) != null) throw new UnauthorizedAccessException("Android needs permission to connect.");
         var data = Phone.Client.Current;
-        if (!data.Networks.Contains(setting))
+        _ = Phone.Client.Find(setting.Site);
+        if (!data.Networks.Any(n => n.Site == setting.Site && n.Id == setting.Id))
         {
             TunnelService.CheckNetwork(this, setting, data.Networks);
-            Phone.Client.Change(p => p with { Networks = [..p.Networks, setting] });
+            Phone.Client.Change(p => p with { Networks = [..p.Networks, setting.WithHandoverId()] });
         }
         Services.Apply(this);
         Notifications();
@@ -197,10 +216,16 @@ public sealed partial class MainActivity
             if (!busy) Reload();
         }));
         Divider(card, 8);
+        Fingerprint(card, "Device fingerprint", data.Fingerprint);
+        UpdateSettings(data);
+    }
+
+    private void Fingerprint(LinearLayout card, string title, string value)
+    {
         var heading = Stack(card, true);
-        Label(heading, "Device fingerprint", 15, true, true);
-        IconAction(heading, Icons.bs_copy, "Copy fingerprint", () => Copy("Device fingerprint", data.Fingerprint));
-        var id = Label(card, data.Fingerprint, 13, true);
+        Label(heading, title, 15, true, true);
+        IconAction(heading, Icons.bs_copy, "Copy fingerprint", () => Copy(title, value));
+        var id = Label(card, value, 13, true);
         id.Typeface = Typeface.Monospace;
         id.Background = Tile(Dark, 10);
         id.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));

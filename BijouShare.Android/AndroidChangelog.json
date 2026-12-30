@@ -1,0 +1,15 @@
+[
+  {
+    "version": "3.0.7",
+    "changes": [
+      "BijouShare can now download signed Android updates from your connected servers. Review what changed before confirming installation in Android.",
+      "Turn automatic downloads on or off in Device. Interrupted downloads can resume the next time you connect."
+    ]
+  },
+  {
+    "version": "3.0.6",
+    "changes": [
+      "Improved file access and printing, and made VPNs reconnect more reliably after sleep or a network change."
+    ]
+  }
+]

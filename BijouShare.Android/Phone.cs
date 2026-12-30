@@ -23,6 +23,29 @@ internal static class Phone
     public static DirectoryClient Client => Instance.Value;
     public static RemoteFiles Files => new(Client);
 
+    private static readonly Lazy<AndroidUpdates?> Updater = new(() =>
+    {
+        var context = Application.Context;
+        using var info = context.PackageManager!.GetPackageInfo(context.PackageName!, 0)!;
+        try
+        {
+            using var asset = context.Assets!.Open("ClientUpdate.pub");
+            byte[] key = new byte[AndroidRelease.PublicKeySize];
+            asset.ReadExactly(key);
+            if (asset.ReadByte() != -1 || !Version.TryParse(info.VersionName, out var version)) return null;
+            return new(Path.Combine(context.NoBackupFilesDir!.AbsolutePath, "updates"), key,
+                version, info.LongVersionCode, (path, name, code) => AndroidInstaller.ValidateArchive(context, path, name, code));
+        }
+        catch (Exception) { return null; } // Standalone developer builds may have no publisher key.
+    });
+    public static AndroidUpdates? Updates => Updater.Value;
+
+    public static void CheckUpdates(AndroidOffer? requested = null)
+    {
+        if (Updates is not { } updates || !Client.Configured) return;
+        _ = Task.Run(() => updates.CheckAsync(Client.UpdateSources(), () => Client.Current.AutoDownloadUpdates, requested));
+    }
+
     public static void NotifyFiles()
     {
         var resolver = Application.Context.ContentResolver!;

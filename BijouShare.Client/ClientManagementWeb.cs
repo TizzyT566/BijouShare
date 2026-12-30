@@ -100,11 +100,13 @@ public static class ClientManagementWeb
             return Results.Ok(management.Snapshot());
         });
         app.MapGet("/api/updates", (ClientUpdates updates) => Results.Ok(updates.Snapshot()));
-        app.MapPost("/api/updates/{action}", async (string action, ClientUpdates updates, CancellationToken token) =>
+        app.MapPost("/api/updates/{action}", async (string action, string? version, ClientUpdates updates, CancellationToken token) =>
         {
             try
             {
-                if (await UpdatePolicy.RequestAsync(action, token)) return Results.Ok(updates.Snapshot());
+                if (await UpdatePolicy.RequestAsync(action, version, token)) return Results.Ok(updates.Snapshot());
+                if (action == "install" && !UpdatePolicy.ValidAction(action, version, UpdatePolicy.Pending))
+                    return Results.Conflict(new { error = "The update changed. Review the latest version before installing." });
             }
             catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
             { /* Elevation can be declined. Leave the machine policy unchanged. */ }
@@ -230,6 +232,12 @@ public static class ClientManagementWeb
                 return Results.BadRequest(new { error = "Cannot save this network service setting in your Windows profile." });
             }
         });
+        app.MapPut("/api/performance", (ClientPerformance options, ClientSettings settings, ClientManagement management) =>
+            Change(() =>
+            {
+                settings.ConfigurePerformance(options);
+                return Task.CompletedTask;
+            }, management));
         app.MapPut("/api/device", (DeviceUpdate update, ClientManagement management, CancellationToken token) =>
             Change(() => management.UpdateDeviceAsync(update.DeviceName, token), management));
         app.MapPost("/api/drives", (DriveRequest request, ClientManagement management, CancellationToken token) =>

@@ -21,6 +21,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
         internal readonly Guid Share = share;
         internal readonly NetworkServiceProtocol Protocol = protocol;
         internal readonly NetworkServiceAccess Access = target.Permissions;
+        internal readonly bool Compression = target.Compression;
         internal readonly Socket Socket = socket;
         internal readonly RelayChannel Channel = channel;
         internal readonly Action CheckPolicy = check;
@@ -105,7 +106,9 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
                     await ServeLeaseAsync(lease, transport, request, token);
                     return;
                 }
-                await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, NetworkAccess = target.Permissions }, token);
+                transport.CompressRelay = request.AcceptCompression && target.Compression;
+                await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, NetworkAccess = target.Permissions,
+                    Compression = transport.CompressRelay }, token);
                 var totals = new RelayTotals();
                 var result = "Interrupted";
                 try
@@ -172,8 +175,10 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
             }
             try
             {
+                transport.CompressRelay = request.AcceptCompression && lease.Compression;
                 await transport.SendAsync(new RpcResponse
                 {
+                    Compression = transport.CompressRelay,
                     RequestId = request.RequestId, NetworkAccess = lease.Access, RelayVersion = RelayChannel.Version,
                     RelayTicket = lease.Ticket, RelayReceived = channel.Received
                 }, token);

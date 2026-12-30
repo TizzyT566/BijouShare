@@ -1,5 +1,5 @@
 const printerView = (() => {
-  let visible = false, timer, generation = 0, busy = false, polling = false, signature;
+  let visible = false, timer, generation = 0, busy = false, polling = false, signature, pollError = false;
   const drafts = new Map();
   const openSelect = CSS.supports('selector(select:open)') ? 'select:open' : 'select:focus';
   const get = id => document.getElementById(id);
@@ -65,6 +65,7 @@ const printerView = (() => {
         busy = true;
         generation++;
         get('printer-list').inert = true;
+        pollError = false;
         get('printer-error').textContent = '';
         const update = {serverId:printer.serverId, shareId:printer.shareId, action};
         if (action === 'resolution' || (action === 'add' && !printer.added)) update.resolution = choice();
@@ -97,9 +98,15 @@ const printerView = (() => {
     const sequence = generation;
     try {
       const snapshot = await api('/printers');
-      if (visible && sequence === generation && !get('printer-list').querySelector(openSelect)) render(snapshot);
+      if (!visible || sequence !== generation) return;
+      if (pollError) get('printer-error').textContent = '';
+      pollError = false;
+      if (!get('printer-list').querySelector(openSelect)) render(snapshot);
     } catch (error) {
-      if (visible && sequence === generation) get('printer-error').textContent = error.message;
+      if (visible && sequence === generation && (pollError || !get('printer-error').textContent)) {
+        pollError = true;
+        get('printer-error').textContent = error.message;
+      }
     } finally { polling = false; }
   }
   document.addEventListener('visibilitychange', refresh);

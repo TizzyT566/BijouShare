@@ -124,10 +124,14 @@ public static class AuthenticatedClient
                 throw new CryptographicException("Invalid device name in session confirmation.");
             transport.RemoteDeviceName = name;
             transport.SupportsSessionResume = binaryPayloads && ready.SupportsSessionResume;
+            transport.SupportsCompression = binaryPayloads && ready.SupportsCompression;
+            transport.SupportsReadOptions = binaryPayloads && ready.SupportsReadOptions;
+            transport.SupportsExtendedReadHash = transport.SupportsReadOptions && ready.SupportsExtendedReadHash;
             transport.SupportsNetworkServices = binaryPayloads && ready.SupportsNetworkServices;
             transport.SupportsRelayResume = transport.SupportsNetworkServices && ready.SupportsRelayResume;
             transport.SupportsVpnDatagrams = binaryPayloads && ready.SupportsVpnDatagrams;
             transport.ClientUpdateVersion = ready.ClientUpdateVersion;
+            transport.AndroidUpdateBuild = binaryPayloads ? ready.AndroidUpdateBuild : null;
             transport.RemoteUserName = ready.UserName ?? name;
             transport.RemoteIdentityPublicKey = server.GlobalIdentityPublicKey;
             transport.RemoteServerId = expectedServerId;

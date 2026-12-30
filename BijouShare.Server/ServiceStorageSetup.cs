@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.IO.MemoryMappedFiles;
+using BijouShare.Shared;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -15,7 +17,7 @@ internal static class ServiceStorageSetup
         | 0x10000000 | 0x40000000; // GENERIC_ALL and GENERIC_WRITE
 
     // Deferred MSI action running as SYSTEM. This entry point accepts no caller-selected path.
-    internal static void Prepare()
+    internal static void Prepare(Guid setupId = default)
     {
         using var identity = WindowsIdentity.GetCurrent();
         if (!identity.IsSystem)
@@ -45,6 +47,8 @@ internal static class ServiceStorageSetup
                 if (!SetKernelObjectSecurity(handle, 0x80000004, descriptor.GetSecurityDescriptorBinaryForm()))
                     throw WindowsError("Could not secure the server data directory");
             }
+            if (setupId != Guid.Empty)
+                InitializeServer(directory.FullName, setupId);
         }
         finally
         {
@@ -145,11 +149,37 @@ internal static class ServiceStorageSetup
         return result;
     }
 
-    private static RawSecurityDescriptor ReadSecurity(SafeFileHandle directory)
+    private static void InitializeServer(string directory, Guid setupId)
     {
-        var error = GetSecurityInfo(directory, 1, 5, out _, out _, out _, out _, out var security);
+        using var lease = StorageLease.Acquire(directory, includeLocalService: true);
+        // A retained or concurrently created profile always wins. Never replace
+        // credentials, enrollment, permissions or keys with installer values.
+        if (File.Exists(Path.Combine(directory, "state.json"))) return;
+        using var map = MemoryMappedFile.OpenExisting(ServerSetupData.MapName(setupId),
+            MemoryMappedFileRights.ReadWrite | MemoryMappedFileRights.ReadPermissions);
+        if (!IsSetupSectionTrusted(ReadSecurity(map.SafeMemoryMappedFileHandle, 6)))
+            throw new UnauthorizedAccessException("Cannot verify the installer setup data.");
+        using var data = map.CreateViewStream(0, ServerSetupData.Capacity);
+        var store = new StateStore(new ServerOptions { DataDirectory = directory });
+        store.CompleteInstallerSetup(data);
+    }
+
+    internal static bool IsSetupSectionTrusted(RawSecurityDescriptor descriptor)
+    {
+        static bool Trusted(SecurityIdentifier? sid) => sid != null &&
+            (sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid));
+        if (!Trusted(descriptor.Owner) || descriptor.DiscretionaryAcl is not { Count: > 0 } acl) return false;
+        foreach (GenericAce ace in acl)
+            if (ace is not CommonAce { AceType: AceType.AccessAllowed } allow || !Trusted(allow.SecurityIdentifier))
+                return false;
+        return true;
+    }
+
+    private static RawSecurityDescriptor ReadSecurity(SafeHandle handle, int type = 1)
+    {
+        var error = GetSecurityInfo(handle, type, 5, out _, out _, out _, out _, out var security);
         if (error != 0)
-            throw new IOException("Could not inspect the server data directory permissions.", new Win32Exception((int)error));
+            throw new IOException("Could not inspect server setup permissions.", new Win32Exception((int)error));
         try
         {
             var bytes = new byte[GetSecurityDescriptorLength(security)];
@@ -169,7 +199,7 @@ internal static class ServiceStorageSetup
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTagInfo info, uint size);
     [DllImport("advapi32.dll")]
-    private static extern uint GetSecurityInfo(SafeFileHandle file, int type, uint flags, out IntPtr owner, out IntPtr group,
+    private static extern uint GetSecurityInfo(SafeHandle file, int type, uint flags, out IntPtr owner, out IntPtr group,
         out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
     [DllImport("advapi32.dll")]
     private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);

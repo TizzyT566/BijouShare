@@ -22,6 +22,7 @@ internal static class MultiServerSelfTests
         await OfflineRecovery(check);
         await WakeRecoveryWindow(check);
         await DeferredCloses(check);
+        await ReconnectDuringClose(check);
         await ResumeDuringHandshake(check);
     }
 
@@ -695,6 +696,38 @@ internal static class MultiServerSelfTests
         peer.Failure = null;
         await router.RefreshAsync(CancellationToken.None);
         check(peer.Calls.All(call => call.Request.Operation != "Close"), "Revocation retires pending releases before re-enrollment");
+    }
+
+    private static async Task ReconnectDuringClose(Action<bool, string> check)
+    {
+        var peer = new FakeConnection(36);
+        var identity = new string('a', 64);
+        using var router = new MultiServerConnection(new[]
+        {
+            ("archive", (IRemoteConnection)peer, (Func<string?>)(() => "Archive"), (Func<string?>)(() => identity))
+        }, () => 100);
+        await router.RefreshAsync(CancellationToken.None);
+        var open = new RpcRequest { Operation = "Open", Path = "/Archive/Team/file", Access = AccessMask.WriteData };
+        foreach (var error in new[] { "ServerBusy", "GenerationChanged", "RelayUnavailable" })
+        {
+            var file = router.Call(open);
+            peer.Failure = error;
+            Expect(error, () => router.Call(new()
+            {
+                Operation = "Close", Path = open.Path, Handle = file.Response.Handle
+            }, file.Generation), check, $"A final close reports {error} during reconnect");
+            check(router.Statuses.Single().Error == error && router.HasRecoveringFolders,
+                $"{error} keeps the authenticated folder available for bounded recovery");
+
+            peer.Failure = null;
+            peer.Calls.Clear();
+            await router.RefreshAsync(CancellationToken.None, retryOnly: true);
+            check(router.Statuses.Single().Connected && !router.HasRecoveringFolders &&
+                peer.Calls.Where(call => call.Request.Operation == "Close").ToArray() is [var release] &&
+                release.Request.Handle == peer.RemoteHandle && release.ExpectedGeneration == file.Generation &&
+                !release.Request.DeleteOnClose && peer.Calls.All(call => call.Request.Operation is "Ping" or "Close" or "Space"),
+                $"A fast retry after {error} releases the writer on its original lease without replaying a mutation");
+        }
     }
 
     private static void Expect(string code, Action action, Action<bool, string> check, string label)

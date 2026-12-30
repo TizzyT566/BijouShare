@@ -8,13 +8,13 @@ namespace BijouShare.Server;
 // file I/O can proceed. One break permanently returns this open to ordinary reads.
 internal sealed class ArchiveReadGuard : IDisposable
 {
-    private const uint RequestLevelOne = 0x90000, AcknowledgeBreak = 0x90050;
+    private const uint RequestLevelOne = 0x90000, RequestLevelTwo = 0x90004, AcknowledgeBreak = 0x90050;
     private readonly SafeFileHandle file;
     private readonly ManualResetEvent completed = new(false);
     private readonly nint overlapped;
     private RegisteredWaitHandle? callback;
     private readonly object gate = new();
-    private bool pending, disposed;
+    private bool pending, disposed, levelOne;
     private long deadline;
 
     private ArchiveReadGuard(SafeFileHandle file)
@@ -26,16 +26,25 @@ internal sealed class ArchiveReadGuard : IDisposable
         Marshal.StructureToPtr(state, overlapped, false);
     }
 
-    internal static ArchiveReadGuard? TryAcquire(SafeFileHandle file)
+    // Level 2 allows other readers but gives no grace period on a break.
+    // Only server RAM entries may use this weaker guard, checked on every hit.
+    internal bool IsCurrent
+    {
+        get { lock (gate) return !disposed && pending && !completed.WaitOne(0); }
+    }
+
+    internal static ArchiveReadGuard? TryAcquire(SafeFileHandle file, bool shared = false)
     {
         var guard = new ArchiveReadGuard(file);
         try
         {
-            if (!guard.Submit(RequestLevelOne) && Marshal.GetLastPInvokeError() == 997) // ERROR_IO_PENDING grants the oplock
+            if (!guard.Submit(shared ? RequestLevelTwo : RequestLevelOne) && Marshal.GetLastPInvokeError() == 997) // ERROR_IO_PENDING grants the oplock
             {
                 guard.pending = true;
-                guard.callback = ThreadPool.RegisterWaitForSingleObject(guard.completed, (_, _) => guard.OnBreak(),
-                    null, Timeout.Infinite, true);
+                guard.levelOne = !shared;
+                if (!shared)
+                    guard.callback = ThreadPool.RegisterWaitForSingleObject(guard.completed, (_, _) => guard.OnBreak(),
+                        null, Timeout.Infinite, true);
                 return guard;
             }
             guard.Dispose();
@@ -77,16 +86,19 @@ internal sealed class ArchiveReadGuard : IDisposable
             pending = false;
             if (!GetOverlappedResult(file, overlapped, out _, false)) return;
             WaitUntil(deadline);
-            completed.Reset();
-            if (!Submit(AcknowledgeBreak))
-            {
-                if (Marshal.GetLastPInvokeError() == 997)
-                {
-                    CancelIoEx(file, overlapped);
-                    GetOverlappedResult(file, overlapped, out _, true);
-                }
-                else file.Dispose(); // Closing the backing handle also acknowledges a break.
-            }
+            Acknowledge();
+        }
+    }
+
+    private void Acknowledge()
+    {
+        // The FileStream owns this handle. Closing it here would strand late
+        // paging reads even though Windows still has the image mapped.
+        completed.Reset();
+        if (!Submit(AcknowledgeBreak) && Marshal.GetLastPInvokeError() == 997)
+        {
+            CancelIoEx(file, overlapped);
+            GetOverlappedResult(file, overlapped, out _, true);
         }
     }
 
@@ -101,7 +113,10 @@ internal sealed class ArchiveReadGuard : IDisposable
             {
                 WaitUntil(deadline);
                 CancelIoEx(file, overlapped);
-                GetOverlappedResult(file, overlapped, out _, true);
+                // A break can win the race with cancellation but lose the race
+                // for gate. In that case the callback won't acknowledge it.
+                if (GetOverlappedResult(file, overlapped, out _, true) && levelOne)
+                    Acknowledge();
                 pending = false;
             }
             Marshal.FreeHGlobal(overlapped);

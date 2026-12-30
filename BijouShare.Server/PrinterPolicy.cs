@@ -2,7 +2,7 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-public sealed record PrinterShare(Guid Id, string Name, string QueueName, bool Enabled);
+public sealed record PrinterShare(Guid Id, string Name, string QueueName, bool Enabled, bool Compression = false);
 
 public sealed partial class StateStore
 {

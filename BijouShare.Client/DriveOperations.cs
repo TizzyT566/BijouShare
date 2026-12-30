@@ -11,7 +11,8 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
     string initialVolumeName = ClientSettings.DefaultDriveName, TransferMeter? transfers = null) : IDokanOperations
 {
     private int labelRootOpen;
-    // A fixed number of slots bounds memory even when many archives are open.
+    internal Func<bool> PrefetchEnabled { get; init; } = static () => false;
+    // A fixed number of slots bounds memory even when many files are open.
     private sealed record ReadWindow(Context Owner, long Offset, byte[] Data, long Expires);
     private readonly ReadWindow?[] readWindows = new ReadWindow?[16];
     private ref ReadWindow? WindowFor(Context c) => ref readWindows[(uint)c.Handle.GetHashCode() % (uint)readWindows.Length];
@@ -33,7 +34,11 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
         public int Cleaned;
         public int Closed;
         public bool ArchiveReadAhead;
+        public bool DirectReads;
+        public bool Compression;
+        public int Confidence;
         public long PreviousReadEnd = -1;
+        public long PreviousReadAt;
         public long RetryReadAheadAt;
     }
     private static FileInformation Info(RemoteEntry entry) => new()
@@ -64,9 +69,11 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
         {
             "AccessDenied" => NtStatus.AccessDenied,
             "NotFound" => NtStatus.ObjectNameNotFound,
+            "PathNotFound" => NtStatus.ObjectPathNotFound,
             "Exists" => NtStatus.ObjectNameCollision,
             "SharingViolation" => NtStatus.SharingViolation,
             "LockViolation" => NtStatus.FileLockConflict,
+            "RangeNotLocked" => NtStatus.RangeNotLocked,
             "NotEmpty" => NtStatus.DirectoryNotEmpty,
             "NotADirectory" => NtStatus.NotADirectory,
             "IsDirectory" => unchecked((NtStatus)0xC00000BA),
@@ -113,14 +120,25 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             if (requestor?.User is not { } sid || !UserDriveSecurity.Owner.Equals(sid) ||
                 (LogonAccess is { } scope && !scope.Allows(requestor)))
                 return OpenDenied(access);
-            bool archiveRead = mode == FileMode.Open && !info.IsDirectory && AccessMask.Reads((uint)access) &&
-                !AccessMask.Writes((uint)access) && fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+            // ReplaceFileW asks for ACL/owner access on its exclusive temporary
+            // file even on a volume without persistent ACLs. Request only the
+            // ordinary file rights. SetFileSecurity still rejects every change.
+            const uint replaceAccess = AccessMask.GenericRead | AccessMask.GenericWrite | AccessMask.Delete;
+            uint requested = (uint)access;
+            if (mode == FileMode.Open && share == FileShare.None && !info.IsDirectory &&
+                (requested == (replaceAccess | AccessMask.WriteDac | AccessMask.WriteOwner) ||
+                 requested == (replaceAccess | AccessMask.WriteDac)))
+                requested = replaceAccess;
+            bool directReads = info.NoCache || AccessMask.IsImageRead((uint)access, fileName);
+            bool archiveRead = !directReads && (options & FileOptions.RandomAccess) == 0 &&
+                PrefetchEnabled() && mode == FileMode.Open && !info.IsDirectory &&
+                AccessMask.Reads((uint)access) && !AccessMask.Writes((uint)access);
             var reply = Send(new()
             {
                 Operation = "Open",
                 ArchiveReadAhead = archiveRead,
                 Path = fileName,
-                Access = (uint)access,
+                Access = requested,
                 Share = share,
                 Mode = mode,
                 Attributes = attributes,
@@ -130,7 +148,8 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             }, useHandle: false);
             info.IsDirectory = (reply.Response.Entry ?? throw new InvalidDataException("Missing open-file metadata.")).IsDirectory;
             info.Context = new Context(reply.Response.Handle, reply.Generation)
-                { ArchiveReadAhead = archiveRead && reply.Response.ArchiveReadAhead };
+                { ArchiveReadAhead = archiveRead && reply.Response.ArchiveReadAhead,
+                  DirectReads = directReads, Compression = reply.Response.Compression };
             // Only the worker's synchronous, specially flagged volume-label open can bind its handle to this instance.
             if (Volatile.Read(ref labelRootOpen) == 1 && fileName == @"\" && info.IsDirectory &&
                 info.ProcessId == Environment.ProcessId && mode == FileMode.Open && (options & FileOptions.RandomAccess) != 0 &&
@@ -209,10 +228,23 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 var size = Math.Min(connection.MaxTransferSizeFor(fileName), buffer.Length - count);
                 var position = offset + count;
                 var context = info.Context as Context;
-                bool ahead = context is { ArchiveReadAhead: true, Cleaned: 0, Closed: 0 } &&
-                    !info.PagingIo && !info.NoCache && size < Wire.ArchiveReadSize;
+                bool direct = info.PagingIo || info.NoCache || context is not { DirectReads: false, Cleaned: 0, Closed: 0 };
+                bool ahead = !direct && context!.ArchiveReadAhead && PrefetchEnabled() && size < Wire.ArchiveReadSize;
                 var previous = ahead ? Interlocked.Exchange(ref context!.PreviousReadEnd, position + size) : -1;
                 var start = Environment.TickCount64;
+                // Grow after useful adjacent reads. Seeking away drops the
+                // prediction immediately, but a seek inside a lease still hits.
+                int window = 0;
+                if (ahead)
+                {
+                    var lastRead = Interlocked.Exchange(ref context!.PreviousReadAt, start);
+                    bool near = previous >= 0 && position >= previous && position - previous <= Math.Min(size, 4096) &&
+                        start - lastRead is >= 0 and < Wire.ArchiveReadMilliseconds;
+                    int confidence = near ? Math.Min(4, Volatile.Read(ref context!.Confidence) + 1) : 0;
+                    Volatile.Write(ref context!.Confidence, confidence);
+                    if (confidence > 0) window = Math.Min(Wire.ArchiveReadSize,
+                        Math.Max(16384 << confidence, size * (confidence + 1)));
+                }
                 if (ahead && Volatile.Read(ref WindowFor(context!)) is { } cached && cached.Owner == context &&
                     position >= cached.Offset && position - cached.Offset <= cached.Data.Length - size &&
                     start < cached.Expires && connection.IsHandleCurrent(context!.Handle, context.Generation))
@@ -221,12 +253,15 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                     count += size;
                     continue;
                 }
-                ahead = previous >= 0 && position >= previous && position - previous <= Wire.ArchiveReadSize / 4 &&
-                    start >= Volatile.Read(ref context!.RetryReadAheadAt);
+                ahead = window > size && start >= Volatile.Read(ref context!.RetryReadAheadAt);
                 var response = Send(new()
                 {
                     Operation = "Read",
                     ArchiveReadAhead = ahead,
+                    PrefetchBytes = ahead ? window : 0,
+                    FileCompression = !direct && context!.Compression,
+                    BypassReadCache = direct,
+                    SkipDiskCache = context is not { Closed: 0 } || !info.PagingIo && context.Cleaned != 0,
                     ReadDestination = ahead ? default : buffer.AsMemory(count, size),
                     Path = fileName,
                     Offset = position,
@@ -236,19 +271,20 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 if (response.DirectReadCount >= 0)
                 {
                     count += response.DirectReadCount;
-                    transfers?.AddRead(response.DirectReadCount);
+                    if (!response.FromDiskCache) transfers?.AddRead(response.DirectReadCount);
                     if (response.DirectReadCount < size) break;
                     info.TryResetTimeout(60000);
                     continue;
                 }
                 var data = response.Data ?? throw new InvalidDataException("Missing read data.");
-                if (data.Length > (ahead && response.ArchiveReadAhead ? Wire.ArchiveReadSize : size))
+                if (data.Length > (ahead && response.ArchiveReadAhead ? window : size))
                     throw new InvalidDataException("Server returned more bytes than requested.");
                 var received = Environment.TickCount64;
                 if (ahead && (!response.ArchiveReadAhead || received - start >= Wire.ArchiveReadMilliseconds))
                 {
                     // Avoid repeatedly transferring speculative bytes on a slow link or a busy backing file.
                     Volatile.Write(ref context!.RetryReadAheadAt, received + 5_000);
+                    Volatile.Write(ref context.Confidence, 0);
                 }
                 else if (ahead && data.Length > size)
                 {
@@ -259,7 +295,7 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 int copied = Math.Min(size, data.Length);
                 data.AsSpan(0, copied).CopyTo(buffer.AsSpan(count));
                 count += copied;
-                transfers?.AddRead(data.Length);
+                if (!response.FromDiskCache) transfers?.AddRead(data.Length);
                 if (data.Length < size)
                     break;
                 info.TryResetTimeout(60000);
@@ -281,6 +317,7 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
                 var reply = Send(new()
                 {
                     Operation = "Write",
+                    FileCompression = info.Context is Context { Compression: true },
                     Path = fileName,
                     Offset = info.WriteToEndOfFile ? 0 : checked(offset + count),
                     Data = buffer,
@@ -374,9 +411,12 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
         bool Matches(string name) => searchPattern == "*" || FileSystemName.MatchesWin32Expression(searchPattern, name, true);
         static DateTime LocalTime(long ticks) => new DateTime(ticks, DateTimeKind.Utc).ToLocalTime();
     }
+    // Dokan calls both setters for FILE_BASIC_INFORMATION. Zero attributes and null times mean unchanged.
     public NtStatus SetFileAttributes(string fileName, FileAttributes attributes, IDokanFileInfo info) =>
+        attributes == 0 ? NtStatus.Success :
         Try(() => Send(new() { Operation = "Attributes", Path = fileName, Attributes = attributes }, info));
     public NtStatus SetFileTime(string fileName, DateTime? creationTime, DateTime? lastAccessTime, DateTime? lastWriteTime, IDokanFileInfo info) =>
+        creationTime is null && lastAccessTime is null && lastWriteTime is null ? NtStatus.Success :
         Try(() => Send(new()
         {
             Operation = "Times",
@@ -385,7 +425,9 @@ public sealed class DriveOperations(IRemoteConnection connection, ILogger<DriveO
             LastAccessTime = lastAccessTime?.ToUniversalTime(),
             LastWriteTime = lastWriteTime?.ToUniversalTime()
         }, info));
-    public NtStatus DeleteFile(string fileName, IDokanFileInfo info) => Try(() => Send(new() { Operation = "CanDelete", Path = fileName }, info));
+    // Clearing the disposition cancels a pending delete. Only Cleanup acts on the final disposition.
+    public NtStatus DeleteFile(string fileName, IDokanFileInfo info) =>
+        info.DeletePending ? Try(() => Send(new() { Operation = "CanDelete", Path = fileName }, info)) : NtStatus.Success;
     public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => DeleteFile(fileName, info);
     public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) =>
         Try(() => Send(new() { Operation = "Move", Path = oldName, Destination = newName, Replace = replace }, info));

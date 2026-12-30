@@ -65,7 +65,29 @@
 .bi-layers      { --bi-x:  40%; --bi-y: 100%; }
 .bi-printer     { --bi-x:  60%; --bi-y: 100%; }
 
+/* Keep the native checkbox semantics and keyboard interaction in both consoles. */
+.perf-option { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: 0; cursor: pointer; font-size: 14px; font-weight: 600; }
+.perf-option .hint { display: block; margin: 4px 0 0; font-size: 12px; line-height: 1.5; font-weight: 400; }
+.perf-option input[type="checkbox"] {
+  flex: none; appearance: none; width: 36px; height: 20px; min-height: 0; margin: 0; padding: 3px;
+  border: 1px solid #838386; border-radius: 20px; cursor: pointer; background: #262628;
+}
+.perf-option input[type="checkbox"]::before {
+  display: block; content: ""; width: 12px; height: 12px; border-radius: 50%;
+  background: #c5c5c8; transition: transform .13s ease;
+}
+.perf-option input[type="checkbox"]:checked { background: #eeeeef; border-color: #eeeeef; }
+.perf-option input[type="checkbox"]:checked::before { background: #19191a; transform: translateX(16px); }
+.perf-option input[type="checkbox"]:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+.cache-usage { display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: space-between; margin-top: 14px; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.cache-usage progress { width: 100%; height: 4px; appearance: none; border: none; border-radius: 3px; overflow: hidden; background: #414145; }
+.cache-usage progress::-webkit-progress-bar { background: #414145; }
+.cache-usage progress::-webkit-progress-value { background: #d1d1d5; }
+.cache-usage progress::-moz-progress-bar { background: #d1d1d5; }
+
 @media (forced-colors: active) {
+  .perf-option input[type="checkbox"] { appearance: auto; }
+  .perf-option input[type="checkbox"]::before { display: none; }
   .bi { forced-color-adjust: none; color: CanvasText; }
   .brand-mark { background-color: #161616; forced-color-adjust: none; }
 }

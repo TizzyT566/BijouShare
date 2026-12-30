@@ -60,10 +60,10 @@ public sealed partial class AuditLog : IDisposable
         LoadRecent();
         writerTask = Task.Run(DrainAsync);
     }
-    public AuditEvent[] Recent()
+    public AuditEvent[] Recent(int limit = 200)
     {
         var cutoff = Cutoff;
-        return recent.Reverse().Where(entry => entry.Time >= cutoff).Take(200).ToArray();
+        return recent.Reverse().Where(entry => entry.Time >= cutoff).Take(Math.Min(limit, 200)).ToArray();
     }
 
     public void WriteAdmin(string actor, string action, string target, string result = "OK", string? detail = null) =>

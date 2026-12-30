@@ -145,6 +145,15 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         try
         {
             active = await GetConnectionAsync(expectedGeneration, routeIdentity, timeout.Token);
+#if !BIJOU_MOBILE
+            var cache = request is { Operation: "Read", Count: > 0, SkipDiskCache: false, IfReadHash: null }
+                && (request.ArchiveReadAhead || request.ReadDestination.Length == request.Count)
+                && active.Session.SupportsReadOptions && (!request.ExtendedRead || active.Session.SupportsExtendedReadHash)
+                ? settings.Cache : null;
+            var range = new ClientBlockCache.Range(active.ServerId, request.Path, request.Offset, request.ReadLimit);
+            var candidate = cache?.Find(range);
+            if (candidate is { } known) request = request with { IfReadHash = known.Hash };
+#endif
             if (request.Operation == "ListNetworkServices" && !active.Session.SupportsNetworkServices)
                 throw new RemoteException("Unsupported");
             if (active.Unclaimed is { } opens && request.Operation is "Ping" or "Open")
@@ -177,7 +186,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     request.OutcomeId != 0 || request.Operation == "List" && request.Offset != 0;
                 if (sameLease && active.Ticket == Guid.Empty)
                     throw;
-                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices" or "GetClientUpdate" or "ReadClientUpdate"))
+                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices" or "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate"))
                     throw;
 
                 var requiredGeneration = sameLease ? active.Generation : (long?)null;
@@ -194,6 +203,43 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     ? await active.Session.CallAsync(request, timeout.Token)
                     : await RecoverOutcomeAsync(active, request, timeout.Token);
             }
+#if !BIJOU_MOBILE
+            if (response.ReadUnchanged && (cache == null || candidate is not { } validated ||
+                validated.Length != response.Length || active.ServerId != range.ServerId))
+                throw new InvalidDataException("Unexpected cache confirmation.");
+            if (cache != null)
+            {
+                // Disk I/O must not hold up a session renewal. Release this
+                // reservation before touching the disk or requesting a retry.
+                var readGeneration = active.Generation;
+                active.Leave();
+                active = null;
+                if (response.ReadUnchanged)
+                {
+                    var confirmed = candidate!.Value;
+                    // A confirmed window is a fresh grant on this handle. Keep
+                    // the same expiry, invalidation and copy rules as a download.
+                    if (response.ArchiveReadAhead)
+                    {
+                        var data = new byte[confirmed.Length];
+                        if (cache.TryCopy(range, confirmed, data))
+                            return new(response with { Data = data, FromDiskCache = true }, readGeneration);
+                    }
+                    else if (cache.TryCopy(range, confirmed, request.ReadDestination.Span))
+                        return new(response with { DirectReadCount = confirmed.Length, FromDiskCache = true }, readGeneration);
+
+                    // Contention, eviction or failed local I/O. Go through normal
+                    // transport recovery once, pinned to the same open and deadline.
+                    return await CallForIdentityAsync(request with { IfReadHash = null, SkipDiskCache = true },
+                        readGeneration, range.ServerId, timeout.Token);
+                }
+                if (response.DirectReadCount >= 0)
+                    cache.Remember(range, request.ReadDestination.Span[..response.DirectReadCount]);
+                else if (request.ArchiveReadAhead && response.Data != null)
+                    cache.Remember(response.ArchiveReadAhead ? range : range with { Count = request.Count }, response.Data);
+                return new(response, readGeneration);
+            }
+#endif
             abandon = false;
             return new(response, active.Generation);
         }
@@ -371,7 +417,11 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     settings.RememberServerIdentity(transport.RemoteServerId, transport.RemoteServerName,
                         transport.RemoteServerIdentityPublicKey, transport.RemoteServerMlKemPublicKey);
                     settings.ClearInviteCode(inviteCode);
+#if BIJOU_MOBILE
+                    settings.AndroidUpdateBuild = transport.AndroidUpdateBuild.GetValueOrDefault();
+#else
                     settings.ObserveRelease(transport.ClientUpdateVersion);
+#endif
                 }
                 catch { transport.Dispose(); throw; }
                 var session = new RpcClientSession(transport);

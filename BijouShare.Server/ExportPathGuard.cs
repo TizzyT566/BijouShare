@@ -16,17 +16,20 @@ internal sealed class ExportPathGuard : IDisposable
     private const FileShare Shared = FileShare.ReadWrite | FileShare.Delete;
     private readonly List<SafeFileHandle> pins = [];
     internal readonly record struct FileKey(uint Volume, uint High, uint Low);
-    internal FileKey? Key { get; private set; }
-    internal bool Exists => Key.HasValue;
-    internal bool Directory { get; private set; }
+    private NativeInfo? metadata;
+    internal NativeInfo Metadata => metadata ?? throw new FileNotFoundException();
+    internal FileKey? Key => metadata?.Key;
+    internal bool Exists => metadata.HasValue;
+    internal bool Directory => metadata is { IsDirectory: true };
     internal bool ParentExists { get; private set; }
     internal SafeFileHandle Leaf => Exists ? pins[^1] : throw new FileNotFoundException();
 
-    private ExportPathGuard() { }
+    private readonly string path;
+    private ExportPathGuard(string path) => this.path = path;
 
     internal static ExportPathGuard Acquire(string path, bool pinDirectory = false)
     {
-        var guard = new ExportPathGuard();
+        var guard = new ExportPathGuard(path);
         try
         {
             var root = Path.GetPathRoot(path);
@@ -51,14 +54,14 @@ internal sealed class ExportPathGuard : IDisposable
                 }
                 guard.pins.Add(handle);
                 var info = Inspect(handle, current);
-                bool directory = (info.Attributes & FileAttributes.Directory) != 0;
                 if (leaf)
                 {
-                    guard.Directory = directory;
-                    guard.Key = info.Key;
+                    guard.metadata = info;
                     return guard;
                 }
-                if (!directory) throw new UnauthorizedAccessException();
+                // A verified regular file cannot serve as a parent. Treat it like a
+                // missing directory. Inspect has already rejected links and aliases.
+                if (!info.IsDirectory) return guard;
                 int end = path.IndexOf('\\', current.Length + (current == root ? 0 : 1));
                 current = end < 0 ? path : path[..end];
             }
@@ -68,18 +71,18 @@ internal sealed class ExportPathGuard : IDisposable
 
     // Used while enumerating an already pinned directory. Fail closed on
     // inaccessible entries and on files with more than one filesystem name.
-    internal static bool VisibleChild(string path, bool directory)
+    internal static bool TryInspectChild(string path, bool directory, out NativeInfo metadata)
     {
         using var handle = Open(path, AccessMask.ReadAttributes, Shared);
-        return !handle.IsInvalid && (Inspect(handle, path).Attributes & FileAttributes.Directory) ==
-            (directory ? FileAttributes.Directory : 0);
+        metadata = handle.IsInvalid ? default : Inspect(handle, path);
+        return !handle.IsInvalid && metadata.IsDirectory == directory;
     }
 
-    internal static FileKey Verify(SafeFileHandle handle, string path, FileKey? expected = null)
+    internal static NativeInfo Verify(SafeFileHandle handle, string path, FileKey? expected = null)
     {
         var info = Inspect(handle, path);
         if (expected.HasValue && info.Key != expected) throw new UnauthorizedAccessException();
-        return info.Key;
+        return info;
     }
 
     internal static SafeFileHandle PinDirectory(string path, FileKey expected)
@@ -126,15 +129,22 @@ internal sealed class ExportPathGuard : IDisposable
             ThrowWindowsError();
     }
 
-    internal static void Rename(SafeFileHandle handle, string destination, bool replace)
+    internal void RenameToHere(SafeFileHandle handle, bool replace)
     {
         // FILE_RENAME_INFO with a null RootDirectory and an absolute destination.
-        var name = Encoding.Unicode.GetBytes(@"\\?\" + destination);
+        var name = Encoding.Unicode.GetBytes(@"\\?\" + path);
         int lengthOffset = 2 * IntPtr.Size;
         byte[] info = new byte[lengthOffset + 4 + name.Length + 2];
         info[0] = replace ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteInt32LittleEndian(info.AsSpan(lengthOffset), name.Length);
         name.CopyTo(info, lengthOffset + 4);
+        // NTFS refuses to replace an open destination, even our own inspection
+        // handle. Keep every ancestor pinned through the atomic rename.
+        if (replace)
+        {
+            if (Directory || !Exists) throw new UnauthorizedAccessException();
+            Leaf.Dispose();
+        }
         if (!SetFileInformationByHandle(handle, 3, info, info.Length)) ThrowWindowsError();
     }
 
@@ -176,12 +186,20 @@ internal sealed class ExportPathGuard : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeInfo
+    internal struct NativeInfo
     {
         internal FileAttributes Attributes;
         internal System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
         internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         internal readonly FileKey Key => new(Volume, IndexHigh, IndexLow);
+        internal readonly bool IsDirectory => (Attributes & FileAttributes.Directory) != 0;
+        internal readonly long Length => IsDirectory ? 0 : ((long)SizeHigh << 32) | SizeLow;
+        internal readonly DateTime CreationTimeUtc => Utc(Created);
+        internal readonly DateTime LastAccessTimeUtc => Utc(Accessed);
+        internal readonly DateTime LastWriteTimeUtc => Utc(Written);
+
+        private static DateTime Utc(System.Runtime.InteropServices.ComTypes.FILETIME time) =>
+            DateTime.FromFileTimeUtc(((long)time.dwHighDateTime << 32) | (uint)time.dwLowDateTime);
     }
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]

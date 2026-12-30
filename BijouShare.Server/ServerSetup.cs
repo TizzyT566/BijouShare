@@ -6,11 +6,27 @@ namespace BijouShare.Server;
 
 public sealed partial class StateStore
 {
-    public bool TryCompleteSetup(string? serverName, string? adminName, string? password, string? confirmPassword)
+    internal static string NormalizeLinkHost(string? host) => ServerSetupData.NormalizeLinkHost(host ?? "");
+
+    internal void CompleteInstallerSetup(Stream data)
+    {
+        if (IsInitialized) return;
+        using var reader = new BinaryReader(data, new System.Text.UTF8Encoding(false, true), leaveOpen: true);
+        var server = reader.ReadString();
+        var host = reader.ReadString();
+        var admin = reader.ReadString();
+        var password = reader.ReadString();
+        ServerSetupData.Clear(data);
+        TryCompleteSetup(server, admin, password, password, host);
+    }
+
+    public bool TryCompleteSetup(string? serverName, string? adminName, string? password, string? confirmPassword,
+        string? linkHost)
     {
         if (IsInitialized)
             return false;
         ValidateServerName(serverName);
+        var address = NormalizeLinkHost(linkHost);
         ValidateName(adminName);
         if (string.IsNullOrWhiteSpace(password) || password.Length is < 14 or > 1024)
             throw new ArgumentException("Use an administrator password of 14 to 1024 characters.");
@@ -28,6 +44,7 @@ public sealed partial class StateStore
                     throw new SetupAlreadyCompletedException();
                 s.Admin = new(adminName!, salt, hash);
                 s.ServerName = serverName!;
+                s.LinkHost = address;
                 return true;
             });
             committed = true;

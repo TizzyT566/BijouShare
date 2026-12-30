@@ -112,7 +112,8 @@ public sealed class DriveWorker(ClientSettings settings, DriveConnections connec
         var initialName = settings.GetDriveName(mountPoint);
         using var directory = CreatePrivateDirectory(mountPoint);
         var access = directory is null ? null : new MountLogonAccess();
-        var operations = new DriveOperations(connection, loggers.CreateLogger<DriveOperations>(), initialName, transfers) { LogonAccess = access };
+        var operations = new DriveOperations(connection, loggers.CreateLogger<DriveOperations>(), initialName, transfers)
+            { LogonAccess = access, PrefetchEnabled = () => settings.PrefetchEnabled };
         var mounted = await CreateMountAsync(dokan, mountPoint, directory, operations, initialName, stoppingToken);
         using var instance = mounted.Instance;
         using var label = mounted.Label;

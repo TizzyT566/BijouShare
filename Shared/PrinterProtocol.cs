@@ -87,7 +87,7 @@ internal static class PrinterProtocol
         var expected = new RpcRequest
         {
             Operation = Operation, RasterPrintVersion = Version, RequestId = 1,
-            Handle = request.Handle, Length = request.Length
+            Handle = request.Handle, Length = request.Length, AcceptCompression = request.AcceptCompression
         };
         if (request.Handle == Guid.Empty || metadata != expected || request.Data is null ||
             request.DataOffset < 0 || request.DataCount < HeaderSize || request.DataOffset > request.Data.Length - request.DataCount)

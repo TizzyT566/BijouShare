@@ -7,7 +7,7 @@
     <PlatformTarget>AnyCPU</PlatformTarget>
     <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <ApplicationId>com.tizzyt.bijoushare</ApplicationId>
-    <ApplicationVersion>30003</ApplicationVersion>
+    <ApplicationVersion>30012</ApplicationVersion>
     <ApplicationDisplayVersion>$(Version)</ApplicationDisplayVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <AndroidUseAapt2>true</AndroidUseAapt2>
@@ -21,6 +21,9 @@
     <AndroidLinkMode>None</AndroidLinkMode>
   </PropertyGroup>
   <ItemGroup>
+    <AndroidAsset Include="AndroidChangelog.json" LogicalName="AndroidChangelog.json" />
+    <AndroidAsset Include="$(AndroidUpdatePublicKey)" LogicalName="ClientUpdate.pub"
+                  Condition="'$(AndroidUpdatePublicKey)' != ''" />
     <Using Include="Microsoft.Extensions.Logging" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />

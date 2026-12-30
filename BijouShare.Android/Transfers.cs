@@ -15,10 +15,7 @@ public sealed partial class MainActivity
         var head = Stack(stats, true);
         Icon(head, Icons.bs_activity, 21, 8);
         Label(head, "File transfers", 18, true, true);
-        Label(head, "Last 60s", 12);
-        var axis = Stack(stats, true);
-        axis.SetPadding(0, Dp(10), 0, 0);
-        var peak = Label(axis, "", 11, flex: true);
+        var peak = Label(head, "", 12);
         peak.SetTextColor(Secondary);
         var chart = new Chart(this);
         stats.AddView(chart, Fill, Dp(104));
@@ -56,9 +53,13 @@ public sealed partial class MainActivity
             speeds[i] = Cell(metric, "", 1.15f, i == 2);
             totals[i] = Cell(metric, "", 1.35f, i == 2);
         }
+        TransferSnapshot? previous = null;
         void Update()
         {
-            var snapshot = Phone.Client.Meter.Snapshot();
+            var snapshot = Phone.Client.Meter.SnapshotAt(TransferMeter.CurrentSecond, compactIdle: true);
+            if (previous != null && previous.ReadBytes == snapshot.ReadBytes && previous.WriteBytes == snapshot.WriteBytes &&
+                previous.Samples.AsSpan().SequenceEqual(snapshot.Samples)) return;
+            previous = snapshot;
             var now = snapshot.Samples.LastOrDefault();
             long[] counts = [snapshot.ReadBytes, snapshot.WriteBytes, snapshot.ReadBytes + snapshot.WriteBytes];
             for (int i = 0; i < counts.Length; i++)
@@ -68,7 +69,7 @@ public sealed partial class MainActivity
                 totals[i].ContentDescription = $"{labels[i]} {counts[i]:N0} bytes";
             }
             var max = snapshot.Samples.Length == 0 ? 0 : snapshot.Samples.Max(s => Chart.At(s, 2));
-            peak.Text = "Peak   " + Bytes(max) + "/s";
+            peak.Text = max > 0 ? "Peak  " + Bytes(max) + "/s" : "Idle";
             chart.Plot(snapshot.Samples, max);
         }
         stats.Click += (_, _) =>
@@ -109,7 +110,13 @@ public sealed partial class MainActivity
             }
             for (int i = 0; i <= 12; i++)
                 canvas.DrawLine(right * i / 12, top, right * i / 12, bottom, paint);
-            if (samples.Length < 2) return;
+            if (samples.Length < 2)
+            {
+                paint.Color = Muted;
+                paint.StrokeWidth = dp;
+                canvas.DrawLine(0, bottom, right, bottom, paint);
+                return;
+            }
             float step = right / (samples.Length - 1);
             float Y(int j, int line) => bottom - (bottom - top) * (At(samples[j], line) / peak);
             for (int line = 2; line >= 0; line--)

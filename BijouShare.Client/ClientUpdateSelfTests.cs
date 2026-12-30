@@ -34,6 +34,25 @@ internal static class ClientUpdateSelfTests
         }
         Registry.CurrentUser.DeleteSubKey(testKey);
         var current = release.Version.ToString();
+        check(UpdatePolicy.ValidAction("install", current, release.Version) &&
+            !UpdatePolicy.ValidAction("install", null, release.Version) &&
+            !UpdatePolicy.ValidAction("install", "1.0.0", release.Version) &&
+            !UpdatePolicy.ValidAction("install", current, null) &&
+            !UpdatePolicy.ValidAction("enable", current, release.Version) &&
+            UpdatePolicy.ValidAction("disable", null, release.Version),
+            "Install now requires the exact version reviewed, even after an elevation delay");
+        var history = new ClientChangelog[]
+        {
+            new(new Version(4, 0, 0), [new("New", "The newest changes.")]),
+            new(new Version(3, 10, 0), [new("Earlier", "Skipped a release.")]),
+            new(new Version(3, 9, 0), [new("Old", "Already installed.")])
+        };
+        var encoded = Wire.Encode(history);
+        var changes = ClientChangelog.Parse(encoded, history[2].Version, history[0].Version);
+        check(changes.Length == 2 && changes[0].Version == history[0].Version &&
+            changes[1].Changes[0] == history[1].Changes[0] &&
+            ClientChangelog.Parse(encoded, history[0].Version, history[0].Version).Length == 0,
+            "The changelog includes skipped releases in order and omits changes already installed");
         check(ClientUpdateService.ShouldInstall(true, true, null, release.Version) &&
             !ClientUpdateService.ShouldInstall(true, false, null, release.Version) &&
             ClientUpdateService.ShouldInstall(true, false, current, release.Version) &&
@@ -53,6 +72,12 @@ internal static class ClientUpdateSelfTests
                 { check(true, reason); }
             }
             var altered = metadata.ToArray();
+            await Reject(() => Task.FromResult(ClientChangelog.Parse(encoded, older, history[1].Version)),
+                "The changelog must start with the signed release version");
+            await Reject(() => Task.FromResult(ClientChangelog.Parse(Wire.Encode(history.Append(history[1])), older, history[0].Version)),
+                "Duplicate or out-of-order changes are refused");
+            await Reject(() => Task.FromResult(ClientChangelog.Parse(new byte[256 * 1024 + 1], older, release.Version)),
+                "The client bounds release notes before decoding");
             altered[13] ^= 1;
             await Reject(() => Task.FromResult(ClientRelease.Verify(altered, key)), "Version tampering invalidates the signature");
             using var foreign = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
@@ -78,6 +103,8 @@ internal static class ClientUpdateSelfTests
                 "Independent service verification rejects a modified package");
             check(cache.Pending(older) != null, "A failed transfer preserves a staged update");
             File.WriteAllBytes(cache.Package, sample.Package);
+            await Reject(() => Task.FromResult(cache.ReadChangelog(older, release.Version)),
+                "The client verifies the staged package before it can read its release notes");
             await Reject(() => Task.FromResult(cache.Pending(older)), "The service detects corruption after staging");
             var plan = ClientUpdateService.InstallCommand(cache.Package);
             check(plan.FileName == Path.Combine(Environment.SystemDirectory, "msiexec.exe") &&

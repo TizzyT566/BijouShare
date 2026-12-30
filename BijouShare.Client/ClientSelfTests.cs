@@ -204,7 +204,18 @@ internal static class ClientSelfTests
             "A denied delete-access open ends on the child without invoking Dokany's parent-open fallback");
         Check(DeniedOpen(DokanNet.FileAccess.ReadAttributes) == NtStatus.AccessDenied,
             "Ordinary denied attribute opens retain their access-denied status");
+        remote.Respond = _ => throw new RemoteException("PathNotFound");
+        Check(DeniedOpen(DokanNet.FileAccess.ReadAttributes) == NtStatus.ObjectPathNotFound,
+            "A missing parent remains distinct from a missing leaf");
         remote.Respond = _ => new() { Handle = handle, Entry = Entry("test.bin") };
+        const uint replaceAccess = AccessMask.GenericRead | AccessMask.GenericWrite | AccessMask.Delete;
+        var saveInfo = new MockDokanFileInfo { WhatGetRequestorShouldReturn = System.Security.Principal.WindowsIdentity.GetCurrent() };
+        Check(operations.CreateFile("\\Team\\save.tmp", (DokanNet.FileAccess)(replaceAccess | AccessMask.WriteDac | AccessMask.WriteOwner),
+            FileShare.None, FileMode.Open, FileOptions.None, FileAttributes.Normal, saveInfo) == NtStatus.Success &&
+            remote.Last!.Access == replaceAccess &&
+            operations.SetFileSecurity("\\Team\\save.tmp", new FileSecurity(), AccessControlSections.Access, saveInfo) == NtStatus.AccessDenied,
+            "ReplaceFile can open a temporary file without acquiring any right to change Windows security");
+        operations.CloseFile("\\Team\\save.tmp", saveInfo);
         Check(operations.CreateFile("\\Team\\test.bin", DokanNet.FileAccess.GenericWrite, FileShare.ReadWrite,
             FileMode.Open, FileOptions.WriteThrough, FileAttributes.Normal, info) == NtStatus.Success && remote.Last!.WriteThrough,
             "Native write-through opens retain their durability request");
@@ -272,6 +283,7 @@ internal static class ClientSelfTests
             transfers.Totals().ReadBytes == transferred.ReadBytes + read,
             "Direct Windows reads fill successive slices and count only actual bytes on the final short read");
         CheckArchiveReads(Check);
+        CheckDiskCache(Check);
         var secondRemote = new ScriptedConnection
         {
             Respond = request => request.Offset == 0
@@ -318,6 +330,17 @@ internal static class ClientSelfTests
         Check(operations.SetAllocationSize("\\Team\\test.bin", 1024, info) == NtStatus.Success && remote.Last!.Operation == "Allocate",
             "Allocation changes do not require a separate metadata-read permission");
 
+        var beforeMetadata = remote.Calls.Count;
+        Check(operations.SetFileAttributes("\\Team\\test.bin", 0, info) == NtStatus.Success &&
+            operations.SetFileTime("\\Team\\test.bin", null, null, modified, info) == NtStatus.Success &&
+            remote.Calls.Count == beforeMetadata + 1 && remote.Last is { Operation: "Times", CreationTime: null, LastAccessTime: null } &&
+            remote.Last.LastWriteTime == modified && remote.Last.Handle == handle,
+            "A timestamp-only change sends one request and preserves existing attributes");
+        Check(operations.SetFileAttributes("\\Team\\test.bin", FileAttributes.Normal, info) == NtStatus.Success &&
+            operations.SetFileTime("\\Team\\test.bin", null, null, null, info) == NtStatus.Success &&
+            remote.Calls.Count == beforeMetadata + 2 && remote.Last is { Operation: "Attributes", Attributes: FileAttributes.Normal },
+            "Explicitly clearing file attributes sends one request and preserves existing timestamps");
+
         remote.Respond = _ => new() { Permissions = Permission.CreateFiles | Permission.CreateDirectories | Permission.ReadPermissions };
         Check(operations.GetFileSecurity("\\Team\\test.bin", out var security, AccessControlSections.Access, info) == NtStatus.Success &&
             (Granted(security) & (FileSystemRights.WriteData | FileSystemRights.AppendData)) == 0,
@@ -338,12 +361,23 @@ internal static class ClientSelfTests
             (Granted(security) & FileSystemRights.Delete) != 0,
             "Rename permission admits Windows DELETE-access handles while the server controls deletion");
 
-        remote.Respond = _ => new();
+        info.DeletePending = directoryInfo.DeletePending = true;
+        remote.Respond = _ => throw new RemoteException("AccessDenied");
+        Check(operations.DeleteFile("\\Team\\test.bin", info) == NtStatus.AccessDenied &&
+            remote.Last is { Operation: "CanDelete" } && remote.Last.Handle == handle &&
+            operations.DeleteDirectory("\\Team", directoryInfo) == NtStatus.AccessDenied &&
+            remote.Last is { Operation: "CanDelete", Path: "\\Team" },
+            "File and folder delete requests honor server permission checks");
+        info.DeletePending = directoryInfo.DeletePending = false;
         var beforeCleanup = remote.Calls.Count;
+        Check(operations.DeleteFile("\\Team\\test.bin", info) == NtStatus.Success &&
+            operations.DeleteDirectory("\\Team", directoryInfo) == NtStatus.Success && remote.Calls.Count == beforeCleanup,
+            "Cancelling a file or folder delete requires no new permission check");
+        remote.Respond = _ => new();
         operations.Cleanup("\\Team\\test.bin", info);
         operations.Cleanup("\\Team\\test.bin", info);
-        Check(remote.Calls.Count == beforeCleanup + 1 && remote.Last!.Operation == "Cleanup",
-            "Cleanup is sent once and retains the remote context until final close");
+        Check(remote.Calls.Count == beforeCleanup + 1 && remote.Last is { Operation: "Cleanup", DeleteOnClose: false },
+            "Cleanup is sent once without deleting a cancelled target and retains the handle until final close");
         info.PagingIo = true;
         remote.Respond = _ => new() { Data = [7] };
         Check(operations.ReadFile("\\Team\\test.bin", new byte[1], out read, 0, info) == NtStatus.Success &&
@@ -438,7 +472,7 @@ internal static class ClientSelfTests
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var full = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sessionTicket = Guid.NewGuid();
@@ -514,6 +548,29 @@ internal static class ClientSelfTests
             var resumedRead = await connection.CallAsync(read, established.Generation, deadline.Token);
             check(resumedRead.Generation == established.Generation && resumedRead.Response.Data is [9],
                 "A handle-bound read retries on a fresh transport only after the server confirms the original lease");
+
+            localRoot.ConfigurePerformance(new(true, directory, 16));
+            var range = new ClientBlockCache.Range(fingerprint, read.Path, 0, 1);
+            var cache = localRoot.Cache!;
+            cache.Remember(range, [9]);
+            cache.Remember(range, [9]);
+            byte[] destination = [0];
+            var direct = read with { ReadDestination = destination };
+            var mapped = direct with { PagingIo = true, BypassReadCache = true };
+            var paging = await connection.CallAsync(mapped, established.Generation, deadline.Token);
+            check(paging.Response.DirectReadCount == 1 && destination[0] == 9 && cache.Hits == 1 && paging.Response.FromDiskCache,
+                "A confirmed paging range avoids retransmission without using a speculative window");
+            var prefetch = read with { ArchiveReadAhead = true, PrefetchBytes = 4 };
+            var coldWindow = await connection.CallAsync(prefetch, established.Generation, deadline.Token);
+            var warmWindow = await connection.CallAsync(prefetch, established.Generation, deadline.Token);
+            check(coldWindow.Response is { FromDiskCache: false, Data: [9, 8, 7, 6] } &&
+                warmWindow.Response is { FromDiskCache: true, ArchiveReadAhead: true, Data: [9, 8, 7, 6] },
+                "A second prefetch can reuse the entire confirmed window from the first read");
+            destination[0] = 0;
+            var fallback = await connection.CallAsync(mapped, established.Generation, deadline.Token);
+            check(fallback.Generation == established.Generation && fallback.Response.DirectReadCount == 1 &&
+                !fallback.Response.FromDiskCache && destination[0] == 7 && localRoot.Cache == null,
+                "An evicted cache hit recovers a dropped fallback read on the same server, lease and handle");
             connection.PrepareAfterWake();
             try
             {
@@ -536,6 +593,7 @@ internal static class ClientSelfTests
                 await peer;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException) { }
+            localRoot.CloseCache();
             File.Delete(profilePath);
             Directory.Delete(directory);
         }
@@ -589,7 +647,8 @@ internal static class ClientSelfTests
             finally { CryptographicOperations.ZeroMemory(material); }
             try
             {
-                await secure.SendAsync(new RpcResponse { DeviceName = settings.DeviceName, SupportsSessionResume = true }, deadline.Token);
+                await secure.SendAsync(new RpcResponse { DeviceName = settings.DeviceName, SupportsSessionResume = true,
+                    SupportsReadOptions = true, SupportsExtendedReadHash = true }, deadline.Token);
                 var resume = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
                 if (resume.Operation != "ResumeSession" || resume.Handle != offered)
                     throw new InvalidOperationException("Expected the saved ticket on the first encrypted RPC.");
@@ -710,6 +769,42 @@ internal static class ClientSelfTests
                 if (retried.Operation != "Read" || retried.Handle != fileHandle)
                     throw new InvalidOperationException("Expected a retried read on the existing handle.");
                 await secure.SendAsync(new RpcResponse { RequestId = retried.RequestId, Data = [9] }, deadline.Token);
+                var paging = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (paging.Operation != "Read" || !paging.PagingIo || !paging.BypassReadCache ||
+                    paging.IfReadHash == null || !paging.IfReadHash.SequenceEqual(SHA3_256.HashData(new byte[] { 9 })) || paging.Handle != fileHandle)
+                    throw new InvalidOperationException("Expected a conditional paging read on the original handle.");
+                await secure.SendAsync(new RpcResponse { RequestId = paging.RequestId, ReadUnchanged = true, Length = 1 }, deadline.Token);
+                var cold = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (!cold.ArchiveReadAhead || cold.PrefetchBytes != 4 || cold.IfReadHash != null)
+                    throw new InvalidOperationException("An ordinary range cannot validate a larger speculative window.");
+                byte[] window = [9, 8, 7, 6];
+                await secure.SendAsync(new RpcResponse { RequestId = cold.RequestId, ArchiveReadAhead = true, Data = window }, deadline.Token);
+                var warm = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (!warm.ArchiveReadAhead || warm.PrefetchBytes != 4 ||
+                    warm.IfReadHash == null || !warm.IfReadHash.SequenceEqual(SHA3_256.HashData(window)))
+                    throw new InvalidOperationException("Expected a digest covering the full prefetch window.");
+                await secure.SendAsync(new RpcResponse { RequestId = warm.RequestId, ReadUnchanged = true,
+                    ArchiveReadAhead = true, Length = 4 }, deadline.Token);
+                var conditional = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (conditional.Operation != "Read" || conditional.Handle != fileHandle ||
+                    conditional.IfReadHash == null || !conditional.IfReadHash.SequenceEqual(SHA3_256.HashData(new byte[] { 9 })))
+                    throw new InvalidOperationException("The client did not validate its cached contents.");
+                localRoot.CloseCache();
+                await secure.SendAsync(new RpcResponse { RequestId = conditional.RequestId, ReadUnchanged = true, Length = 1 }, deadline.Token);
+                var fallback = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (fallback.Operation != "Read" || fallback.Handle != fileHandle || fallback.IfReadHash != null ||
+                    !fallback.PagingIo || !fallback.BypassReadCache)
+                    throw new InvalidOperationException("Expected a full read on the original handle after eviction.");
+                // Lose this reply. The subsequent read must still go through normal lease recovery.
+            }
+            using (var socket = await listener.AcceptTcpClientAsync(deadline.Token))
+            using (var secure = await AcceptSessionAsync(socket, sessionTicket, sessionTicket))
+            {
+                var recovered = await secure.ReceiveAsync<RpcRequest>(deadline.Token);
+                if (recovered.Operation != "Read" || recovered.Handle != fileHandle || recovered.IfReadHash != null ||
+                    !recovered.PagingIo || !recovered.BypassReadCache)
+                    throw new InvalidOperationException("A fallback read must preserve the original handle and skip the cache.");
+                await secure.SendAsync(new RpcResponse { RequestId = recovered.RequestId, Data = [7] }, deadline.Token);
                 try { await secure.ReceiveAsync<RpcRequest>(deadline.Token); throw new InvalidOperationException("Expected idle wake disconnect."); }
                 catch (EndOfStreamException) { }
             }
@@ -726,21 +821,129 @@ internal static class ClientSelfTests
         }
     }
 
+    private static void CheckDiskCache(Action<bool, string> check)
+    {
+        var folder = Path.GetFullPath(Path.Combine("artifacts", "cache-tests", Guid.NewGuid().ToString("N")));
+        Directory.CreateDirectory(folder);
+        var options = new ClientPerformance(true, folder, 16);
+        var range = new ClientBlockCache.Range("first", "/Share/Block", 0, Wire.MaxChunk);
+        var data = RandomNumberGenerator.GetBytes(Wire.MaxChunk);
+        using (var cache = new ClientBlockCache(options, []))
+        {
+            cache.Remember(range, data);
+            var read = cache.Find(range)!.Value;
+            check(cache.UsedBytes == data.Length && cache.Find(range with { Path = "/share/BLOCK" }) == read,
+                "A first full-size read admits the range and Windows path casing reuses its candidate");
+            var actual = new byte[data.Length];
+            check(cache.TryCopy(range, read, actual) && actual.SequenceEqual(data) && read.Hash.SequenceEqual(SHA3_256.HashData(data)) &&
+                cache.Find(range with { ServerId = "second" }) == null, "Encrypted disk cache round-trips only within its pinned server");
+            cache.Remember(range, data);
+            check(cache.Find(range) == read, "Identical parallel reads preserve existing cache confirmations");
+            var gate = (Lock)typeof(ClientBlockCache).GetField("gate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(cache)!;
+            lock (gate)
+            {
+                var probe = Task.Run(() =>
+                {
+                    cache.Remember(range, [1]);
+                    return cache.Find(range) == null && !cache.TryCopy(range, read, actual);
+                });
+                check(probe.Wait(TimeSpan.FromSeconds(3)) && probe.Result && cache.Find(range) == read,
+                    "A busy cache cannot block another read, overwrite the entry or return unvalidated bytes");
+            }
+            cache.Remember(range, data.AsSpan(0, 63043));
+            check(!cache.TryCopy(range, read, actual) && cache.TryCopy(range, cache.Find(range)!.Value, actual) &&
+                actual.AsSpan(0, 63043).SequenceEqual(data.AsSpan(0, 63043)) && cache.Hits == 2,
+                "A stale response cannot authorize replaced pages, including partial final pages");
+            cache.Remember(range, []);
+            check(cache.Find(range) == null, "An empty response drops a previously cached final range");
+            cache.Remember(range, data);
+            read = cache.Find(range)!.Value;
+            check(cache.TryCopy(range, read, actual), "A validated read promotes a probationary entry");
+            ClientBlockCache.Range Block(int index) => range with { Offset = (long)index * Wire.MaxChunk };
+            for (int i = 1; i < 16; ++i) cache.Remember(Block(i), data);
+            check(Enumerable.Range(0, 16).All(i => cache.Find(Block(i)) != null) && cache.UsedBytes == 16L << 20,
+                "The minimum cache holds sixteen full-size blocks without losing space to fixed partitions");
+            for (int i = 16; i < 32; ++i) cache.Remember(Block(i), data);
+            check(cache.Find(range) == read && cache.Find(Block(1)) == null && cache.Find(Block(31)) != null,
+                "A one-pass scan evicts probationary entries before frequently used launch assets");
+            for (int i = 20; i < 32; ++i)
+            {
+                var block = Block(i);
+                if (!cache.TryCopy(block, cache.Find(block)!.Value, actual)) throw new InvalidOperationException("Promotion failed.");
+            }
+            for (int i = 32; i < 36; ++i) cache.Remember(Block(i), data);
+            check(cache.UsedBytes <= 16L << 20 && cache.Find(range) == null && cache.Find(Block(20)) != null,
+                "Hot entries beyond three quarters of capacity return to probation in least-recently-used order");
+
+            var hot = Block(31);
+            int concurrentHits = 0;
+            Parallel.For(0, 8, worker =>
+            {
+                var output = new byte[Wire.MaxChunk];
+                var input = RandomNumberGenerator.GetBytes(65536);
+                for (int i = 0; i < 16; ++i)
+                {
+                    var churn = Block(36 + i % 3);
+                    cache.Remember(churn, input);
+                    var key = i % 2 == 0 ? hot : churn;
+                    if (cache.Find(key) is not { } candidate || !cache.TryCopy(key, candidate, output)) continue;
+                    if (!SHA3_256.HashData(output.AsSpan(0, candidate.Length)).SequenceEqual(candidate.Hash))
+                        throw new InvalidOperationException("A concurrent cache read returned another range's data.");
+                    Interlocked.Increment(ref concurrentHits);
+                }
+            });
+            check(concurrentHits > 0 && cache.Available && cache.Find(hot) != null && cache.UsedBytes <= 16L << 20,
+                "Concurrent reads and replacements respect the shared page budget and preserve protected entries");
+        }
+        check(!Directory.EnumerateFileSystemEntries(folder).Any(), "Closing a disk cache removes only its private file");
+        var settings = new ClientSettings();
+        settings.ConfigurePerformance(options);
+        var first = settings.Cache!;
+        first.Remember(range, data);
+        var pending = first.Find(range)!.Value;
+        settings.ConfigurePerformance(options with { Prefetch = true });
+        check(settings.Cache == first && settings.PrefetchEnabled && first.UsedBytes == data.Length,
+            "Changing prefetch preserves a warm disk cache");
+        settings.ConfigurePerformance(options with { DiskCache = false });
+        check(settings.Cache == null && !first.TryCopy(range, pending, data) && !Directory.EnumerateFiles(folder).Any(),
+            "Disabling caching invalidates pending confirmations and removes the cache file");
+    }
+
     private static void CheckArchiveReads(Action<bool, string> check)
     {
         const string path = @"\Team\extract.ZIP";
         var remote = new ScriptedConnection();
         var transfers = new TransferMeter();
-        var drive = new DriveOperations(remote, NullLogger<DriveOperations>.Instance, transfers: transfers);
+        bool enabled = false;
+        var drive = new DriveOperations(remote, NullLogger<DriveOperations>.Instance, transfers: transfers)
+            { PrefetchEnabled = () => enabled };
         var info = new MockDokanFileInfo { WhatGetRequestorShouldReturn = WindowsIdentity.GetCurrent() };
         var bytes = RandomNumberGenerator.GetBytes(Wire.ArchiveReadSize * 2);
         remote.Respond = r => r.Operation switch
         {
-            "Open" => new() { Handle = Guid.NewGuid(), Entry = Entry(path), ArchiveReadAhead = r.ArchiveReadAhead },
+            "Open" => new() { Handle = Guid.NewGuid(), Entry = Entry(path), ArchiveReadAhead = r.ArchiveReadAhead, Compression = true },
             "Read" => new() { ArchiveReadAhead = r.ArchiveReadAhead,
-                Data = bytes.AsSpan((int)r.Offset, r.ArchiveReadAhead ? Wire.ArchiveReadSize : r.Count).ToArray() },
+                Data = bytes.AsSpan((int)r.Offset, r.ArchiveReadAhead ? r.PrefetchBytes : r.Count).ToArray() },
             _ => new()
         };
+        check(drive.CreateFile(path, DokanNet.FileAccess.GenericRead, FileShare.Read, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, info) == NtStatus.Success && !remote.Last!.ArchiveReadAhead, "Prefetch defaults off even for archives");
+        drive.CloseFile(path, info);
+        enabled = true;
+        foreach (var name in new[] { @"\Team\Game.EXE", @"\Team\Engine.dll", @"\Team\runtime" })
+        {
+            var image = new MockDokanFileInfo { WhatGetRequestorShouldReturn = WindowsIdentity.GetCurrent() };
+            var access = name.EndsWith("runtime", StringComparison.Ordinal) ? DokanNet.FileAccess.Execute : DokanNet.FileAccess.GenericRead;
+            check(drive.CreateFile(name, access, FileShare.Read, FileMode.Open, FileOptions.None,
+                FileAttributes.Normal, image) == NtStatus.Success && !remote.Last!.ArchiveReadAhead &&
+                drive.ReadFile(name, new byte[4096], out var got, 0, image) == NtStatus.Success && got == 4096 &&
+                remote.Last is { BypassReadCache: true, SkipDiskCache: false, FileCompression: false, ArchiveReadAhead: false },
+                "Image loads keep disk validation available but bypass speculative and server RAM reads");
+            drive.Cleanup(name, image);
+            drive.CloseFile(name, image);
+        }
+        info = new MockDokanFileInfo { WhatGetRequestorShouldReturn = WindowsIdentity.GetCurrent() };
         check(drive.CreateFile(path, DokanNet.FileAccess.GenericRead, FileShare.Read, FileMode.Open, FileOptions.None,
             FileAttributes.Normal, info) == NtStatus.Success && remote.Last!.ArchiveReadAhead,
             "A read-only ZIP open negotiates read-ahead on the mounted drive");
@@ -754,23 +957,27 @@ internal static class ClientSelfTests
             ReadAt(64) && remote.Last!.ArchiveReadAhead, "Only nearby ZIP reads trigger a larger network request");
         var calls = remote.Calls.Count;
         check(ReadAt(4096) && ReadAt(256) && remote.Calls.Count == calls &&
-            transfers.Totals().ReadBytes == Wire.ArchiveReadSize + 64,
+            transfers.Totals().ReadBytes == 3 * 4096 + 32768 + 64,
             "Forward and backward reads inside the window return exact slices without charging more network bytes");
+        check(ReadAt(32768) && ReadAt(32832) && ReadAt(65472) && ReadAt(65536) && ReadAt(65600) &&
+            remote.Last!.PrefetchBytes >= 65536, "Useful sequential reads grow the prediction window");
+        check(ReadAt(400000) && !remote.Last!.ArchiveReadAhead, "A random seek resets the read-ahead prediction");
+        calls = remote.Calls.Count;
         info.NoCache = true;
-        check(ReadAt(128) && remote.Calls.Count == ++calls && !remote.Last!.ArchiveReadAhead,
+        check(ReadAt(128) && remote.Calls.Count == ++calls && remote.Last is { ArchiveReadAhead: false, FileCompression: false, BypassReadCache: true },
             "Unbuffered I/O bypasses the archive window");
         info.NoCache = false;
         info.PagingIo = true;
-        check(ReadAt(128) && remote.Calls.Count == ++calls && !remote.Last!.ArchiveReadAhead,
-            "Paging I/O keeps its original server read semantics");
+        check(ReadAt(128) && remote.Calls.Count == ++calls && remote.Last is { ArchiveReadAhead: false, FileCompression: false, BypassReadCache: true },
+            "Paging I/O bypasses the archive window");
         info.PagingIo = false;
         remote.Current = false;
         remote.Respond = _ => throw new RemoteException("AccessDenied");
-        check(drive.ReadFile(path, new byte[1], out _, 512, info) == NtStatus.AccessDenied && remote.Calls.Count == calls + 1,
+        check(drive.ReadFile(path, new byte[1], out _, 65664, info) == NtStatus.AccessDenied && remote.Calls.Count == calls + 1,
             "A retired connection cannot serve previously buffered bytes");
         remote.Current = true;
         Thread.Sleep(Wire.ArchiveReadMilliseconds + 50);
-        check(drive.ReadFile(path, new byte[1], out _, 512, info) == NtStatus.AccessDenied,
+        check(drive.ReadFile(path, new byte[1], out _, 65664, info) == NtStatus.AccessDenied,
             "An expired window cannot satisfy a read after permission is revoked");
         remote.Respond = _ => new();
         drive.Cleanup(path, info);

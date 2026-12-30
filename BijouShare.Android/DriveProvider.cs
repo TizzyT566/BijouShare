@@ -22,9 +22,14 @@ public sealed class DriveProvider : DocumentsProvider
     private static readonly string[] Columns = ["document_id", "_display_name", "mime_type", "_size", "last_modified", "flags"];
     public override bool OnCreate() => true;
 
-    internal static string Mime(string name) =>
-        MimeTypeMap.Singleton?.GetMimeTypeFromExtension(Path.GetExtension(name).TrimStart('.').ToLowerInvariant())
-        ?? "application/octet-stream";
+    internal static string Mime(string name, Dictionary<string, string>? known = null)
+    {
+        var extension = Path.GetExtension(name).TrimStart('.');
+        if (known != null && known.TryGetValue(extension, out var cached)) return cached;
+        var mime = MimeTypeMap.Singleton?.GetMimeTypeFromExtension(extension.ToLowerInvariant()) ?? "application/octet-stream";
+        if (known != null && known.Count < 128) known[extension] = mime;
+        return mime;
+    }
 
     private static T Call<T>(Func<T> action)
     {
@@ -43,7 +48,7 @@ public sealed class DriveProvider : DocumentsProvider
         if (Phone.Client.Configured)
             foreach (var drive in Phone.Client.Current.Drives)
             {
-                var row = cursor.NewRow()!;
+                using var row = cursor.NewRow()!;
                 foreach (var key in fields)
                     row.Add(key switch
                     {
@@ -59,10 +64,11 @@ public sealed class DriveProvider : DocumentsProvider
         return cursor;
     });
 
-    private ICursor Rows(string[]? projection, IEnumerable<Item> items)
+    private ICursor Rows(string[]? projection, IReadOnlyList<Item> items)
     {
         var fields = projection ?? Columns;
-        var cursor = new MatrixCursor(fields);
+        var cursor = new MatrixCursor(fields, items.Count);
+        var types = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
             DocumentContractFlags flags = 0;
@@ -71,21 +77,27 @@ public sealed class DriveProvider : DocumentsProvider
                 if (item.Directory && (item.Rights & (Permission.CreateFiles | Permission.CreateDirectories)) != 0)
                     flags |= DocumentContractFlags.DirSupportsCreate;
                 if (!item.Directory && item.Has(Permission.WriteData)) flags |= DocumentContractFlags.SupportsWrite;
-                if (!item.Doc.Share && item.Has(Permission.Rename)) flags |= DocumentContractFlags.SupportsRename | DocumentContractFlags.SupportsMove;
-                if (!item.Doc.Share && item.Has(Permission.Delete)) flags |= DocumentContractFlags.SupportsDelete;
+                if (item.CanRename) flags |= DocumentContractFlags.SupportsRename | DocumentContractFlags.SupportsMove;
+                if (item.CanDelete) flags |= DocumentContractFlags.SupportsDelete;
             }
-            var row = cursor.NewRow()!;
+            using var row = cursor.NewRow()!;
             foreach (var key in fields)
-                row.Add(key switch
+            {
+                Java.Lang.Object? value = key switch
                 {
                     "document_id" => new Java.Lang.String(item.Doc.ToString()),
                     "_display_name" => new Java.Lang.String(item.Name),
-                    "mime_type" => new Java.Lang.String(item.Directory ? DocumentsContract.Document.MimeTypeDir! : Mime(item.Name)),
+                    "mime_type" => new Java.Lang.String(item.Directory ? DocumentsContract.Document.MimeTypeDir! : Mime(item.Name, types)),
                     "_size" when !item.Directory => Java.Lang.Long.ValueOf(item.Size),
                     "last_modified" when item.Modified > 0 => Java.Lang.Long.ValueOf(item.Modified),
                     "flags" => Java.Lang.Integer.ValueOf((int)flags),
                     _ => null
-                });
+                };
+                row.Add(value);
+                // MatrixCursor now owns the Java reference. Release each new
+                // string's managed peer immediately for large media folders.
+                if (value is Java.Lang.String text) text.Dispose();
+            }
         }
         cursor.SetNotificationUri(Context!.ContentResolver!, Android.Net.Uri.Parse("content://" + Phone.Authority + "/document")!);
         return cursor;
@@ -145,18 +157,19 @@ public sealed class DriveProvider : DocumentsProvider
     public override ParcelFileDescriptor OpenDocument(string? documentId, string? mode, CancellationSignal? signal) => Call(() =>
     {
         signal?.ThrowIfCanceled();
-        if (mode is not ("r" or "rw" or "w" or "wt" or "rwt")) throw new IOException("Unsupported file mode.");
         var doc = Document.Parse(documentId);
-        var file = Phone.Files.Open(doc, mode.Contains('r'), mode.Contains('w'),
-            mode is "wt" or "w" or "rwt" ? FileMode.Truncate : FileMode.Open).GetAwaiter().GetResult();
         var worker = new HandlerThread("BijouShare file");
+        var file = Phone.Files.OpenDocument(doc, mode).GetAwaiter().GetResult();
         try
         {
             worker.Start();
             signal?.ThrowIfCanceled();
             var storage = (StorageManager)Context!.GetSystemService(Context.StorageService)!;
-            var access = mode == "r" ? ParcelFileMode.ReadOnly : mode.Contains('r') ? ParcelFileMode.ReadWrite : ParcelFileMode.WriteOnly;
-            return storage.OpenProxyFileDescriptor(access, new Proxy(file, worker), new Handler(worker.Looper!))!;
+            var access = mode == "r" ? ParcelFileMode.ReadOnly :
+                mode is "rw" or "rwt" ? ParcelFileMode.ReadWrite : ParcelFileMode.WriteOnly;
+            var proxy = new Proxy(file, worker, mode is "w" or "wt" or "rwt");
+            return storage.OpenProxyFileDescriptor(access, proxy, new Handler(worker.Looper!))
+                ?? throw new IOException("Could not create a file descriptor.");
         }
         catch
         {
@@ -168,9 +181,9 @@ public sealed class DriveProvider : DocumentsProvider
 
     // One serialized Android handler per file. Open once, preserve the authenticated
     // handle across seeks and use the same generation checks as the desktop client.
-    private sealed class Proxy(RemoteFile file, HandlerThread thread) : ProxyFileDescriptorCallback
+    private sealed class Proxy(RemoteFile file, HandlerThread thread, bool truncated) : ProxyFileDescriptorCallback
     {
-        private bool dirty;
+        private bool dirty = truncated;
         public override long OnGetSize() => Io(() => file.Size().GetAwaiter().GetResult());
         public override int OnRead(long offset, int size, byte[]? data) =>
             Io(() => file.Read(offset, data.AsMemory(0, size)).GetAwaiter().GetResult());
@@ -184,6 +197,18 @@ public sealed class DriveProvider : DocumentsProvider
         private static T Io<T>(Func<T> work)
         {
             try { return work(); }
+            catch (BijouShare.Shared.RemoteException error)
+            {
+                throw new ErrnoException("BijouShare", error.Code switch
+                {
+                    "AccessDenied" => OsConstants.Eacces,
+                    "InvalidHandle" => OsConstants.Ebadf,
+                    "DiskFull" => OsConstants.Enospc,
+                    "LockViolation" or "SharingViolation" => OsConstants.Ebusy,
+                    "Timeout" => OsConstants.Etimedout,
+                    _ => OsConstants.Eio
+                });
+            }
             catch (Exception) { throw new ErrnoException("BijouShare", OsConstants.Eio); }
         }
         public override void OnRelease()

@@ -13,9 +13,9 @@ let csrf = '', state = null, tab = 'overview', editorSave = null, editorBusy = f
 let pendingDeletion = null, toastTimer;
 let viewEpoch = 0, stateLoadSequence = 0;
 let devicePollBusy = false;
-let connectionHost = location.hostname;
 let setupRequired = false;
-let stopTransferMonitor;
+let disposeView;
+let shareSearch = '', shareType = '';
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
@@ -38,10 +38,11 @@ const newButton = (label, entity, reason = '') => `<button class="primary" data-
 const serverFolderName = () => `${state.serverName}_${state.serverId.slice(0, 16)}`;
 
 function isLoopbackAddress(host) {
+  if (!host) return false;
   try {
-    const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-    const name = new URL(`http://${authority}`).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    return name === 'localhost' || name.endsWith('.localhost') || name === '::1' || name.startsWith('127.') || name.startsWith('::ffff:7f');
+    const name = linkAddress(host).replace(/^\[|\]$|\.$/g, '');
+    return name === 'localhost' || name.endsWith('.localhost') || name.startsWith('127.') ||
+      name === '::1' || /^::ffff:7f[\da-f]{2}:/.test(name);
   } catch { return false; }
 }
 
@@ -50,28 +51,45 @@ function renderServerIdentity() {
     <div class="panel-body"><dl><div><dt>Verification fingerprint</dt><dd class="mono server-id" id="server-fingerprint">${escapeHtml(state.serverId)}</dd></div><div><dt>Folder on the client drive</dt><dd><code class="server-folder-name">${escapeHtml(serverFolderName())}</code></dd></div></dl></div></section>`;
 }
 
-function connectionUri(host, code = '') {
-  if (!host || host !== host.trim() || /[\s@/?#\\%]/.test(host) || host.length > 253) throw new Error('Enter the server LAN hostname or IP, without a port or path.');
+function linkAddress(host) {
+  const invalid = new Error('Enter a hostname or IP address without a scheme, port or path.');
+  if (!host || /[\s@/?#\\%]/.test(host) || host.length > 253) throw invalid;
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   let parsed;
-  try { parsed = new URL(`http://${authority}:${state.filePort}`); }
-  catch { throw new Error('Enter a valid server LAN hostname or IP.'); }
-  if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/') throw new Error('Enter the server hostname or IP only.');
-  if (!/^[a-f0-9]{64}$/.test(state.serverId)) throw new Error('The server verification fingerprint is unavailable.');
-  return `wad://${parsed.hostname}:${state.filePort}/${state.serverId}${code ? '#' + encodeURIComponent(code) : ''}`;
+  try { parsed = new URL(`http://${authority}:7443/`); } catch { throw invalid; }
+  const name = parsed.hostname;
+  if (!name || parsed.port !== '7443' || parsed.username || parsed.password || parsed.pathname !== '/') throw invalid;
+  if (name.startsWith('[')) {
+    if (name === '[::]' || name.startsWith('[ff')) throw invalid;
+  } else {
+    if (name.replace(/\.$/, '').split('.').some(label => !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw invalid;
+    if (/^[\d.]+$/.test(name) && (name !== host || name.startsWith('0.') || Number(name.split('.')[0]) >= 224)) throw invalid;
+  }
+  return name;
 }
 
-function renderConnectionLink() {
+function connectionUri(host, code = '') {
+  if (!/^[a-f0-9]{64}$/.test(state.serverId)) throw new Error('The server verification fingerprint is unavailable.');
+  return `wad://${linkAddress(host)}:${state.filePort}/${state.serverId}${code ? '#' + encodeURIComponent(code) : ''}`;
+}
+
+function renderConnectionLink(settings = false) {
+  const host = state.linkHost ?? '';
   let uri = '';
-  try { uri = connectionUri(connectionHost); } catch { /* Let the address field display a validation error. */ }
-  const title = state.inviteOnly ? 'Reconnect an approved device' : 'Connect a client';
-  const hint = state.inviteOnly ? 'Approved devices can use this link. For a new device, create an invite in <a href="#invites">Invites</a>.'
-    : 'Send the connection link through a trusted channel. New devices will appear in <a href="#devices">Devices</a> for approval.';
+  try { uri = connectionUri(host); } catch { /* Allow the administrator to supply a usable host. */ }
+  const title = settings ? 'Client links' : state.inviteOnly ? 'Reconnect an approved device' : 'Connect a client';
+  const hint = settings ? 'Use this address for new invites and connection links. The server adds the port.'
+    : state.inviteOnly ? 'For a new device, <a href="#invites">create an invite</a>.'
+    : 'Share this link privately. Approve new requests in <a href="#devices">Devices</a>.';
+  const field = `<label for="connection-host">${settings ? 'Default hostname or IP address' : 'Server hostname or IP address'}</label>
+    <div class="host-field"><input id="connection-host" value="${escapeHtml(host)}" placeholder="files.example.com" required maxlength="253" autocomplete="off" spellcheck="false" aria-describedby="connection-host-hint connection-error">
+    ${settings ? '<button type="submit" class="primary" disabled>Save address</button>' : ''}</div>`;
   return `<section class="panel connection-panel"><div class="panel-title"><h2>${icon('link')}${title}</h2></div>
-    <div class="panel-body"><p class="muted">${hint}</p>
-    <label for="connection-host">Server LAN hostname or IP</label><input id="connection-host" value="${escapeHtml(connectionHost)}" maxlength="253" autocomplete="off" spellcheck="false" aria-describedby="connection-host-hint${isLoopbackAddress(connectionHost) ? ' connection-local-warning' : ''}">
-    <p id="connection-host-hint" class="hint">Use an address the client can reach on port ${state.filePort}.</p><p id="connection-local-warning" class="address-warning" role="status" ${isLoopbackAddress(connectionHost) ? '' : 'hidden'}>This address points to the client itself. Enter the server’s LAN address to connect another device.</p>
-    <output id="connection-uri" class="mono">${escapeHtml(uri)}</output><div class="connection-actions"><button type="button" data-copy-connection>${icon('copy')}Copy link</button><a id="connection-link" class="button-link quiet" ${uri ? `href="${escapeHtml(uri)}"` : ''}>Open BijouShare${icon('arrow')}</a></div><p id="connection-error" class="error" role="alert"></p></div></section>`;
+    <div class="panel-body"><p id="connection-host-hint" class="muted">${hint}</p>
+    ${settings ? `<form id="link-host-form">${field}</form>` : field}
+    <p id="connection-local-warning" class="address-warning" role="status" ${isLoopbackAddress(host) ? '' : 'hidden'}>This address only works on the server itself.</p>
+    <p id="connection-error" class="error" role="alert"></p>
+    <output id="connection-uri" class="mono">${escapeHtml(uri)}</output><div class="connection-actions"><button type="button" data-copy-connection ${uri ? '' : 'disabled'}>${icon('copy')}Copy link</button><a id="connection-link" class="button-link quiet" ${uri ? `href="${escapeHtml(uri)}"` : 'aria-disabled="true"'}>Open BijouShare${icon('arrow')}</a></div></div></section>`;
 }
 
 function shareActions(share) {
@@ -134,11 +152,12 @@ async function session() {
 }
 
 function showLogin() {
-  stopTransferMonitor?.();
-  stopTransferMonitor = null;
+  disposeView?.();
+  disposeView = null;
   viewEpoch++;
   stateLoadSequence++;
   state = null;
+  shareSearch = shareType = '';
   resetGroupWorkspace();
   resetDeviceWorkspace();
   $('#content').replaceChildren();
@@ -191,6 +210,9 @@ function showSetup() {
 
 function validateSetupFields() {
   const admin = $('#setup-admin-name'), password = $('#setup-password'), confirmation = $('#setup-confirmation');
+  const host = $('#setup-link-host');
+  try { if (host.value) linkAddress(host.value.trim()); host.setCustomValidity(''); }
+  catch (error) { host.setCustomValidity(error.message); }
   admin.setCustomValidity(admin.value !== admin.value.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(admin.value)
     ? 'Use an administrator name without surrounding whitespace or control characters.' : '');
   confirmation.setCustomValidity(confirmation.value && confirmation.value !== password.value ? 'The passwords do not match.' : '');
@@ -209,7 +231,7 @@ $('#setup').addEventListener('submit', async event => {
       showLogin(); $('#login-error').textContent = 'This server is already configured. Sign in to continue.'; return;
     }
     await api('/setup', 'POST', {
-      serverName: values.get('serverName'), adminName: values.get('adminName'),
+      serverName: values.get('serverName'), adminName: values.get('adminName'), linkHost: values.get('linkHost').trim(),
       password: values.get('password'), confirmPassword: values.get('confirmPassword')
     });
     const administrator = values.get('adminName');
@@ -226,12 +248,15 @@ $('#setup').addEventListener('submit', async event => {
   } finally { setBusy(form, false); }
 });
 
-async function reload() {
+async function reload(keepSettings = false) {
   const epoch = viewEpoch, sequence = ++stateLoadSequence;
-  const updated = await api('/state');
+  const updated = await api('/state?summary=true');
   if (epoch !== viewEpoch || sequence !== stateLoadSequence) return false;
   state = updated;
-  render();
+  // Settings are separate forms. Saving one must not recreate the others
+  // while the administrator is still typing, including password fields.
+  if (keepSettings && tab === 'settings') updateSidebar();
+  else render();
   return true;
 }
 async function enter() {
@@ -241,23 +266,40 @@ async function enter() {
 function canRefreshDevices() {
   return state && (tab === 'devices' || tab === 'invites') && !document.hidden && !editorBusy && !$('#refresh').disabled &&
     (tab !== 'devices' || !deviceWorkspaceEditing()) &&
-    !$('#editor').open && !$('#confirmation').open && !$('#invite-result').open && !document.activeElement?.closest('#content');
+    !$('#editor').open && !$('#confirmation').open && !$('#invite-result').open &&
+    !document.activeElement?.closest('#content :is(button, a, input, select, textarea, summary, [contenteditable])');
 }
-setInterval(async () => {
+async function refreshAccessLists() {
+  if (!state || document.hidden) return;
+  updateInviteExpiry();
   if (devicePollBusy || !canRefreshDevices()) return;
   devicePollBusy = true;
   const epoch = viewEpoch, sequence = ++stateLoadSequence;
   try {
-    const updated = await api('/state');
+    const updated = await api('/state?summary=true');
     if (epoch !== viewEpoch || sequence !== stateLoadSequence || !canRefreshDevices()) return;
-    const changed = state.inviteOnly !== updated.inviteOnly ||
-      JSON.stringify([state.devices, state.pendingDevices, state.invites, state.groups, state.serverName, state.serverId]) !==
-      JSON.stringify([updated.devices, updated.pendingDevices, updated.invites, updated.groups, updated.serverName, updated.serverId]);
+    $('#access-notice').hidden = true;
+    const changed = state.inviteOnly !== updated.inviteOnly || state.serverName !== updated.serverName ||
+      state.serverId !== updated.serverId || JSON.stringify(state.pendingDevices) !== JSON.stringify(updated.pendingDevices) ||
+      JSON.stringify(state.groups) !== JSON.stringify(updated.groups) ||
+      (tab === 'devices' ? JSON.stringify(state.devices) !== JSON.stringify(updated.devices)
+        : JSON.stringify(state.invites) !== JSON.stringify(updated.invites));
     state = updated;
-    if (changed) render();
-  } catch { /* Keep the visible state and manual Refresh available after transient network failures. */ }
+    if (changed) {
+      const headingFocused = document.activeElement === $('#content h1');
+      render();
+      if (headingFocused) $('#content h1')?.focus({preventScroll:true});
+    }
+  } catch (error) {
+    if (epoch === viewEpoch && sequence === stateLoadSequence && canRefreshDevices()) {
+      $('#access-notice').textContent = 'This list may be out of date. ' + error.message;
+      $('#access-notice').hidden = false;
+    }
+  }
   finally { devicePollBusy = false; }
-}, 5000);
+}
+setInterval(refreshAccessLists, 5000);
+document.addEventListener('visibilitychange', refreshAccessLists);
 
 function toast(message) {
   clearTimeout(toastTimer);
@@ -475,10 +517,59 @@ function renderOverview() {
     </div>`;
 }
 
-function renderSharesTable(title = '') {
-  return table(['Share name', 'Type', 'Target', 'Status', ''], state.shares.map(share => share.isAggregate
-    ? `<tr><td><strong>${escapeHtml(share.name)}</strong></td><td>All shares</td><td>All current and future shares</td><td><span class="pill">Built-in</span></td><td></td></tr>`
-    : `<tr><td><strong>${escapeHtml(share.name)}</strong></td><td>${shareKinds[share.kind]}</td><td class="mono">${escapeHtml(shareTarget(share))}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`), title, 'Add a share to get started.');
+function activeOptions(share) {
+  return [share.compression && 'Compression', share.kind === 'filesystem' && share.prefetch && 'Prefetching'].filter(Boolean).join(' · ');
+}
+
+function renderSharesTable() {
+  const rows = state.shares.map(share => {
+    const kind = share.kind || 'filesystem', options = activeOptions(share);
+    const name = `<div class="share-name">${icon(share.isAggregate ? 'layers' : shareIcon(kind))}<div><strong>${escapeHtml(share.name)}</strong>${options ? `<small>${options}</small>` : ''}</div></div>`;
+    return share.isAggregate
+      ? `<tr><td>${name}</td><td>All shares</td><td>All current and future shares</td><td><span class="pill">Built-in</span></td><td></td></tr>`
+      : `<tr><td>${name}</td><td>${shareKinds[kind]}</td><td class="mono">${escapeHtml(shareTarget(share))}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`;
+  });
+  const filters = rows.length > 1 ? `<div class="share-filters">
+    <input type="search" id="share-search" placeholder="Search shares and targets" aria-label="Search shares and targets" autocomplete="off">
+    <select id="share-type" aria-label="Filter by share type"><option value="">All types</option>
+      ${Object.entries(shareKinds).map(([kind, label]) => `<option value="${kind}">${label}</option>`).join('')}</select>
+    <span class="muted" id="share-count" role="status"></span>
+  </div>` : '';
+  return `<div id="share-directory">${filters}${table(['Share name', 'Type', 'Target', 'Status', ''], rows, '', 'Add a share to get started.')}
+    <div class="callout" id="no-shares" hidden>No matching shares. <button type="button" class="quiet">Clear filters</button></div></div>`;
+}
+
+function bindShareFilters() {
+  const search = $('#share-search'), type = $('#share-type');
+  if (!search) { shareSearch = shareType = ''; return; }
+  const rows = Array.from($('#share-directory tbody').rows, (row, index) => ({
+    row, kind: state.shares[index].kind || 'filesystem',
+    text: Array.from(row.cells).slice(0, 4).map(cell => cell.textContent).join(' ').toLowerCase()
+  }));
+  function apply() {
+    shareSearch = search.value;
+    shareType = type.value;
+    const query = shareSearch.trim().toLowerCase();
+    let found = 0;
+    for (const item of rows) {
+      const hidden = (shareType !== '' && item.kind !== shareType) || !item.text.includes(query);
+      if (item.row.hidden !== hidden) item.row.hidden = hidden;
+      if (!hidden) found++;
+    }
+    $('#share-count').textContent = found + ' of ' + rows.length;
+    $('#no-shares').hidden = found !== 0;
+    $('#share-directory .panel').hidden = !found;
+  }
+  search.value = shareSearch;
+  type.value = shareType;
+  search.addEventListener('input', apply);
+  type.addEventListener('change', apply);
+  $('#no-shares button').addEventListener('click', () => {
+    search.value = type.value = '';
+    apply();
+    search.focus();
+  });
+  apply();
 }
 
 const formattedFingerprint = value => String(value ?? '').match(/.{1,8}/g)?.join(' ') ?? '';
@@ -495,17 +586,77 @@ function inviteStatus(invite) {
   return 'Active';
 }
 
+function updateInviteExpiry() {
+  // The server's expiry timestamp stays the same when the clock passes it.
+  if (tab === 'overview' && state.inviteOnly) {
+    const count = $('#content .stat[href="#invites"] strong');
+    const active = state.invites.filter(invite => inviteStatus(invite) === 'Active').length.toLocaleString();
+    if (count && count.textContent !== active) count.textContent = active;
+  } else if (tab === 'invites') {
+    for (const pill of document.querySelectorAll('[data-expires]')) {
+      if (Date.parse(pill.dataset.expires) > Date.now()) continue;
+      pill.textContent = 'Expired';
+      pill.classList.add('off');
+      delete pill.dataset.expires;
+    }
+  }
+}
+
 function renderInvites() {
   const hint = state.inviteOnly ? 'Invite-only enrollment is on. Every new device needs a valid invite link.'
     : 'Automatically approve new devices into the groups you choose.';
   return heading('Invites', hint, newButton('Create invite', 'invites')) +
-    `<div class="callout"><strong>Each invite grants its selected group memberships.</strong>Set a use limit and an expiration, or allow unlimited uses and no expiration. Existing devices keep their current groups; blocked devices remain blocked. Copy each new code when it is created.</div>` +
+    `<div class="callout">Invites grant the selected groups to new devices. Existing memberships and blocks stay in place.</div>` +
     table(['Invite', 'Groups', 'Uses', 'Expires', 'Status', ''], (state.invites ?? []).map(invite => {
       const status = inviteStatus(invite);
       const removable = canRemoveInvite(invite);
       const action = removable ? 'Remove' : 'Revoke';
-      return `<tr data-invite-id="${escapeHtml(invite.id)}"><td><strong>${escapeHtml(invite.name)}</strong><small>Created ${timeText(invite.createdUtc)}</small></td><td>${deviceGroups(invite)}</td><td>${invite.maxUses === null ? `${invite.uses} used · unlimited` : `${invite.uses} of ${invite.maxUses} used`}<small>${invite.maxUses === null ? 'No use limit' : Math.max(0, invite.maxUses - invite.uses) + ' remaining'}</small></td><td>${invite.expiresUtc ? timeText(invite.expiresUtc) : 'Never'}</td><td><span class="pill ${status === 'Active' ? '' : 'off'}">${status}</span></td><td><button type="button" class="quiet danger" ${removable ? 'data-remove-record' : 'data-delete'}="invites" data-id="${escapeHtml(invite.id)}" aria-label="${action} invite ${escapeHtml(invite.name)}">${action}</button></td></tr>`;
+      const expiry = status === 'Active' && invite.expiresUtc ? ' data-expires="' + escapeHtml(invite.expiresUtc) + '"' : '';
+      return `<tr data-invite-id="${escapeHtml(invite.id)}"><td><strong>${escapeHtml(invite.name)}</strong><small>Created ${timeText(invite.createdUtc)}</small></td><td>${deviceGroups(invite)}</td><td>${invite.maxUses === null ? `${invite.uses} used` : `${invite.uses} of ${invite.maxUses} used`}<small>${invite.maxUses === null ? 'No use limit' : Math.max(0, invite.maxUses - invite.uses) + ' remaining'}</small></td><td>${invite.expiresUtc ? timeText(invite.expiresUtc) : 'Never'}</td><td><span class="pill ${status === 'Active' ? '' : 'off'}"${expiry}>${status}</span></td><td><button type="button" class="quiet danger" ${removable ? 'data-remove-record' : 'data-delete'}="invites" data-id="${escapeHtml(invite.id)}" aria-label="${action} invite ${escapeHtml(invite.name)}">${action}</button></td></tr>`;
     }), 'Enrollment invites', 'Create an invite and share its link with the devices you want to enroll.');
+}
+
+function bindRamCache() {
+  const form = $('#ram-cache'), toggle = form.elements.ramCache, limit = form.elements.limitMiB;
+  const error = $('#ram-error'), usage = $('#ram-usage'), submit = form.querySelector('button');
+  let saved = state.performance ?? { ramCache: false, limitMiB: 256 };
+  let stop, latest;
+  function sync() {
+    limit.disabled = $('#ram-options').hidden = !toggle.checked;
+    const same = toggle.checked === saved.ramCache && (!toggle.checked || limit.valueAsNumber === saved.limitMiB);
+    submit.disabled = same || form.inert;
+    showCacheUsage(usage, same && toggle.checked && latest, saved.limitMiB);
+  }
+  function monitor() {
+    stop?.();
+    latest = null;
+    sync();
+    if (saved.ramCache) stop = watchTransfers(
+      signal => api('/server/cache-usage', 'GET', undefined, signal),
+      snapshot => { latest = snapshot; sync(); },
+      () => { latest = null; sync(); }, 3000);
+  }
+  monitor();
+  form.addEventListener('input', () => { error.textContent = ''; sync(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const epoch = viewEpoch;
+    const options = { ramCache: toggle.checked, limitMiB: toggle.checked ? limit.valueAsNumber : saved.limitMiB };
+    error.textContent = '';
+    form.inert = true;
+    setBusy(form, true);
+    try {
+      await api('/server/performance', 'POST', options);
+      if (!state || viewEpoch !== epoch) return;
+      state.performance = saved = options;
+      limit.value = saved.limitMiB;
+      if (form.isConnected) monitor();
+      toast('Cache settings saved.');
+    } catch (e) { error.textContent = e.message; }
+    finally { form.inert = false; setBusy(form, false); sync(); }
+  });
+  return () => stop?.();
 }
 
 function renderSettings() {
@@ -514,8 +665,20 @@ function renderSettings() {
   let webPortHint = 'This page will reopen on the new port when the web UI is ready.';
   if (state.webPort == null) webPortHint = 'The web listener is managed by the server’s hosting configuration.';
   else if (!canChangeWebPort) webPortHint = 'To change this port, open the console directly from the BijouShare Server tray icon.';
-  return heading('Settings', 'Manage device enrollment, server identity, listening ports, and administrator access.') +
-    `<div class="settings-grid">${renderServerIdentity()}${renderConnectionLink()}` +
+  return heading('Settings', 'Manage server identity, client access and performance.') +
+    `<div class="settings-grid">${renderServerIdentity()}${renderConnectionLink(true)}` +
+    `<section class="panel"><div class="panel-title"><h2>${icon('layers')}File read cache</h2></div>
+      <form id="ram-cache" class="password-form">
+        <label class="perf-option"><span><span id="ram-label">Cache in RAM</span>
+          <span class="hint" id="ram-hint">Reuse frequently read data across authorized clients while the file is open.</span></span>
+          <input type="checkbox" role="switch" name="ramCache" aria-labelledby="ram-label" aria-describedby="ram-hint" aria-controls="ram-options" ${state.performance?.ramCache ? 'checked' : ''}></label>
+        <div id="ram-options" hidden>
+          <label for="ram-limit">Cache limit (MiB)</label>
+          <input id="ram-limit" name="limitMiB" type="number" min="16" max="8192" required value="${escapeHtml(state.performance?.limitMiB ?? 256)}">
+          <div class="cache-usage" id="ram-usage" hidden></div>
+        </div>
+        <p id="ram-error" class="error" role="alert"></p><button class="primary" type="submit" disabled>Save cache settings</button>
+      </form></section>` +
     `<section class="panel"><div class="panel-title"><h2>${icon('devices')}Device enrollment</h2></div>
       <form id="device-enrollment" class="password-form">
         <label class="check"><input type="checkbox" id="invite-only" name="inviteOnly" aria-describedby="enrollment-hint" ${state.inviteOnly ? 'checked' : ''}>Invite only</label>
@@ -530,12 +693,12 @@ function renderSettings() {
       </form></section>` +
     `<div class="panel"><div class="panel-title"><h2>${icon('server')}Server name</h2></div><form id="rename-server" class="password-form">
       <label>Display name<input name="name" required maxlength="100" pattern="[A-Za-z0-9\\-]+" spellcheck="false" value="${escapeHtml(state.serverName)}" aria-describedby="rename-hint"></label>
-      <p id="rename-hint" class="hint">Clients see the new folder name when they reconnect. Existing links and fingerprints stay valid.</p>
+      <p id="rename-hint" class="hint">Use letters, numbers and dashes. The folder name changes on reconnect. Links and fingerprints stay valid.</p>
       <p id="rename-error" class="error" role="alert"></p><button class="primary" type="submit">Save name</button></form></div>` +
     `<section class="panel"><div class="panel-title"><h2>${icon('link')}Listening ports</h2></div>
       <form id="server-ports" class="password-form">
         <label for="file-port">File service port</label><input id="file-port" name="filePort" type="number" min="1" max="65535" required value="${escapeHtml(state.filePort)}" aria-describedby="file-port-hint">
-        <p id="file-port-hint" class="hint">Allow this TCP port through your firewall. Clients will need the new port to reconnect.</p>
+        <p id="file-port-hint" class="hint">Clients use this TCP port to connect. Update your firewall and saved links if you change it.</p>
         <label for="web-port">Web UI port</label><input id="web-port" name="webPort" type="number" min="1" max="65535" ${canChangeWebPort ? 'required' : 'disabled'} value="${escapeHtml(state.webPort)}" aria-describedby="web-port-hint">
         <p id="web-port-hint" class="hint">${webPortHint}</p>
         <p id="ports-error" class="error" role="alert"></p><button class="primary" type="submit">Save ports</button>
@@ -550,37 +713,59 @@ function renderSettings() {
 function render() {
   if (location.hash === '#permissions') history.replaceState(history.state, '', '#groups');
   const requested = location.hash.slice(1) || 'overview';
+  if (requested !== 'shares') shareSearch = shareType = '';
   tab = tabs.includes(requested) ? requested : 'overview';
   const label = tab[0].toUpperCase() + tab.slice(1);
   document.querySelectorAll('[data-tab]').forEach(link => {
     link.classList.toggle('active', link.dataset.tab === tab);
     if (link.dataset.tab === tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   });
-  const pendingCount = state.pendingDevices.filter(device => !device.rejected).length;
-  const deviceLink = document.querySelector('[data-tab="devices"]');
-  let badge = deviceLink.querySelector('.nav-badge');
-  if (pendingCount && !state.inviteOnly) {
-    if (!badge) { badge = document.createElement('span'); badge.className = 'nav-badge'; deviceLink.append(badge); }
-    badge.textContent = pendingCount; badge.setAttribute('aria-label', `${pendingCount} pending device ${pendingCount === 1 ? 'request' : 'requests'}`);
-  } else if (badge) badge.remove();
-  $('#server-name').textContent = state.serverName;
-  $('#server-name').title = serverFolderName();
-  $('#crumb').textContent = label; document.title = `${state.serverName} · ${label} · BijouShare`;
+  $('#crumb').textContent = label;
+  updateSidebar();
   const renderers = {
     federation: federationPage, overview: renderOverview, groups: renderGroupWorkspace,
     shares: () => heading('Shares', 'Choose which files, network services, VPNs, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
       (state.storageAccount ? `<p class="hint">Windows accesses these paths as <strong>${escapeHtml(state.storageAccount)}</strong>. This account needs NTFS write access on each folder where devices can create files or folders.</p>` : ''),
     devices: renderDeviceWorkspace, invites: renderInvites, activity: renderActivity, settings: renderSettings
   };
-  stopTransferMonitor?.();
+  disposeView?.();
   $('#content').innerHTML = renderers[tab]();
-  stopTransferMonitor = tab === 'overview' ? monitorOverview() : tab === 'federation' ? bindFederation() : null;
-  if (tab === 'activity') showActivity();
-  if (tab === 'settings') bindRetention();
+  if (tab === 'devices' || tab === 'invites') {
+    const notice = document.createElement('p');
+    notice.id = 'access-notice';
+    notice.className = 'callout';
+    notice.hidden = true;
+    notice.setAttribute('role', 'status');
+    $('#content .page-heading').after(notice);
+  }
+  disposeView = null;
+  if (tab === 'overview') disposeView = monitorOverview();
+  else if (tab === 'federation') disposeView = bindFederation();
+  else if (tab === 'shares') bindShareFilters();
+  else if (tab === 'activity') disposeView = showActivity();
+  else if (tab === 'settings') {
+    bindRetention();
+    disposeView = bindRamCache();
+  }
   $('#device-enrollment')?.addEventListener('submit', changeEnrollment);
+  $('#link-host-form')?.addEventListener('submit', saveLinkHost);
   $('#rename-server')?.addEventListener('submit', changeServerName);
   $('#server-ports')?.addEventListener('submit', changeServerPorts);
   $('#password-form')?.addEventListener('submit', changePassword);
+}
+
+function updateSidebar() {
+  const pendingCount = state.pendingDevices.filter(device => !device.rejected).length;
+  const deviceLink = document.querySelector('[data-tab="devices"]');
+  let badge = deviceLink.querySelector('.nav-badge');
+  if (pendingCount && !state.inviteOnly) {
+    if (!badge) { badge = document.createElement('span'); badge.className = 'nav-badge'; deviceLink.append(badge); }
+    badge.textContent = pendingCount;
+    badge.setAttribute('aria-label', `${pendingCount} pending device ${pendingCount === 1 ? 'request' : 'requests'}`);
+  } else if (badge) badge.remove();
+  $('#server-name').textContent = state.serverName;
+  $('#server-name').title = serverFolderName();
+  document.title = `${state.serverName} · ${$('#crumb').textContent} · BijouShare`;
 }
 
 function field(name, label, value = '', hint = '') {
@@ -590,7 +775,7 @@ function field(name, label, value = '', hint = '') {
 
 function inviteGroupFields() {
   const groups = state.groups.filter(group => !group.isAdministrator && !group.inherited);
-  return `<fieldset class="memberships"><legend>Group memberships</legend><div class="check-grid">${groups.map(group => `<label class="check"><input type="checkbox" name="group" value="${group.id}">${escapeHtml(group.name)}</label>`).join('') || '<p class="hint">Create a custom group to include permissions in an invite.</p>'}</div></fieldset><p class="hint">Administrator can only be assigned directly to a device. An invite with no groups grants no file access.</p>`;
+  return `<fieldset class="memberships"><legend>Group memberships</legend><div class="check-grid">${groups.map(group => `<label class="check"><input type="checkbox" name="group" value="${group.id}">${escapeHtml(group.name)}</label>`).join('') || '<p class="hint">Create a custom group to include permissions in an invite.</p>'}</div></fieldset><p class="hint">Administrator can only be assigned directly to a device. An invite without groups enrolls a device without granting access to shares.</p>`;
 }
 
 function openEditor(title, fields, save, buttonLabel = 'Save changes') {
@@ -605,7 +790,7 @@ function localDateTime(value) {
 }
 
 function createInvite() {
-  openEditor('Create invite', field('name', 'Invite name', '', 'A label for keeping track of this invitation.') + inviteGroupFields() +
+  openEditor('Create invite', field('name', 'Invite name') + inviteGroupFields() +
     `<div class="invite-limits"><fieldset><legend>Number of uses</legend><label class="check"><input type="checkbox" name="unlimitedUses">Unlimited uses</label><label for="invite-max-uses">Use limit</label><input id="invite-max-uses" name="maxUses" type="number" min="1" max="1000000" step="1" value="1" required><p class="hint">Each newly enrolled device uses one. Reconnecting an enrolled device uses none.</p></fieldset><fieldset><legend>Expiration</legend><label class="check"><input type="checkbox" name="neverExpires">Never expires</label><label for="invite-expires">Expires at</label><input id="invite-expires" name="expiresUtc" type="datetime-local" value="${localDateTime(Date.now() + 7 * 24 * 60 * 60 * 1000)}" required><p class="hint">Shown in your local time zone. The server checks expiration on enrollment.</p></fieldset></div>`,
     async form => {
       const values = new FormData(form);
@@ -614,14 +799,16 @@ function createInvite() {
       const expires = values.has('neverExpires') ? null : new Date(values.get('expiresUtc'));
       if (expires !== null && (!Number.isFinite(expires.getTime()) || expires.getTime() <= Date.now())) throw new Error('Choose an expiration in the future, or select Never expires.');
       const invite = await api('/invites', 'POST', { name: values.get('name').trim(), groupIds: values.getAll('group'), maxUses, expiresUtc: expires?.toISOString() ?? null });
-      return { message: 'Invite created. Copy its code before closing the details.', invite };
+      return { invite };
     }, 'Create invite');
 }
 
 function updateConnectionLink() {
   const host = $('#connection-host');
   if (!host) return;
-  connectionHost = host.value;
+  const connectionHost = host.value.trim();
+  const save = $('#link-host-form button');
+  if (save) save.disabled = host.readOnly || connectionHost === state.linkHost;
   const localOnly = isLoopbackAddress(connectionHost);
   $('#connection-local-warning').hidden = !localOnly;
   host.setAttribute('aria-describedby', 'connection-host-hint' + (localOnly ? ' connection-local-warning' : ''));
@@ -631,19 +818,42 @@ function updateConnectionLink() {
     $('#connection-link').removeAttribute('aria-disabled'); $('#connection-error').textContent = '';
     $('[data-copy-connection]').disabled = false;
   } catch (error) {
+    if (save) save.disabled = true;
     $('#connection-uri').textContent = ''; $('#connection-link').removeAttribute('href');
     $('#connection-link').setAttribute('aria-disabled', 'true'); $('#connection-error').textContent = error.message;
     $('[data-copy-connection]').disabled = true;
   }
 }
 
+async function saveLinkHost(event) {
+  event.preventDefault();
+  const form = event.currentTarget, host = form.querySelector('input'), epoch = viewEpoch;
+  if (host.readOnly || form.querySelector('button').disabled) return;
+  host.readOnly = true;
+  setBusy(form, true);
+  try {
+    const result = await api('/server/link-host', 'POST', {linkHost:host.value.trim()});
+    if (!state || epoch !== viewEpoch) return;
+    state.linkHost = host.value = result.linkHost;
+    if (form.isConnected) updateConnectionLink();
+    toast('Address saved for new links.');
+  } catch (error) {
+    if (form.isConnected) $('#connection-error').textContent = error.message;
+  } finally {
+    host.readOnly = false;
+    setBusy(form, false);
+    form.querySelector('button').disabled = host.value.trim() === state?.linkHost;
+  }
+}
+
 function updateInviteLink() {
   if (!state || !$('#invite-result').open) return;
-  const localOnly = isLoopbackAddress($('#invite-link-host').value);
+  $('#invite-copy-status').textContent = '';
+  const localOnly = isLoopbackAddress($('#invite-link-host').value.trim());
   $('#invite-local-warning').hidden = !localOnly;
   $('#invite-link-host').setAttribute('aria-describedby', 'invite-host-hint' + (localOnly ? ' invite-local-warning' : ''));
   try {
-    const uri = connectionUri($('#invite-link-host').value, $('#invite-code').value);
+    const uri = connectionUri($('#invite-link-host').value.trim(), $('#invite-code').value);
     $('#invite-uri').value = uri; $('#open-invite-link').href = uri;
     $('#open-invite-link').removeAttribute('aria-disabled'); $('#invite-link-error').textContent = '';
     $('[data-copy-invite-link]').disabled = false;
@@ -656,21 +866,27 @@ function updateInviteLink() {
 
 function showCreatedInvite(invite) {
   $('#invite-code').value = invite.code;
-  $('#invite-link-host').value = connectionHost;
-  $('#invite-result').showModal(); updateInviteLink(); $('#invite-code').focus(); $('#invite-code').select();
+  $('#invite-link-host').value = state.linkHost ?? '';
+  $('#invite-result').showModal();
+  updateInviteLink();
+  ($('#invite-uri').value ? $('[data-copy-invite-link]') : $('#invite-link-host')).focus();
 }
 
 async function copyField(selector, label) {
   const field = $(selector), value = field.value ?? field.textContent;
+  function notify(message) {
+    if ($('#invite-result').open) $('#invite-copy-status').textContent = message;
+    else toast(message);
+  }
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
     await navigator.clipboard.writeText(value);
-    toast(`${label} copied.`);
+    notify(`${label} copied.`);
   } catch {
     if (field.select) { field.focus(); field.select(); }
     else { const range = document.createRange(); range.selectNodeContents(field); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); }
-    try { if (document.execCommand('copy')) { toast(`${label} copied.`); return; } } catch { /* Keep the text selected for manual copying. */ }
-    toast(`Copy the selected ${label.toLowerCase()} with Ctrl+C.`);
+    try { if (document.execCommand('copy')) { notify(`${label} copied.`); return; } } catch { /* Keep the text selected for manual copying. */ }
+    notify(`Copy the selected ${label.toLowerCase()} with Ctrl+C.`);
   }
 }
 
@@ -687,6 +903,8 @@ $('#editor-form').addEventListener('change', event => {
   }
 });
 function clearInviteDetails() {
+  $('#invite-code-details').open = false;
+  $('#invite-copy-status').textContent = '';
   $('#invite-code').value = ''; $('#invite-uri').value = ''; $('#invite-link-host').value = '';
   $('#open-invite-link').removeAttribute('href'); $('#invite-link-error').textContent = '';
 }
@@ -745,12 +963,24 @@ function editShare(id) {
       <label for="printer-queue">Server printer queue</label><select id="printer-queue" name="queueName" required aria-describedby="printer-status"></select>
       <span id="printer-status" class="hint" role="status"></span>
     </fieldset>` +
-    `<label class="check"><input type="checkbox" name="enabled" ${share.enabled ? 'checked' : ''}>Enabled</label>`;
+    `<label class="check"><input type="checkbox" name="enabled" ${share.enabled ? 'checked' : ''}>Enabled</label>
+     <details class="share-advanced">
+       <summary>${icon('chevron')}Advanced settings<span id="active-options"></span></summary>
+       <label class="perf-option"><span><span id="compression-label">Compression</span>
+         <span class="hint" id="compression-hint"></span></span>
+         <input type="checkbox" role="switch" name="compression" aria-labelledby="compression-label" aria-describedby="compression-hint compression-warning" ${share.compression ? 'checked' : ''}></label>
+       <p id="compression-warning" class="address-warning" hidden>Encrypted packet sizes can reveal patterns. Avoid compression for sensitive data.</p>
+       <fieldset class="share-fields" data-share-kind="filesystem">
+         <label class="perf-option"><span><span id="prefetch-label">Allow adaptive prefetching</span>
+           <span class="hint" id="prefetch-hint">Windows clients that opt in can read ahead during sequential access.</span></span>
+           <input type="checkbox" role="switch" name="prefetch" aria-labelledby="prefetch-label" aria-describedby="prefetch-hint" ${share.prefetch ? 'checked' : ''}></label>
+       </fieldset>
+     </details>`;
   openEditor(`${existing ? 'Edit' : 'Add'} share`, fields, async form => {
     const values = new FormData(form);
     const name = values.get('name').trim();
     if (!name) throw new Error('Enter a name with at least one non-space character.');
-    const common = { id: share.id, name, enabled: values.has('enabled') };
+    const common = { id: share.id, name, enabled: values.has('enabled'), compression: values.has('compression') };
     const kind = values.get('kind') ?? share.kind;
     if (kind === 'printer') {
       if (!values.get('queueName')) throw new Error('Select an installed printer queue.');
@@ -761,7 +991,7 @@ function editShare(id) {
       const subnet = `${values.get('vpnAddress').trim()}/${values.get('vpnPrefix')}`;
       await api(`/vpns/${share.id}`, 'PUT', {...common, subnet});
     } else {
-      await api(`/shares/${share.id}`, 'PUT', {...common, localPath: values.get('localPath').trim()});
+      await api(`/shares/${share.id}`, 'PUT', {...common, localPath: values.get('localPath').trim(), prefetch: values.has('prefetch')});
     }
     return 'Changes saved.';
   });
@@ -791,9 +1021,24 @@ function editShare(id) {
     } catch (error) { status.textContent = error.message; }
     finally { loading = false; }
   }
+  const { compression, prefetch } = $('#editor-form').elements;
+  function updateOptions() {
+    const kind = $('#share-kind')?.value ?? share.kind;
+    $('#active-options').textContent = activeOptions({kind, compression:compression.checked, prefetch:prefetch.checked});
+    $('#compression-warning').hidden = !compression.checked;
+    $('#compression-hint').textContent = {
+      filesystem: 'Reduce bandwidth for reads and writes. Reopen files to apply changes.',
+      network: 'Compress new connections before BijouShare encrypts them. Services that already use TLS, such as HTTPS, usually see little benefit.',
+      printer: 'Reduce the size of new print jobs before encryption.',
+      vpn: 'Reduce bandwidth for new VPN sessions. Extra processing can add latency.'
+    }[kind];
+  }
+  compression.addEventListener('change', updateOptions);
+  prefetch.addEventListener('change', updateOptions);
   function showKind(kind) {
     for (const fields of $('#editor-fields').querySelectorAll('[data-share-kind]'))
       fields.hidden = fields.disabled = fields.dataset.shareKind !== kind;
+    updateOptions();
     if (kind === 'printer') void loadQueues();
   }
   showKind(share.kind);
@@ -880,7 +1125,13 @@ $('#editor-form').addEventListener('submit', async event => {
   const form = event.currentTarget;
   let savedMessage = null, savedResult = null;
   editorBusy = true; setBusy(form, true); $('#editor-error').textContent = '';
-  try { savedResult = await editorSave(form); savedMessage = typeof savedResult === 'string' ? savedResult : savedResult.message; $('#editor').close(); await reload(); toast(savedMessage); }
+  try {
+    savedResult = await editorSave(form);
+    savedMessage = typeof savedResult === 'string' ? savedResult : savedResult.message ?? 'Invite created.';
+    $('#editor').close();
+    await reload();
+    if (!savedResult.invite) toast(savedMessage);
+  }
   catch (error) {
     if (savedMessage) toast(`${savedMessage} The list could not be refreshed. ${error.message}`);
     else if ($('#editor').open) $('#editor-error').textContent = error.message;
@@ -892,21 +1143,27 @@ function closeEditor() { if (!editorBusy) $('#editor').close(); }
 $('#editor').addEventListener('cancel', event => { if (editorBusy) event.preventDefault(); });
 $('#close-editor').addEventListener('click', closeEditor);
 $('#cancel-editor').addEventListener('click', closeEditor);
-$('#editor').addEventListener('cancel', event => { if (editorBusy) event.preventDefault(); });
 
 async function changeServerName(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  const name = form.elements.name.value;
+  const input = form.elements.name, epoch = viewEpoch;
+  if (input.readOnly) return;
+  const name = input.value;
   const error = $('#rename-error');
   error.textContent = '';
+  input.readOnly = true;
   setBusy(form, true);
   try {
     await api('/server/name', 'POST', {name});
-    await reload();
+    if (!state || epoch !== viewEpoch) return;
+    state.serverName = name;
+    input.defaultValue = name;
+    updateSidebar();
+    if (form.isConnected) $('.server-folder-name').textContent = serverFolderName();
     toast('Server name updated.');
   } catch (exception) { error.textContent = exception.message; }
-  finally { setBusy(form, false); }
+  finally { input.readOnly = false; setBusy(form, false); }
 }
 
 async function changeEnrollment(event) {
@@ -928,12 +1185,11 @@ async function changeEnrollment(event) {
     if (!state || viewEpoch !== epoch) return;
     // Saving can expire or replace existing requests. Refresh the badge and list too.
     Object.assign(state, settings);
-    try { if (!await reload()) return; }
+    try { if (!await reload(true)) return; }
     catch {
       if (state && viewEpoch === epoch) toast('Settings saved. Refresh to update device requests.');
       return;
     }
-    if (tab === 'settings') $('#invite-only').focus({ preventScroll: true });
     toast(saved.replaced ? `Settings saved. Requests replaced: ${saved.replaced}.` : 'Enrollment settings saved.');
   } catch (exception) {
     if (error.isConnected) error.textContent = exception.message;
@@ -983,8 +1239,6 @@ async function changeServerPorts(event) {
     if (state) {
       state.filePort = saved.filePort;
       fileInput.defaultValue = String(saved.filePort);
-      const hint = $('#connection-host-hint');
-      if (hint) hint.textContent = `Use an address the client can reach on port ${saved.filePort}.`;
       updateConnectionLink();
       updateInviteLink();
     }

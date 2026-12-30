@@ -1,0 +1,131 @@
+[
+  {
+    "version": "3.0.7",
+    "changes": [
+      {
+        "title": "Android updates from your server",
+        "description": "Server setup now includes a signed Android app alongside the Windows client. Install Android 3.0.7 manually once to receive future updates in the app. Windows updates work as before."
+      }
+    ]
+  },
+  {
+    "version": "3.0.6",
+    "changes": [
+      {
+        "title": "More reliable file operations on Windows",
+        "description": "Improved saving over existing files, handling file locks, updating attributes and closing files after an interruption. Update the server as well to get the full set of fixes."
+      },
+      {
+        "title": "Keep your place in the console",
+        "description": "Refreshing connections keeps server cards in place. The console gives clearer feedback when an invitation expires or a connection needs attention."
+      },
+      {
+        "title": "Android VPN recovery",
+        "description": "If you also use Android, update the server and Android app to 3.0.6 so a joined VPN can reconnect after a network change. Install the Android APK separately."
+      }
+    ]
+  },
+  {
+    "version": "3.0.5",
+    "changes": [
+      {
+        "title": "Start warming the cache on the first launch",
+        "description": "With the encrypted disk cache on, the first read can now save a copy. Frequently reused blocks take priority over one-time downloads. This can speed up the next launch while BijouShare is running."
+      },
+      {
+        "title": "Reuse game files and mapped data",
+        "description": "With a 3.0.5 server, the client can reuse program files, DLLs, mapped pages and prefetched game assets. The server checks access and content before reuse, so you still need a connection."
+      }
+    ]
+  },
+  {
+    "version": "3.0.4",
+    "changes": [
+      {
+        "title": "More reliable loading for apps and games",
+        "description": "When Windows loads a program, a DLL or pages from a mapped file, BijouShare reads those bytes directly from the server. Caching, compression and prefetching stay available for ordinary file reads. Transfers stay encrypted."
+      },
+      {
+        "title": "Keep reading when the disk cache is busy",
+        "description": "Other reads can go straight to the server while the cache is busy. Simultaneous reads of identical data can reuse the same cached copy. This may use more bandwidth when the disk is busy."
+      },
+      {
+        "title": "Fewer delays when apps share files",
+        "description": "The server releases cache locks when apps finish using a file and still handles late reads from Windows. Update the server to 3.0.4 too for the full fix."
+      }
+    ]
+  },
+  {
+    "version": "3.0.3",
+    "changes": [
+      {
+        "title": "Review updates before installing",
+        "description": "When an update is ready, choose Review changes to see what it includes. You can read the notes offline, including changes from any versions you skipped."
+      },
+      {
+        "title": "Install the version you reviewed",
+        "description": "If another release replaces the one you were reading, the client asks you to review it before you install. You can still let Windows install the latest verified update at the next restart."
+      }
+    ]
+  },
+  {
+    "version": "3.0.2",
+    "changes": [
+      {
+        "title": "See how your disk cache is working",
+        "description": "Device settings shows the space in use and how often the cache saves a download. If the folder becomes unavailable, reads continue from the server and you can retry caching."
+      },
+      {
+        "title": "Keep useful files in the cache",
+        "description": "Changing prefetch settings keeps cached data. Turning off caching, changing the folder or size limit, or closing the client clears it."
+      },
+      {
+        "title": "More reliable file reads",
+        "description": "The client checks that cached data is current and that you still have access. If a cached block disappears during a read, the client fetches it from the server."
+      },
+      {
+        "title": "Easier connections from invite links",
+        "description": "Server administrators can save the address clients should use. New links use that address automatically and existing connections keep working."
+      }
+    ]
+  },
+  {
+    "version": "3.0.1",
+    "changes": [
+      {
+        "title": "Download less when you reopen files",
+        "description": "Under Device settings → File performance, choose a local folder and space limit for encrypted copies of frequently read data. You still need a connection to the server."
+      },
+      {
+        "title": "Read ahead on long files",
+        "description": "Adaptive prefetching can speed up sequential reads and archive extraction. Turn it on in File performance if the server allows it for the share."
+      },
+      {
+        "title": "Save bandwidth on supported shares",
+        "description": "Administrators can enable compression separately for files, network services, printers and VPNs. The client skips compression when it would save too little data. Caching, prefetching and compression are off by default."
+      }
+    ]
+  },
+  {
+    "version": "3.0.0",
+    "changes": [
+      {
+        "title": "Reach shares on linked servers",
+        "description": "A connected server can introduce other servers that share files and services with your device. The client tries a direct connection first and can use the original server as a relay when allowed."
+      },
+      {
+        "title": "Manage linked servers from your drive",
+        "description": "You can hide a linked server from a drive and restore it later. Each server still controls access to its own shares."
+      }
+    ]
+  },
+  {
+    "version": "2.11.1",
+    "changes": [
+      {
+        "title": "Simpler Windows setup",
+        "description": "The full client installer includes Dokan for new installations. Automatic updates keep your installed driver."
+      }
+    ]
+  }
+]

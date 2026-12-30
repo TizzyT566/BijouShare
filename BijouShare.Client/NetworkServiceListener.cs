@@ -320,11 +320,13 @@ internal sealed class NetworkServiceListener
                     await remote.SendAsync(new RpcRequest
                     {
                         Operation = "OpenNetworkService", RequestId = 1, Handle = service.Id, NetworkProtocol = protocol,
+                        AcceptCompression = remote.SupportsCompression,
                         RelayVersion = version, RelayTicket = ticket, RelayReceived = received
                     }, cancel);
                     var reply = await remote.ReceiveAsync<RpcResponse>(cancel);
                     if (reply.Error != null) throw new RemoteException(reply.Error);
                     ValidateOpenReply(reply, version, ticket);
+                    remote.CompressRelay = remote.SupportsCompression && reply.Compression;
                     return new(socket, remote, reply);
                 }
                 catch

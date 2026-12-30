@@ -10,6 +10,18 @@ function formatTransferSize(bytes) {
   return transferNumber.format(bytes) + ' ' + units[unit];
 }
 
+function showCacheUsage(host, usage, limitMiB) {
+  host.hidden = !usage || !Number.isFinite(usage.usedBytes) || !Number.isFinite(usage.hits);
+  if (host.hidden) return;
+  if (!host.children.length)
+    host.innerHTML = '<span></span><span></span><progress aria-label="Cache space used"></progress>';
+  const [space, hits, bar] = host.children;
+  bar.max = limitMiB * 1048576;
+  bar.value = usage.usedBytes;
+  space.textContent = formatTransferSize(bar.value) + ' of ' + formatTransferSize(bar.max) + ' used';
+  hits.textContent = transferBytes.format(usage.hits) + (usage.hits === 1 ? ' cache hit' : ' cache hits');
+}
+
 class TransferChart {
   constructor(host, title, {headingLevel = 2} = {}) {
     host.classList.add('transfer-chart');
@@ -108,13 +120,13 @@ class TransferChart {
 }
 
 // Each visible view owns one poller and disposes it when it leaves the screen.
-function watchTransfers(load, apply, onError) {
+function watchTransfers(load, apply, onError, interval = 1000) {
   let stopped = false, timer = 0, request = null;
   async function poll() {
     if (stopped || document.hidden || request) return;
     request = new AbortController();
     const started = performance.now();
-    let delay = 1000;
+    let delay = interval;
     try {
       const snapshot = await load(request.signal);
       if (!request.signal.aborted) apply(snapshot);

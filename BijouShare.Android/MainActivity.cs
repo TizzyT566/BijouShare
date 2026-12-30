@@ -26,10 +26,15 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
     private LinearLayout content = null!, navigation = null!;
     private ScrollView scroll = null!;
     private Button refresh = null!;
+    private TextView workStatus = null!;
     private ProgressBar progress = null!;
     private Tab tab;
     private string? incoming;
     private bool busy, foreground, ready;
+    private bool checking, checkAgain;
+    private NetworkWatch? network;
+    private long previousNetwork, pausedAt, lastCheck;
+    private CancellationTokenSource? ticker;
     private Document? folder;
     private VpnSetting? pendingVpn;
     private Document? pendingUpload;
@@ -97,13 +102,16 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
 
     private void UpdateRefresh(string status = "Refresh")
     {
-        bool compact = Compact;
-        refresh.Enabled = !busy;
-        refresh.Text = compact ? "" : status;
+        bool working = busy || checking && folder == null;
+        if (!busy && working) status = "Checking servers";
+        refresh.Enabled = !working;
+        refresh.Text = Compact ? "" : status;
         refresh.ContentDescription = refresh.TooltipText = status;
         progress.ContentDescription = status;
-        refresh.Visibility = Phone.Client.Configured && !(compact && busy) ? ViewStates.Visible : ViewStates.Gone;
-        progress.Visibility = compact && busy ? ViewStates.Visible : ViewStates.Gone;
+        refresh.Visibility = Phone.Client.Configured && !working ? ViewStates.Visible : ViewStates.Gone;
+        progress.Visibility = working ? ViewStates.Visible : ViewStates.Gone;
+        workStatus.Text = status;
+        workStatus.Visibility = working && busy && !Compact ? ViewStates.Visible : ViewStates.Gone;
     }
 
     private async void Work(Func<CancellationToken, Task> work, Action? finished = null, string status = "Working…")
@@ -141,6 +149,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         Label(header, $"v{package.VersionName}", 13, flex: true).SetPadding(Dp(8), Dp(5), 0, 0);
         refresh = ActionButton(header, "Refresh", Reload, icon: Icons.bs_refresh);
         refresh.SetTextColor(Muted);
+        workStatus = Label(header, "", 13);
         progress = new ProgressBar(this) { Visibility = ViewStates.Gone };
         int inset = Dp(13);
         progress.SetPadding(inset, inset, inset, inset);
@@ -157,18 +166,39 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         Guard(() =>
         {
             if (state == null) Capture(Intent);
+            if (state != null && Phone.Client.Configured)
+            {
+                if (Enum.TryParse<Tab>(state.GetString("tab"), out var saved)) tab = saved;
+                if (tab == Tab.Drives && state.GetString("folder") is { } path)
+                {
+                    var document = Document.Parse(path);
+                    if (Phone.Client.Current.Servers.Any(s => s.Id == document.Site && s.Drive == document.Drive))
+                        folder = document;
+                }
+                if (state.GetString("vpnSite") is { } site && state.GetString("vpnId") is { } vpn &&
+                    state.GetString("vpnName") is { } name && state.GetString("vpnSubnet") is { } subnet)
+                    pendingVpn = new(Guid.Parse(site), Guid.Parse(vpn), name, subnet);
+            }
             if (state?.GetString("upload") is { } up) pendingUpload = Document.Parse(up);
             if (state?.GetString("download") is { } down)
                 pendingDownload = new Item(Document.Parse(down), "", false, 0, 0, 0);
             Render();
             ready = true;
-            _ = Tick(lifetime.Token);
         });
     }
 
     protected override void OnSaveInstanceState(Bundle state)
     {
         base.OnSaveInstanceState(state);
+        state.PutString("tab", tab.ToString());
+        if (folder is { } current) state.PutString("folder", current.ToString());
+        if (pendingVpn is { } vpn)
+        {
+            state.PutString("vpnSite", vpn.Site.ToString());
+            state.PutString("vpnId", vpn.Id.ToString());
+            state.PutString("vpnName", vpn.Name);
+            state.PutString("vpnSubnet", vpn.Subnet);
+        }
         if (pendingUpload is { } up) state.PutString("upload", up.ToString());
         if (pendingDownload is { } down) state.PutString("download", down.Doc.ToString());
     }
@@ -193,18 +223,36 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
     {
         base.OnResume();
         foreground = true;
+        if (Phone.Updates is { } updates) updates.Changed += UpdateChanged;
         Guard(() =>
         {
             if (!ready || !Phone.Client.Configured) return;
+            if (lastCheck == 0) Phone.CheckUpdates();
+            WatchNetwork();
+            var now = SystemClock.ElapsedRealtime();
+            var wake = pausedAt != 0 && (now - pausedAt >= 60_000 || previousNetwork != network?.NetworkId);
             Services.Apply(this);
+            UpdateTicker();
+            if (wake) Phone.Client.PrepareAfterWake();
+            if (!busy) UpdateRefresh();
             if (incoming != null) ShowInvite();
-            else if (!busy && folder == null && tab != Tab.Device) Reload();
+            if (folder == null && (wake || checkAgain || lastCheck == 0 || now - lastCheck >= 15_000))
+            {
+                if (!checking || wake) CheckServers();
+            }
+            else if (folder == null && !busy) Render(true);
         });
     }
 
     protected override void OnPause()
     {
         foreground = false;
+        if (Phone.Updates is { } updates) updates.Changed -= UpdateChanged;
+        pausedAt = SystemClock.ElapsedRealtime();
+        previousNetwork = network?.NetworkId ?? 0;
+        network?.Dispose();
+        network = null;
+        UpdateTicker();
         base.OnPause();
     }
 
@@ -214,14 +262,36 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         base.OnDestroy();
     }
 
-    private async Task Tick(CancellationToken stop)
+    private void WatchNetwork()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        while (await timer.WaitForNextTickAsync())
+        network ??= new NetworkWatch(this, () => Guard(() =>
         {
-            if (stop.IsCancellationRequested) return;
-            if (foreground) onTick?.Invoke();
+            if (!foreground || network == null) return;
+            Phone.Client.PrepareAfterWake();
+            if (network.Available) CheckServers();
+            else if (folder == null) Render(true);
+        }));
+    }
+
+    private async void UpdateTicker()
+    {
+        if (!foreground || onTick == null)
+        {
+            ticker?.Cancel();
+            ticker = null;
+            return;
         }
+        if (ticker != null) return;
+        using var active = ticker = new CancellationTokenSource();
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(active.Token))
+                if (foreground && !active.IsCancellationRequested) onTick?.Invoke();
+        }
+        catch (System.OperationCanceledException) when (active.IsCancellationRequested) { }
+        catch (Exception ex) { Fail(ex); }
+        finally { if (ticker == active) ticker = null; }
     }
 
 #pragma warning disable CS0618, CA1422 // Classic windows and Activity results are supported back to Android 10.
@@ -262,14 +332,55 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
     private void Reload()
     {
         if (folder != null) { Render(true); return; }
-        Work(Phone.Client.RefreshAsync, () => { if (folder == null) Render(true); }, "Checking…");
+        CheckServers();
+    }
+
+    // A slow server shouldn't block browsing, accepting an invite or using other
+    // servers. Batch partial results to avoid rebuilding the view per reply.
+    private async void CheckServers()
+    {
+        if (checking) { checkAgain = true; return; }
+        checkAgain = false;
+        if (Phone.Client.Current.Servers.Length == 0) return;
+        checking = true;
+        if (!busy) UpdateRefresh();
+        int pending = 0;
+        void Progress()
+        {
+            if (Interlocked.Exchange(ref pending, 1) == 0)
+                content.PostDelayed(() =>
+                {
+                    if (Interlocked.Exchange(ref pending, 0) == 1 && foreground && folder == null && tab != Tab.Device)
+                        Guard(() => Render(true));
+                }, 250);
+        }
+        try
+        {
+            await Task.Run(() => Phone.Client.RefreshAsync(lifetime.Token, Progress), lifetime.Token);
+            lastCheck = SystemClock.ElapsedRealtime();
+            Phone.CheckUpdates();
+        }
+        catch (Exception ex) { if (!lifetime.IsCancellationRequested) Fail(ex); }
+        finally
+        {
+            Interlocked.Exchange(ref pending, 0);
+            checking = false;
+            if (foreground && !lifetime.IsCancellationRequested)
+            {
+                if (!busy) UpdateRefresh();
+                if (folder == null) Guard(() => Render(true));
+                if (checkAgain) CheckServers();
+            }
+        }
     }
 
     private void Navigate(Tab destination, Document? directory = null)
     {
+        bool firstCheck = tab == Tab.Device && destination != Tab.Device && lastCheck == 0 && !checking;
         tab = destination;
         folder = directory;
         Render();
+        if (firstCheck) CheckServers();
     }
 
     private void Render(bool keep = false)
@@ -279,6 +390,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         scroll.Visibility = browsing ? ViewStates.Gone : ViewStates.Visible;
         fileList.Visibility = browsing ? ViewStates.Visible : ViewStates.Gone;
         if (!browsing && fileList.Adapter != null) fileList.Adapter = null;
+        StopBrowsing();
         fileHeader.RemoveAllViews();
         content.RemoveAllViews();
         onTick = null;
@@ -299,7 +411,11 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             {
                 var name = input.Text?.Trim() ?? "";
                 DirectoryClient.CheckName(name);
-                Work(_ => { Phone.Client.Initialize(name); return Task.CompletedTask; }, () => Render());
+                Work(_ => { Phone.Client.Initialize(name); return Task.CompletedTask; }, () =>
+                {
+                    if (foreground) WatchNetwork();
+                    Render();
+                });
             }, true, true);
             return;
         }
@@ -315,7 +431,9 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             case Tab.VPN: Networks(data); break;
             case Tab.Device: Account(data); break;
         }
-        if (y > 0) scroll.Post(() => scroll.ScrollTo(0, y));
+        UpdateTicker();
+        int rendered = page;
+        if (y > 0) scroll.Post(() => { if (rendered == page) scroll.ScrollTo(0, y); });
     }
 
     private void ShowInvite()
@@ -350,6 +468,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             "Connect", () =>
             {
                 Phone.Client.Connect(drive.Id, link);
+                Services.Apply(this);
                 Navigate(Tab.Drives);
                 Reload();
             });
@@ -402,12 +521,13 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
                 var open = Expand(line, true);
                 Icon(open, Icons.bs_server, 21, 11, tint: Muted);
                 var info = Expand(open);
-                var server = site.Name ?? site.Location;
+                var server = data.ServerLabel(site);
                 Label(info, server, 16, true);
                 if (site.Name != null) Label(info, site.Location, 13);
                 var meta = Stack(info, true);
                 meta.SetPadding(0, Dp(3), 0, 0);
-                if (state is { Failure: null })
+                if (network?.Available == false) Label(meta, "Offline", 13, flex: true);
+                else if (state is { Failure: null })
                 {
                     Icon(meta, Icons.bs_check, 15, 4);
                     Label(meta, state.Route, 12, true);
@@ -415,11 +535,10 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
                 }
                 else Label(meta, state?.Failure ?? "Connecting…", 13, flex: true);
                 Icon(open, Icons.bs_next, 17, tint: Muted);
-                Tappable(open, $"Open {server}. {site.Location}. {state?.Failure ?? state?.Route ?? "Connecting"}",
+                var status = network?.Available == false ? "Offline" : state?.Failure ?? state?.Route ?? "Connecting";
+                Tappable(open, $"Open {server}. {site.Location}. {status}",
                     () => OpenServer(site));
-                IconAction(line, Icons.bs_info, "Server info for " + server, () => Confirm(server,
-                    $"{site.Location}\n\nPinned fingerprint\n{site.Pin}\n\nDisconnecting removes this connection and its saved network services and VPNs.",
-                    "Disconnect", () => { Phone.Client.Disconnect(site.Id); Services.Apply(this); Render(); }));
+                IconAction(line, Icons.bs_info, "Server info for " + server, () => ServerDetails(site));
             }
             Divider(card, 4);
             var link = Stack(card, true);
@@ -429,5 +548,28 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             Label(link, "Connect server", 14, true);
             Tappable(link, "Connect server to " + drive.Name, () => ConnectServer(drive));
         }
+    }
+
+    private void ServerDetails(Site site)
+    {
+        var server = Phone.Client.Current.ServerLabel(site);
+        var body = Stack();
+        body.SetPadding(Dp(22), Dp(12), Dp(22), Dp(6));
+        if (site.Name != null) Label(body, site.Location);
+        if (network?.Available == false) Label(body, "Offline");
+        else if (Phone.Client.Catalogs.GetValueOrDefault(site.Id) is { } catalog)
+            Label(body, catalog.Failure ?? $"{catalog.Route}  ·  {catalog.Milliseconds:N0} ms");
+        Fingerprint(body, "Pinned fingerprint", site.Pin);
+        var viewport = new ScrollView(this);
+        viewport.AddView(body, Fill, Fit);
+        new AlertDialog.Builder(this)!.SetTitle(server)!.SetView(viewport)!
+            .SetNeutralButton("Disconnect", (_, _) => Confirm($"Disconnect {server}?",
+                "This removes the server and its saved network services and VPNs from this device.", "Disconnect", () =>
+                {
+                    Phone.Client.Disconnect(site.Id);
+                    Services.Apply(this);
+                    Render(true);
+                }))!
+            .SetPositiveButton("Done", (_, _) => { })!.Show();
     }
 }

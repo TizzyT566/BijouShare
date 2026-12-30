@@ -4,8 +4,9 @@ using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
-public sealed record NetworkServiceShare(Guid Id, string Name, string Host, int Port, NetworkServiceProtocol Protocol, bool Enabled);
-internal sealed record NetworkServiceTarget(string Host, int Port, NetworkServiceAccess Permissions);
+public sealed record NetworkServiceShare(Guid Id, string Name, string Host, int Port, NetworkServiceProtocol Protocol, bool Enabled,
+    bool Compression = false);
+internal sealed record NetworkServiceTarget(string Host, int Port, NetworkServiceAccess Permissions, bool Compression = false);
 
 public sealed partial class StateStore
 {
@@ -85,6 +86,6 @@ public sealed partial class StateStore
             throw new UnauthorizedAccessException();
         var access = NetworkAccess(state, current, service.Id);
         if (access == NetworkServiceAccess.None) throw new UnauthorizedAccessException();
-        return new NetworkServiceTarget(service.Host, service.Port, access);
+        return new NetworkServiceTarget(service.Host, service.Port, access, service.Compression);
     });
 }

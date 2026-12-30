@@ -252,6 +252,10 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
 
     internal void RequestRefresh() => StartProbes(queue: true);
 
+    // A reconnect can fail during admission or relay setup while the original file lease is still valid.
+    private static bool IsTemporaryDisconnect(string? error) =>
+        error is "Disconnected" or "ServerBusy" or "GenerationChanged" or "RelayUnavailable";
+
     private List<Task> StartProbes(bool queue = false, bool retryOnly = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
@@ -259,8 +263,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         foreach (var target in Volatile.Read(ref targets))
             if (target.VerificationToken.IsCancellationRequested)
                 ReplaceConnection(target);
-        return Volatile.Read(ref targets).Where(target => !retryOnly ||
-            Volatile.Read(ref target.Status).Error is "Waiting" or "Disconnected" or "Timeout").Select(target =>
+        return Volatile.Read(ref targets).Where(target => !retryOnly || NeedsRetry(Volatile.Read(ref target.Status).Error)).Select(target =>
         {
             lock (target.Gate)
             {
@@ -269,6 +272,8 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
                 return target.Probe;
             }
         }).ToList();
+
+        static bool NeedsRetry(string? error) => error is "Waiting" or "Timeout" || IsTemporaryDisconnect(error);
     }
 
     // Probe every endpoint independently. A slow/offline endpoint cannot delay mounting a healthy one.
@@ -426,7 +431,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             if (Volatile.Read(ref target.Removed) != 0 || Volatile.Read(ref disposed) != 0 || target.VerificationToken.IsCancellationRequested)
                 return;
             target.FailureRevision++;
-            if (error is "Disconnected" or "Timeout" or "ServerBusy")
+            if (error == "Timeout" || IsTemporaryDisconnect(error))
             {
                 if (target.Status.Connected && target.AuthenticatedIdentity is not null)
                 {
@@ -532,7 +537,8 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             if (!handles.TryRemove(request.Handle, out _))
                 throw new RemoteException("InvalidHandle");
             try { return await Forward(target, forwarded, mapped.Generation, route.Identity, linked.Token); }
-            catch (Exception ex) when (ex is OperationCanceledException or RemoteException { Code: "Disconnected" or "Timeout" or "OutcomeUnknown" })
+            catch (Exception ex) when (ex is OperationCanceledException || ex is RemoteException remote &&
+                (remote.Code is "Timeout" or "OutcomeUnknown" || IsTemporaryDisconnect(remote.Code)))
             {
                 RememberClose(mapped);
                 throw;
@@ -648,7 +654,9 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             // Only a fresh successful probe may restore an offline root folder.
             return result;
         }
-        catch (RemoteException ex) when (ex.Code is "Disconnected" or "ServerBusy" or "DeviceBlocked" or "DeviceRejected" or "PendingApproval" or "EnrollmentReplaced" or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or "HybridUnavailable" or "ServerLinkRequired")
+        catch (RemoteException ex) when (IsTemporaryDisconnect(ex.Code) || ex.Code is "DeviceBlocked" or "DeviceRejected" or
+            "PendingApproval" or "EnrollmentReplaced" or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or
+            "HybridUnavailable" or "ServerLinkRequired")
         {
             MarkUnavailable(target, ex.Code);
             throw;

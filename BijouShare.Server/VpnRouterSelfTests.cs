@@ -47,7 +47,7 @@ internal static class VpnRouterSelfTests
 
     internal static async Task RunAsync(ServerOptions options, StateStore store, FileServer server, Action<bool, string> check, CancellationToken token)
     {
-        var first = new VpnShare(Guid.NewGuid(), "Game VPN", "10.89.0.0/29", true);
+        var first = new VpnShare(Guid.NewGuid(), "Game VPN", "10.89.0.0/29", true, Compression: true);
         var second = new VpnShare(Guid.NewGuid(), "Other VPN", "10.89.0.8/29", true);
         var tiny = new VpnShare(Guid.NewGuid(), "Single lease", "10.89.0.16/30", true);
         var subnet = VpnSubnet.Parse(first.Subnet);
@@ -121,6 +121,27 @@ internal static class VpnRouterSelfTests
         check(subnet.IsHost(left) && subnet.IsHost(right) && left != right,
             "DHCP offers and acknowledges distinct non-reserved VPN addresses");
         await Rejected(player, first, "VpnAlreadyJoined", "A second VPN connection cannot take over a live lease");
+        using (var phone = new Member(store, players))
+        using (var initial = await Connect(phone))
+        {
+            var join = Guid.NewGuid();
+            async Task<uint> MobileJoin(SecureTransport connection, Guid handoverId) =>
+                (await VpnDhcp.LeaseAsync(connection, first.Id, subnet, phone.Device.PublicIdentity,
+                    token, datagrams: false, handoverId: handoverId)).Address;
+            var ip = await MobileJoin(initial, join);
+            using var unrelated = await Connect(phone);
+            try { await MobileJoin(unrelated, Guid.NewGuid()); check(false, "Incorrect VPN handover ID accepted"); }
+            catch (RemoteException ex) when (ex.Code == "VpnAlreadyJoined")
+            {
+                await Delivered(initial, b, Packet(ip, right, 49002, 8088), "Another join cannot interrupt the active phone");
+            }
+            using var resumed = await Connect(phone);
+            check(await MobileJoin(resumed, join) == ip && await Closed(initial),
+                "Mobile handover keeps the same address and retires the old tunnel");
+            await Delivered(resumed, b, Packet(ip, right, 49003, 8088), "The replacement VPN tunnel carries authorized packets");
+            await resumed.SendAsync(new RelayFrame([], true), token);
+            check(await Closed(resumed), "Leaving a resumed VPN releases the tunnel");
+        }
         using (var bad = await Connect(player))
         {
             var xid = VpnDhcp.Transaction();
@@ -140,6 +161,7 @@ internal static class VpnRouterSelfTests
         using var c = await Connect(player);
         using var d = await Connect(host);
         var left2 = await Join(c, player, second);
+        check(a.CompressRelay && b.CompressRelay && !c.CompressRelay, "The same device negotiates compression separately for each VPN");
         var right2 = await VpnDhcp.JoinAsync(d, second.Id, VpnSubnet.Parse(second.Subnet), host.Device.PublicIdentity, token,
             acceptEcho: false);
         await Send(c, Echo(left2, right2));
@@ -304,7 +326,7 @@ internal static class VpnRouterSelfTests
     internal static async Task GameTrafficAsync(ServerOptions options, StateStore store, FileServer server,
         Action<bool, string> check, List<object>? results, CancellationToken token)
     {
-        var vpn = new VpnShare(Guid.NewGuid(), "Datagram test", "10.117.82.0/28", true);
+        var vpn = new VpnShare(Guid.NewGuid(), "Datagram test", "10.117.82.0/28", true, Compression: results == null);
         var subnet = VpnSubnet.Parse(vpn.Subnet);
         var group = new AppGroup(Guid.NewGuid(), "Datagram members");
         var game = new VpnPortRule("Game UDP", true, NetworkServiceProtocol.Udp, null, 8088, false);
@@ -397,6 +419,14 @@ internal static class VpnRouterSelfTests
             }
             await Measure(true);
             check(true, "Encrypted UDP carries game updates and permitted replies through the actual VPN router");
+            if (results == null)
+            {
+                var full = Packet(left, right, 54000, 8088, length: 1280);
+                long bytesBefore = a.BytesEncrypted;
+                check(a.CompressRelay && sender.TrySend(full) &&
+                    (await incoming.Reader.ReadAsync(ready.Token)).SequenceEqual(full) && a.BytesEncrypted - bytesBefore < full.Length,
+                    "A compressible game datagram uses fewer encrypted bytes and retains its exact packet contents");
+            }
             check(!sender.TrySend(Packet(left, subnet.Broadcast, 52000, 8088)) &&
                 !sender.TrySend(Packet(left, right, 52000, 8088, tcp: true)) &&
                 !sender.TrySend(Packet(left, right, 52000, 8088, length: VpnPacket.Mtu)),

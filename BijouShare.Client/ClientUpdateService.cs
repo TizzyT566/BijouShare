@@ -11,6 +11,9 @@ namespace BijouShare.Client;
 // protected volume outside user profiles. The manifest is committed last.
 internal sealed class ClientUpdateCache(string directory, byte[] publicKey)
 {
+    internal static ClientUpdateCache Installed() =>
+        new(Path.Combine(AppContext.BaseDirectory, "PendingUpdate"), ClientRelease.InstalledKey());
+
     internal string Package => Path.Combine(directory, ClientRelease.PackageFile);
     private string Signature => Path.Combine(directory, ClientRelease.ManifestFile);
     private string Incoming => Path.Combine(directory, "incoming.tmp");
@@ -38,6 +41,15 @@ internal sealed class ClientUpdateCache(string directory, byte[] publicKey)
         using var input = File.OpenRead(Package);
         if (!release.Matches(input)) throw new InvalidDataException("The staged update is corrupt.");
         return release;
+    }
+
+    internal ClientChangelog[] ReadChangelog(Version installed, Version expected)
+    {
+        // Keep the verified MSI pinned against replacement while reading its notes.
+        using var pin = File.OpenRead(Package);
+        if (Pending(installed)?.Version != expected)
+            throw new InvalidDataException("The pending update changed.");
+        return ClientChangelog.ReadPackage(Package, installed, expected);
     }
 
     internal async Task StageAsync(byte[] manifest, Stream source, Version floor, Func<bool> enabled, CancellationToken token)
@@ -95,7 +107,7 @@ internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, I
         {
             using var identity = WindowsIdentity.GetCurrent();
             if (!identity.IsSystem || !UpdatePolicy.Installed) return;
-            cache = new(Path.Combine(AppContext.BaseDirectory, "PendingUpdate"), ClientRelease.InstalledKey());
+            cache = ClientUpdateCache.Installed();
             cache.Prepare();
             // Let SCM finish starting this service before launching an MSI that
             // stops and replaces it. Don't create session workers in the gap.

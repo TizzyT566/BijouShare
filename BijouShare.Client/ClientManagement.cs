@@ -38,12 +38,21 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
     {
         var drives = settings.DriveSnapshot();
         var primary = drives.FirstOrDefault();
+        var servers = settings.ServerSnapshot();
+        var parentNames = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var server in servers)
+            if (server.TrustedServerId is { } id)
+                parentNames.TryAdd(id, server.PresentedServerName);
+        var cache = settings.Cache;
         return new
         {
             settings.DeviceId,
             settings.DeviceName,
             settings.SetupComplete,
+            settings.Performance,
+            cacheUsage = cache == null ? null : new { cache.UsedBytes, cache.Hits },
             pendingLinks = PendingLinks.Snapshot(),
+            pendingUpdate = UpdatePolicy.Installed && UpdatePolicy.Enabled ? UpdatePolicy.Pending?.ToString() : null,
             mountPoint = primary,
             canOfferElevatedAccess = MountAliasPipe.CanOfferElevatedAccess,
             drives = drives.Select(mountPoint =>
@@ -65,7 +74,7 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
             cryptoProvider = HybridKem.ProviderName,
             cryptoSupported = HybridKem.IsSupported && System.Security.Cryptography.SHA3_256.IsSupported,
             availableDriveLetters = AvailableDriveLetters().Except(drives).ToArray(),
-            servers = settings.ServerSnapshot().Select(endpoint =>
+            servers = servers.Select(endpoint =>
             {
                 var status = connections.StatusFor(endpoint);
                 return new
@@ -76,7 +85,7 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
                     serverName = endpoint.PresentedServerName ?? endpoint.Federation?.Name,
                     endpoint.ParentId,
                     hiddenChildren = endpoint.HiddenChildren.Count,
-                    parentName = endpoint.ParentId == null ? null : settings.ServerSnapshot().FirstOrDefault(p => p.TrustedServerId == endpoint.ParentId)?.PresentedServerName,
+                    parentName = endpoint.ParentId == null ? null : parentNames.GetValueOrDefault(endpoint.ParentId),
                     directAddresses = endpoint.Federation?.Addresses,
                     route = status.Connected ? endpoint.Route : null,
                     pingMs = endpoint.PingMs,

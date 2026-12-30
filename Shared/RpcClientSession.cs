@@ -17,6 +17,8 @@ public sealed class RpcClientSession : IDisposable
     private Exception? failure;
     internal Exception? Failure => Volatile.Read(ref failure);
     public bool BinaryPayloads => transport.BinaryPayloads;
+    internal bool SupportsReadOptions => transport.SupportsReadOptions;
+    internal bool SupportsExtendedReadHash => transport.SupportsExtendedReadHash;
     public bool SupportsNetworkServices => transport.SupportsNetworkServices;
     internal bool RenewalDue => transport.RenewalDue;
     internal async Task WaitForRenewalAsync()
@@ -42,6 +44,15 @@ public sealed class RpcClientSession : IDisposable
 
     public async Task<RpcResponse> CallAsync(RpcRequest request, CancellationToken token)
     {
+        var compress = request.FileCompression && transport.SupportsCompression;
+        if (!transport.SupportsReadOptions && (request.ArchiveReadAhead || request.IfReadHash != null || request.BypassReadCache))
+            request = request with { ArchiveReadAhead = false, PrefetchBytes = 0, IfReadHash = null, BypassReadCache = false };
+        // Recovery can move a request to a different transport. Older servers
+        // reject conditional reads paired with direct I/O or a prefetch window.
+        else if (request.IfReadHash != null && request.ExtendedRead && !transport.SupportsExtendedReadHash)
+            request = request with { IfReadHash = null };
+        if (request.FileCompression && (!compress || request.Operation != "Read"))
+            request = request with { FileCompression = false };
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, shutdown.Token);
         if (!transport.BinaryPayloads)
         {
@@ -64,8 +75,15 @@ public sealed class RpcClientSession : IDisposable
         await window.WaitAsync(linked.Token);
         long id = 0;
         var completion = new TaskCompletionSource<RpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        byte[]? compressed = null;
         try
         {
+            if (compress && request is { Operation: "Write", Data: not null })
+            {
+                compressed = FilePayload.Compress(request.Data.AsSpan(request.DataOffset, request.DataCount));
+                if (compressed != null)
+                    request = request with { BrotliLength = request.DataCount, Data = compressed, DataOffset = 0, BorrowedCount = -1 };
+            }
             await sendOrder.WaitAsync(linked.Token);
             try
             {
@@ -84,10 +102,34 @@ public sealed class RpcClientSession : IDisposable
             // Each caller copies and clears its own frame while the receive loop
             // continues decrypting other replies. Never expose pooled memory.
             var payload = response.ReceivedPayload;
+            if (response.ReadUnchanged)
+            {
+                if (request is not { Operation: "Read", IfReadHash.Length: 32 } || response.Length <= 0 ||
+                    response.Length > request.ReadLimit || payload.Array != null || response.BrotliLength != 0 ||
+                    response.ArchiveReadAhead != request.ArchiveReadAhead)
+                    throw new InvalidDataException("Unexpected cache confirmation.");
+                return response;
+            }
+            if (request.Operation == "Read")
+            {
+                // Validate the exact requested window before allocating or expanding a reply.
+                var limit = response.ArchiveReadAhead ? request.ReadLimit : request.Count;
+                if (response.ArchiveReadAhead && !request.ArchiveReadAhead || payload.Count > limit || response.BrotliLength > limit)
+                    throw new InvalidDataException("Server returned more bytes than requested.");
+            }
+            if (response.BrotliLength != 0)
+            {
+                int length = response.BrotliLength;
+                if (!request.FileCompression || !FilePayload.ValidSizes(payload.Count, length))
+                    throw new InvalidDataException("Unexpected compressed file data.");
+                var bytes = target.IsEmpty ? new byte[length] : null;
+                try { FilePayload.Expand(payload.AsSpan(), bytes != null ? bytes : target.Span[..length]); }
+                catch (ArgumentException e) { throw new InvalidDataException("Invalid compressed file data.", e); }
+                return response with { Data = bytes, DirectReadCount = bytes == null ? length : -1, ReceivedPayload = default, BrotliLength = 0 };
+            }
             if (payload.Array is null) return response;
             if (target.IsEmpty)
                 return response with { Data = payload.AsSpan().ToArray(), ReceivedPayload = default };
-            if (payload.Count > target.Length) throw new InvalidDataException("Server returned more bytes than requested.");
             payload.AsSpan().CopyTo(target.Span);
             return response with { DirectReadCount = payload.Count, ReceivedPayload = default };
         }
@@ -102,6 +144,7 @@ public sealed class RpcClientSession : IDisposable
         }
         finally
         {
+            if (compressed != null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(compressed);
             pending.TryRemove(id, out _);
             // A cancellation can race delivery. Seal the completion first. A
             // rejected reply stays with the receiver, an accepted one is ours.

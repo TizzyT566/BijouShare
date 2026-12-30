@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Android.App;
 using Android.Content;
@@ -9,6 +10,7 @@ using Android.OS;
 using Android.Systems;
 using BijouShare.Client;
 using BijouShare.Shared;
+using Environment = System.Environment;
 
 namespace BijouShare.Mobile;
 
@@ -27,10 +29,33 @@ public sealed class TunnelService : VpnService
         internal uint Address;
         internal bool Gateway;
         internal Channel<byte[]>? Outgoing;
+        private long activeUntil;
+        private TaskCompletionSource? waiting;
+
+        // A dormant game path would otherwise wake the radio four times per
+        // second. Traffic in either direction travels on the authenticated TCP
+        // tunnel until the UDP probes establish two-way reachability again.
+        internal void Observe(ReadOnlySpan<byte> packet)
+        {
+            if (!VpnGamePath.Eligible(packet, Subnet)) return;
+            Volatile.Write(ref activeUntil, Environment.TickCount64 + 30_000);
+            Interlocked.Exchange(ref waiting, null)?.TrySetResult();
+        }
+
+        internal Task WaitForTraffic(CancellationToken token)
+        {
+            if (Volatile.Read(ref activeUntil) > Environment.TickCount64) return Task.CompletedTask;
+            var wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref waiting, wake);
+            // Don't miss a packet that raced publishing the waiter.
+            return Volatile.Read(ref activeUntil) > Environment.TickCount64 ? Task.CompletedTask : wake.Task.WaitAsync(token);
+        }
     }
 
     private readonly object gate = new();
     private readonly List<Peer> peers = [];
+    private NetworkWatch? watch;
+    private int latestStart;
     private ParcelFileDescriptor? adapter;
     private string installed = "";
     private volatile bool stopping;
@@ -54,10 +79,11 @@ public sealed class TunnelService : VpnService
 
     public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
     {
-        Services.Foreground(this, 11, "Private VPN routes active");
         if (!Phone.Client.Configured || Prepare(this) != null) { StopSelf(); return StartCommandResult.NotSticky; }
+        Services.Foreground(this, 11, "Private VPN connections");
         lock (gate)
         {
+            latestStart = startId;
             var wanted = Phone.Client.Current.Networks;
             foreach (var old in peers.Where(p => !wanted.Contains(p.Setting)).ToArray())
             {
@@ -70,15 +96,16 @@ public sealed class TunnelService : VpnService
                 try
                 {
                     CheckNetwork(this, network, peers.Select(p => p.Setting));
+                    var changes = watch ??= new NetworkWatch(this);
                     var peer = new Peer(network);
                     peers.Add(peer);
-                    _ = Task.Run(() => Run(peer));
+                    _ = Task.Run(() => Run(peer, changes));
                 }
                 catch (Exception ex) { Services.Tunnels[network] = DirectoryClient.Describe(ex); }
             }
             try { Rebuild(); }
             catch (Exception) { StopSelf(); }
-            if (peers.Count == 0) StopSelf();
+            if (peers.Count == 0) { StopSelf(startId); return StartCommandResult.NotSticky; }
         }
         return StartCommandResult.Sticky;
     }
@@ -123,8 +150,14 @@ public sealed class TunnelService : VpnService
             var bytes = new byte[VpnPacket.Mtu + 1];
             while (Volatile.Read(ref adapter) == tunnel && !stopping)
             {
-                if (Os.Poll(watch, 500) == 0) continue;
-                var length = Os.Read(fd, bytes, 0, bytes.Length);
+                int length;
+                try
+                {
+                    if (Os.Poll(watch, 5000) == 0) continue;
+                    length = Os.Read(fd, bytes, 0, bytes.Length);
+                }
+                catch (ErrnoException ex) when (ex.Errno == OsConstants.Eintr || ex.Errno == OsConstants.Eagain)
+                { continue; }
                 if (length <= 0) break;
                 if (length is < 20 or > VpnPacket.Mtu) continue;
                 uint source = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(12));
@@ -142,18 +175,28 @@ public sealed class TunnelService : VpnService
         lock (gate) if (adapter == tunnel && !stopping) StopSelf();
     }
 
-    private async Task Run(Peer peer)
+    private async Task Run(Peer peer, NetworkWatch network)
     {
         var option = peer.Setting;
         var stop = peer.Stop.Token;
         int delay = 300;
         while (!stop.IsCancellationRequested)
         {
+            var change = network.Changed;
+            using var path = CancellationTokenSource.CreateLinkedTokenSource(stop, change);
+            var renew = false;
             try
             {
+                if (!network.Available)
+                {
+                    Services.Tunnels[option] = "Waiting for network";
+                    await Task.Delay(Timeout.Infinite, path.Token);
+                }
+                // A new Wi-Fi network might already use the selected VPN addresses.
+                CheckNetwork(this, option, []);
                 Services.Tunnels[option] = "Connecting";
                 var client = Phone.Client.For(option.Site);
-                using var dial = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                using var dial = CancellationTokenSource.CreateLinkedTokenSource(path.Token);
                 dial.CancelAfter(TimeSpan.FromSeconds(15));
                 var connection = await client.AuxiliaryAsync(dial.Token);
                 using var socket = connection.Socket;
@@ -161,13 +204,15 @@ public sealed class TunnelService : VpnService
                 var endpoint = (IPEndPoint)socket.Client.RemoteEndPoint!;
                 var gateway = Phone.Client.Catalogs.GetValueOrDefault(option.Site)?.Networks
                     .FirstOrDefault(x => x.Id == option.Id)?.GatewayStatus ?? true;
-                var (address, datagram) = await VpnDhcp.LeaseAsync(transport, option.Id, peer.Subnet, client.DeviceId, dial.Token, gateway);
+                var (address, datagram) = await VpnDhcp.LeaseAsync(transport, option.Id, peer.Subnet, client.DeviceId,
+                    dial.Token, gateway, handoverId: option.HandoverId);
+                dial.CancelAfter(Timeout.Infinite);
                 using var games = VpnGameClient.Open(endpoint, transport, option.Id, datagram, peer.Subnet, address);
                 var outgoing = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(128)
                     { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
                 lock (gate)
                 {
-                    stop.ThrowIfCancellationRequested();
+                    path.Token.ThrowIfCancellationRequested();
                     peer.Gateway = gateway;
                     peer.Address = address;
                     peer.Outgoing = outgoing;
@@ -175,22 +220,30 @@ public sealed class TunnelService : VpnService
                     Services.Tunnels[option] = VpnSubnet.Format(address);
                 }
                 delay = 300;
-                using var run = CancellationTokenSource.CreateLinkedTokenSource(transport.Retired);
+                using var run = CancellationTokenSource.CreateLinkedTokenSource(transport.Retired, change);
                 var token = run.Token;
                 async Task Send()
                 {
                     await foreach (var packet in outgoing.Reader.ReadAllAsync(token))
+                    {
+                        if (games != null) peer.Observe(packet);
                         if (games?.TrySend(packet) != true) await transport.SendAsync(new RelayFrame(packet), token);
+                    }
                 }
                 ValueTask Deliver(ReadOnlyMemory<byte> data, CancellationToken ct)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (!VpnPacket.AllowedAtAdapter(data.Span, peer.Subnet, address, true, gateway))
                         throw new InvalidDataException("Rejected a packet outside this VPN.");
+                    if (games != null) peer.Observe(data.Span);
                     lock (gate)
                     {
                         if (peer.Outgoing != outgoing || adapter == null || stop.IsCancellationRequested) return ValueTask.CompletedTask;
-                        try { Os.Write(adapter.FileDescriptor!, data.ToArray(), 0, data.Length); }
+                        try
+                        {
+                            if (!MemoryMarshal.TryGetArray(data, out var buffer)) buffer = new(data.ToArray());
+                            Os.Write(adapter.FileDescriptor!, buffer.Array!, buffer.Offset, buffer.Count);
+                        }
                         catch (ErrnoException e) when (e.Errno == OsConstants.Eagain) { }
                     }
                     return ValueTask.CompletedTask;
@@ -204,10 +257,11 @@ public sealed class TunnelService : VpnService
                         await Deliver(frame.Data, token);
                     }
                 }
-                var tasks = new[] { Send(), Receive(), games?.RunAsync(Deliver, token) ?? Task.Delay(Timeout.Infinite, token) };
+                var tasks = new[] { Send(), Receive(), games?.RunAsync(Deliver, token, peer.WaitForTraffic) ?? Task.Delay(Timeout.Infinite, token) };
                 var leaving = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var registration = stop.Register(() => leaving.TrySetResult());
                 await Task.WhenAny(tasks.Append(leaving.Task));
+                renew = transport.RetirementReason == "Expired";
                 if (stop.IsCancellationRequested)
                 {
                     outgoing.Writer.TryComplete();
@@ -221,22 +275,30 @@ public sealed class TunnelService : VpnService
             catch (Exception ex)
             {
                 if (stop.IsCancellationRequested) break;
-                Services.Tunnels[option] = ex is System.OperationCanceledException ? "Reconnecting" : DirectoryClient.Describe(ex);
-                if (ex is UnauthorizedAccessException or System.Security.Cryptography.CryptographicException or
-                    BijouShare.Shared.RemoteException { Code: "AccessDenied" or "DeviceBlocked" or "InviteRequired" })
+                if (change.IsCancellationRequested || renew) continue;
+                if (ex is ArgumentException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException or
+                    BijouShare.Shared.RemoteException { Code: "AccessDenied" or "DeviceBlocked" or "DeviceRejected" or
+                        "InviteRequired" or "InvalidParameter" or "PendingApproval" })
                 {
                     lock (gate)
                     {
-                        peer.Address = 0;
-                        try { Rebuild(); } catch (Exception) { StopSelf(); }
+                        // A dead entry would suppress future attempts after access is restored.
+                        if (peers.Remove(peer))
+                        {
+                            Services.Tunnels[option] = DirectoryClient.Describe(ex);
+                            try { Rebuild(); } catch (Exception) { StopSelf(latestStart); }
+                            if (peers.Count == 0) StopSelf(latestStart);
+                        }
                     }
                     break;
                 }
+                Services.Tunnels[option] = ex is System.OperationCanceledException ? "Reconnecting" : DirectoryClient.Describe(ex);
             }
             finally { lock (gate) peer.Outgoing = null; }
-            await Task.Delay(delay, stop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            delay = Math.Min(10000, delay * 2);
+            await Task.Delay(delay, path.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            delay = change.IsCancellationRequested ? 300 : Math.Min(30000, delay * 2);
         }
+        lock (gate) peer.Stop.Dispose();
     }
 
     public override void OnRevoke() { Shutdown(); base.OnRevoke(); }
@@ -245,12 +307,17 @@ public sealed class TunnelService : VpnService
     {
         lock (gate)
         {
+            if (stopping) return;
             stopping = true;
-            foreach (var peer in peers) peer.Stop.Cancel();
+            foreach (var peer in peers)
+            {
+                peer.Stop.Cancel();
+                Services.Tunnels.TryRemove(peer.Setting, out _);
+            }
             peers.Clear();
+            watch?.Dispose();
             adapter?.Close();
             adapter = null;
-            Services.Tunnels.Clear();
         }
     }
 }

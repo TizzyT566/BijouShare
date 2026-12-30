@@ -1,3 +1,4 @@
+using System.Buffers;
 using BijouShare.Shared;
 
 namespace BijouShare.Client;
@@ -6,13 +7,14 @@ namespace BijouShare.Client;
 internal readonly record struct Document(Guid Drive, Guid? Site = null, string Path = "")
 {
     internal bool Root => Path.Length == 0;
-    internal bool Share => !Root && !Path[1..].Contains('/');
+    internal bool Share => !Root && Path.IndexOf('/', 1) < 0;
     internal Document? Parent => Site == null ? null :
         Root ? new(Drive) : new(Drive, Site, Path[..Path.LastIndexOf('/')]);
     internal Document Child(string name)
     {
         if (Site == null || string.IsNullOrWhiteSpace(name) || name is "." or ".." ||
-            name.IndexOfAny(['/', '\\', ':', '\0']) >= 0 || name.Any(char.IsControl) ||
+            name.EndsWith('.') || name.EndsWith(' ') ||
+            name.AsSpan().IndexOfAny("/\\:\"<>|?*") >= 0 || name.Any(char.IsControl) ||
             name.Length > 255 || Path.Length + name.Length >= 2048)
             throw new ArgumentException("Use a single valid file name.");
         return new(Drive, Site, Path + "/" + name);
@@ -36,6 +38,9 @@ internal readonly record struct Document(Guid Drive, Guid? Site = null, string P
 internal sealed record Item(Document Doc, string Name, bool Directory, long Size, long Modified, Permission Rights)
 {
     public bool Has(Permission right) => Rights.HasFlag(right);
+    public bool CanRename => !Doc.Root && !Doc.Share && Has(Permission.Rename);
+    public bool CanDelete => !Doc.Root && !Doc.Share && Has(Permission.Delete);
+    public bool CanCopy => !Directory && Has(Permission.ReadData);
 }
 
 internal sealed class RemoteFiles(DirectoryClient owner)
@@ -58,7 +63,7 @@ internal sealed class RemoteFiles(DirectoryClient owner)
         return Row(doc, result.Response.Entry ?? throw new InvalidDataException());
     }
 
-    public async Task<List<Item>> List(Document doc, CancellationToken token = default)
+    public async Task<List<Item>> List(Document doc, CancellationToken stopAfterPage = default)
     {
         var rows = new List<Item>();
         if (doc.Site == null)
@@ -72,8 +77,12 @@ internal sealed class RemoteFiles(DirectoryClient owner)
         long offset = 0;
         while (true)
         {
+            // Abandon stale views between requests. Canceling a live RPC would
+            // tear down the transport shared with media players and other apps.
+            stopAfterPage.ThrowIfCancellationRequested();
             var reply = await conn.CallAsync(new() { Operation = "List", Path = doc.Root ? "/" : doc.Path,
-                Offset = offset, SearchPattern = "*" }, generation, token);
+                Offset = offset, SearchPattern = "*" }, generation);
+            stopAfterPage.ThrowIfCancellationRequested();
             generation = reply.Generation;
             var page = reply.Response;
             foreach (var item in page.Entries ?? throw new InvalidDataException())
@@ -85,18 +94,26 @@ internal sealed class RemoteFiles(DirectoryClient owner)
     }
 
     public async Task<RemoteFile> Open(Document doc, bool read, bool write, FileMode mode,
-        bool directory = false, bool delete = false, CancellationToken token = default)
+        bool directory = false, bool delete = false, CancellationToken token = default, bool append = false,
+        FileShare share = FileShare.ReadWrite | FileShare.Delete)
     {
-        if (doc.Root || doc.Share) throw new UnauthorizedAccessException();
+        // A share can itself be a file. Its contents can be edited when allowed,
+        // but the share entry can never be created, deleted or moved by a phone.
+        if (doc.Root || doc.Share && (directory || delete || mode is not (FileMode.Open or FileMode.Truncate)))
+            throw new UnauthorizedAccessException();
         var rpc = Connection(doc);
-        uint access = (read ? 1u : 0u) | (write ? 2u : 0u) | (delete ? 0x10000u : 0u);
+        // Open an existing file with append-only access. The server selects
+        // EOF under the write lock, even if the Android proxy supplies offset 0.
+        uint access = (read ? AccessMask.ReadData : 0u) | (delete ? AccessMask.Delete : 0u) |
+            (write ? append ? AccessMask.AppendData : AccessMask.WriteData : 0u);
         var reply = await rpc.CallAsync(new()
         {
             Operation = "Open", Path = doc.Path, Mode = mode, Directory = directory,
-            Access = access, Share = FileShare.ReadWrite | FileShare.Delete
+            Access = access, Share = share
         }, token: token);
         if (reply.Response.Handle == Guid.Empty) throw new InvalidDataException("Invalid file handle.");
-        var file = new RemoteFile(rpc, reply.Response.Handle, reply.Generation, owner.Meter);
+        var file = new RemoteFile(rpc, reply.Response.Handle, reply.Generation, owner.Meter,
+            reply.Response.Compression, reply.Response.Entry?.Length ?? 0);
         if (reply.Response.Entry?.IsDirectory != directory)
         {
             await file.DisposeAsync();
@@ -104,6 +121,16 @@ internal sealed class RemoteFiles(DirectoryClient owner)
         }
         return file;
     }
+
+    internal Task<RemoteFile> OpenDocument(Document doc, string? mode) => mode switch
+    {
+        "r" => Open(doc, true, false, FileMode.Open),
+        "rw" => Open(doc, true, true, FileMode.Open),
+        "w" or "wt" => Open(doc, false, true, FileMode.Truncate),
+        "rwt" => Open(doc, true, true, FileMode.Truncate),
+        "wa" => Open(doc, false, true, FileMode.Open, append: true),
+        _ => throw new IOException("Unsupported file mode.")
+    };
 
     public async Task Create(Document doc, bool folder, CancellationToken token = default)
     {
@@ -125,7 +152,8 @@ internal sealed class RemoteFiles(DirectoryClient owner)
     }
 }
 
-internal sealed class RemoteFile(RemoteConnection connection, Guid handle, long generation, TransferMeter meter) : IAsyncDisposable
+internal sealed class RemoteFile(RemoteConnection connection, Guid handle, long generation, TransferMeter meter,
+    bool compression, long openedLength) : IAsyncDisposable
 {
     private int closed;
     public async Task<RpcResponse> Command(RpcRequest request, CancellationToken token = default) =>
@@ -137,19 +165,23 @@ internal sealed class RemoteFile(RemoteConnection connection, Guid handle, long 
     public async Task<int> Read(long position, Memory<byte> data, CancellationToken token = default)
     {
         if (position < 0) throw new ArgumentOutOfRangeException(nameof(position));
-        if (data.IsEmpty) return 0;
-        var count = Math.Min(Wire.MaxChunk, data.Length);
-        var response = await Command(new() { Operation = "Read", Offset = position, Count = count,
-            ReadDestination = data[..count] }, token);
-        int size = response.DirectReadCount;
-        if (response.Data != null)
+        // ProxyFileDescriptorCallback requires the complete requested range
+        // unless EOF intervenes, including on short underlying filesystem reads.
+        int done = 0;
+        while (done < data.Length)
         {
-            size = response.Data.Length;
-            response.Data.CopyTo(data);
+            var count = Math.Min(Wire.MaxChunk, data.Length - done);
+            var target = data.Slice(done, count);
+            var response = await Command(new() { Operation = "Read", Offset = checked(position + done), Count = count,
+                ReadDestination = target, FileCompression = compression }, token);
+            int size = response.Data?.Length ?? response.DirectReadCount;
+            if ((uint)size > count) throw new InvalidDataException("Invalid read size.");
+            if (size == 0) break;
+            response.Data?.CopyTo(target);
+            meter.AddRead(size);
+            done += size;
         }
-        if ((uint)size > count) throw new InvalidDataException("Invalid read size.");
-        meter.AddRead(size);
-        return size;
+        return done;
     }
 
     public async Task Write(long position, byte[] data, int count, CancellationToken token = default)
@@ -159,12 +191,64 @@ internal sealed class RemoteFile(RemoteConnection connection, Guid handle, long 
         {
             var size = Math.Min(Wire.MaxChunk, count - done);
             var response = await Command(new() { Operation = "Write", Offset = checked(position + done),
-                Data = data, DataOffset = done, BorrowedCount = size }, token);
+                Data = data, DataOffset = done, BorrowedCount = size, FileCompression = compression }, token);
             if (response.Length < 1 || response.Length > size) throw new IOException("Invalid write acknowledgement.");
             done += (int)response.Length;
             meter.AddWrite(response.Length);
         }
     }
+
+    public async Task CopyFrom(Stream input, CancellationToken token)
+    {
+        // Android providers can return just a few KiB per read. Group those
+        // fragments into a single server write without buffering the entire file.
+        var buffer = ArrayPool<byte>.Shared.Rent(Wire.MaxChunk);
+        try
+        {
+            long position = 0;
+            while (true)
+            {
+                int count = await input.ReadAtLeastAsync(buffer.AsMemory(0, Wire.MaxChunk), Wire.MaxChunk,
+                    throwOnEndOfStream: false, cancellationToken: token);
+                if (count > 0) await Write(position, buffer, count, token);
+                if (count < Wire.MaxChunk) break;
+                position += count;
+            }
+            await Command(new() { Operation = "Flush" }, token);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
+    public async Task CopyTo(Stream output, CancellationToken token)
+    {
+        // Only a user-requested full copy pipelines reads. Proxy reads for
+        // players and editors always request precisely the range they ask for.
+        int capacity = (int)Math.Min(openedLength, 2 * Wire.MaxChunk);
+        var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+        try
+        {
+            long position = 0;
+            while (position < openedLength)
+            {
+                int count = (int)Math.Min(capacity, openedLength - position);
+                if (count > Wire.MaxChunk)
+                    await Task.WhenAll(Fill(position, buffer.AsMemory(0, Wire.MaxChunk)),
+                        Fill(position + Wire.MaxChunk, buffer.AsMemory(Wire.MaxChunk, count - Wire.MaxChunk)));
+                else await Fill(position, buffer.AsMemory(0, count));
+                await output.WriteAsync(buffer.AsMemory(0, count), token);
+                position += count;
+            }
+            await output.FlushAsync(token);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+
+        async Task Fill(long position, Memory<byte> data)
+        {
+            if (await Read(position, data, token) != data.Length)
+                throw new EndOfStreamException("The file changed during the copy. Save a new copy.");
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref closed, 1) == 0)

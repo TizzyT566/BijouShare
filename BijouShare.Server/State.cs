@@ -20,7 +20,13 @@ public sealed class ServerOptions
 }
 
 public sealed record AppGroup(Guid Id, string Name);
-public sealed record ExportShare(Guid Id, string Name, string LocalPath, bool Enabled);
+public sealed record ExportShare(Guid Id, string Name, string LocalPath, bool Enabled,
+    bool Compression = false, bool Prefetch = false)
+{
+    internal bool SameTarget(ExportShare other) => Id == other.Id && Name == other.Name &&
+        LocalPath == other.LocalPath && Enabled == other.Enabled;
+}
+public sealed record ServerPerformance(bool RamCache = false, int LimitMiB = 256);
 public sealed record AccessScope(string Path, Permission Allow, Permission Deny, bool Inherit);
 public sealed record AccessRule(Guid Id, Guid GroupId, Guid ShareId, string Path,
     Permission Allow, Permission Deny, bool Inherit)
@@ -78,11 +84,14 @@ public sealed class ServerState
     public int? FilePort { get; set; }
     public int? WebPort { get; set; }
     public bool InviteOnly { get; set; }
+    public ServerPerformance Performance { get; set; } = new();
     public int PendingLifetimeMinutes { get; set; } = 1440;
     public int MaxPendingPerAddress { get; set; } = 1;
     public AuditRetention AuditRetention { get; set; } = new(1, "months");
     public string ServerId { get; set; } = "";
     public string ServerName { get; set; } = "";
+    // Older profiles and command-line setup have no advertised address.
+    public string? LinkHost { get; set; }
     public string ServerPublicKey { get; set; } = "";
     public byte[] ProtectedServerPrivateKey { get; set; } = [];
     public string ServerMlKemPublicKey { get; set; } = "";
@@ -124,6 +133,7 @@ public sealed partial class StateStore
         get;
     }
     internal CryptoSessionRegistry Sessions { get; }
+    internal HotReadCache ReadCache { get; } = new();
 
     private readonly TimeProvider enrollmentClock;
     private DateTime EnrollmentNow => enrollmentClock.GetUtcNow().UtcDateTime;
@@ -240,6 +250,7 @@ public sealed partial class StateStore
             ArchiveReadGuard.WaitUntil(Volatile.Read(ref archiveReadDeadline));
             PrivateStorage.AtomicWrite(path, Wire.Encode(copy));
             Sessions.Reconcile(copy.Devices);
+            if (copy.Performance != state.Performance) ReadCache.Clear();
             state = copy;
             Interlocked.Increment(ref revision);
             return result;
@@ -744,11 +755,14 @@ public sealed partial class StateStore
             s.Vpns.Any(x => x is null) || s.Rules.Any(x => x is null) || s.Devices.Any(x => x is null) || s.PendingDevices.Any(x => x is null))
             throw new ArgumentException("State collections cannot be null or contain null entries.");
         ValidateEnrollmentPolicy(s.PendingLifetimeMinutes, s.MaxPendingPerAddress);
+        if (s.Performance is not { LimitMiB: >= 16 and <= 8192 })
+            throw new ArgumentException("Choose a RAM cache limit from 16 to 8192 MiB.");
         AuditRetention.Validate(s.AuditRetention);
         ValidateFederation(s);
         ValidateInvites(s);
         if (s.Printers.Count > 1024) throw new ArgumentException("A server can share up to 1,024 printers.");
         ValidateServerName(s.ServerName);
+        if (s.LinkHost != null) s.LinkHost = NormalizeLinkHost(s.LinkHost);
         if (string.IsNullOrEmpty(s.ServerPublicKey) || s.ProtectedServerPrivateKey is not { Length: > 0 and <= 4096 } ||
             string.IsNullOrEmpty(s.ServerMlKemPublicKey) || s.ProtectedServerMlKemSeed is not { Length: > 0 and <= 4096 })
             throw new ArgumentException("Missing server identity key material.");

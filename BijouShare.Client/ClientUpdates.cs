@@ -47,16 +47,20 @@ internal static class UpdatePolicy
         return true;
     }
 
-    internal static bool ValidAction(string action) => action is "enable" or "disable" or "install";
-    internal static int Configure(string action)
+    internal static bool ValidAction(string action, string? reviewed, Version? pending) =>
+        action == "install" ? pending != null && reviewed == pending.ToString() :
+        action is "enable" or "disable" && reviewed == null;
+
+    internal static int Configure(string action, string? reviewed)
     {
         using var identity = WindowsIdentity.GetCurrent();
-        if (!Installed || !ValidAction(action) ||
+        if (!Installed || !ValidAction(action, reviewed, Pending) ||
             !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return 1;
         if (action == "install")
         {
-            if (!Enabled || Pending is not { } pending) return 1;
-            Write("InstallNow", pending.ToString());
+            if (!Enabled) return 1;
+            // Record only the reviewed version, even if a download wins the race with UAC.
+            Write("InstallNow", reviewed!);
         }
         else
         {
@@ -66,14 +70,15 @@ internal static class UpdatePolicy
         return 0;
     }
 
-    internal static async Task<bool> RequestAsync(string action, CancellationToken token)
+    internal static async Task<bool> RequestAsync(string action, string? reviewed, CancellationToken token)
     {
-        if (!Installed || !ValidAction(action)) return false;
+        if (!Installed || !ValidAction(action, reviewed, Pending) || action == "install" && !Enabled) return false;
         var info = new ProcessStartInfo(MountAliasPipe.InstalledClient)
         {
             UseShellExecute = true, Verb = "runas", WorkingDirectory = AppContext.BaseDirectory,
-            Arguments = "--client-updates " + action, WindowStyle = ProcessWindowStyle.Hidden
+            ArgumentList = { "--client-updates", action }, WindowStyle = ProcessWindowStyle.Hidden
         };
+        if (reviewed != null) info.ArgumentList.Add(reviewed);
         using var process = Process.Start(info) ?? throw new IOException("Windows could not open update settings.");
         await process.WaitForExitAsync(token);
         return process.ExitCode == 0;
@@ -84,11 +89,44 @@ internal sealed class ClientUpdates(ClientSettings settings, ILoggerFactory logg
 {
     private volatile string? progress;
     private volatile string? failure;
-    internal object Snapshot() => new
+    private readonly Lock notesGate = new();
+    private Version? loadedVersion;
+    private ClientChangelog[]? notes;
+    private long retryNotesAfter;
+
+    internal object Snapshot()
     {
-        available = UpdatePolicy.Installed, enabled = UpdatePolicy.Enabled,
-        pending = UpdatePolicy.Pending?.ToString(), progress, error = failure, status = UpdatePolicy.Status
-    };
+        var available = UpdatePolicy.Installed;
+        var pending = available ? UpdatePolicy.Pending : null;
+        return new
+        {
+            available, enabled = UpdatePolicy.Enabled, current = ClientRelease.Current.ToString(),
+            pending = pending?.ToString(), changelog = pending == null ? null : ReadChangelog(pending),
+            progress, error = failure, status = UpdatePolicy.Status
+        };
+    }
+
+    // All user sessions can read the same verified package, including after a
+    // restart of the worker or a disconnect from the server that sent it.
+    private ClientChangelog[]? ReadChangelog(Version pending)
+    {
+        lock (notesGate)
+        {
+            if (pending == loadedVersion && (notes != null || Environment.TickCount64 < retryNotesAfter))
+                return notes;
+            loadedVersion = pending;
+            try { notes = ClientUpdateCache.Installed().ReadChangelog(ClientRelease.Current, pending); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or
+                CryptographicException or Win32Exception or System.Text.Json.JsonException or NotSupportedException or ArgumentException)
+            {
+                notes = null;
+                retryNotesAfter = Environment.TickCount64 + 30_000;
+                loggers.CreateLogger<ClientUpdates>().LogWarning("Could not read the changelog for {Version} ({Error}).",
+                    pending, e.GetType().Name);
+            }
+            return notes;
+        }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken token)
     {

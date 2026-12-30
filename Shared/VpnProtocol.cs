@@ -203,7 +203,7 @@ internal static class VpnDhcp
         (await LeaseAsync(transport, id, subnet, deviceId, token, acceptEcho, datagrams: false)).Address;
 
     internal static async Task<(uint Address, Guid DatagramId)> LeaseAsync(SecureTransport transport, Guid id, VpnSubnet subnet,
-        string deviceId, CancellationToken token, bool acceptEcho = true, bool datagrams = true)
+        string deviceId, CancellationToken token, bool acceptEcho = true, bool datagrams = true, Guid handoverId = default)
     {
         var xid = Transaction();
         var negotiate = datagrams && transport.SupportsVpnDatagrams;
@@ -215,10 +215,13 @@ internal static class VpnDhcp
                 Operation = type == Discover ? "OpenVpn" : "RequestVpnLease", RequestId = sequence,
                 VpnVersion = Version, Handle = id, AcceptVpnEcho = sequence == 1 && acceptEcho,
                 AcceptVpnDatagrams = sequence == 1 && negotiate,
+                    VpnHandoverId = sequence == 1 ? handoverId : Guid.Empty,
+                AcceptCompression = sequence == 1 && transport.SupportsCompression,
                 Data = Message(type, xid, deviceId, subnet, address)
             }, token);
             var reply = await transport.ReceiveAsync<RpcResponse>(token);
             if (reply.RequestId != sequence) throw new InvalidDataException("Unexpected DHCP response.");
+            if (sequence == 2) transport.CompressRelay = transport.SupportsCompression && reply.Compression;
             if (reply.Error != null) throw new RemoteException(reply.Error);
             if (reply.VpnVersion != Version || reply.Data is not { Length: 300 } data)
                 throw new InvalidDataException("Unsupported VPN response.");

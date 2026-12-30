@@ -1,6 +1,9 @@
 #requires -Version 7.6
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\bijoushare\installers'))
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\bijoushare\installers'),
+    [string]$AndroidApk
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -8,6 +11,9 @@ Set-StrictMode -Version Latest
 if (-not $IsWindows -or -not [Environment]::Is64BitProcess) { throw 'Build setup with 64-bit PowerShell on Windows.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $version = [string]([xml](Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw)).Project.PropertyGroup.Version
+if ((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ClientChangelog.json') -Raw | ConvertFrom-Json)[0].version -cne $version) {
+    throw "Add the client changes for $version at the top of Installer/ClientChangelog.json before building."
+}
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Use a three-part Windows Installer product version.' }
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $run = Join-Path $root 'artifacts\installer-build' ([Guid]::NewGuid().ToString('N'))
@@ -48,10 +54,14 @@ foreach ($role in 'Client','Server') {
     if ($role -eq 'Server') {
         $clientPackage = Join-Path $payload 'ClientUpdate.msi'
         Copy-Item -LiteralPath (Join-Path $run 'BijouShare.Client.msi') -Destination $clientPackage
+        $build = & (Join-Path $PSScriptRoot 'Get-AndroidUpdate.ps1') -Destination $payload -Version $version -AndroidApk $AndroidApk
         $signer = Open-ReleaseSigner
-        try { $signed = New-ClientReleaseManifest $clientPackage $version $signer }
-        finally { $signer.Dispose() }
+        try {
+            $signed = New-ClientReleaseManifest $clientPackage $version $signer
+            $apkSigned = New-ClientReleaseManifest (Join-Path $payload 'AndroidUpdate.apk') $version $signer -AndroidBuild $build
+        } finally { $signer.Dispose() }
         [IO.File]::WriteAllBytes((Join-Path $payload 'ClientUpdate.sig'), $signed)
+        [IO.File]::WriteAllBytes((Join-Path $payload 'AndroidUpdate.sig'), $apkSigned)
         # Build from the same project against the staged service, using the runtime already in its payload.
         $trayOutput = Join-Path $run 'tray'
         & dotnet build $project -c Release -r win-x64 --self-contained true --artifacts-path (Join-Path $run 'tray-dotnet') `
@@ -88,6 +98,8 @@ using System.Reflection;
         $launcherSources += Join-Path $PSScriptRoot 'ExplorerDesktop.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerTrayRegistration.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerInstallAccount.cs'
+        $launcherSources += Join-Path $PSScriptRoot 'ServerSetupData.cs'
+        $launcherSources += Join-Path $PSScriptRoot 'ServerInitialSetup.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServerConsoleOwner.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ConsoleOwnerRegistry.cs'
         $launcherSources += Join-Path $PSScriptRoot 'ServiceLogon.cs'

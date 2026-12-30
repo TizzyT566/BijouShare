@@ -14,6 +14,7 @@ internal static class ClientWorkerHost
         var access = new ClientManagementAccess();
         builder.Services.AddSingleton(access);
         builder.Services.AddSingleton(settings);
+        settings.StartCache();
         builder.Services.AddSingleton(services => new TransferLedger(Path.Combine(directory, "transfer-stats.json"),
             services.GetRequiredService<ILogger<TransferLedger>>()));
         builder.Services.AddSingleton(services => services.GetRequiredService<TransferLedger>().For("client"));
@@ -24,6 +25,7 @@ internal static class ClientWorkerHost
         builder.Services.AddHostedService<DriveWorker>();
         ClientManagementWeb.AddServices(builder.Services);
         await using var host = builder.Build();
+        using var shutdownCache = host.Lifetime.ApplicationStopped.Register(settings.CloseCache);
         access.RequireOwner(host);
         ClientManagementWeb.Map(host);
         using var tray = commandLine.NoBrowser ? null : ClientTray.StartForSession(directory, Environment.ProcessId,

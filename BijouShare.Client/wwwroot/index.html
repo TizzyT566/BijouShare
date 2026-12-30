@@ -74,6 +74,10 @@
       <div class="workspace">
         <p id="refresh-error" class="error" role="alert"></p>
         <p id="service-notice" class="notice" role="status" hidden></p>
+        <div id="update-review" class="panel" hidden>
+          <strong id="update-ready" role="status"></strong>
+          <button id="review-update" type="button">Review changes<span class="bi bi-chevron" aria-hidden="true"></span></button>
+        </div>
         <section id="link-review" class="panel" aria-label="Pending server links" hidden>
           <div><h2 id="link-count" role="status"></h2><p id="link-next" class="server-name"></p></div>
           <button type="button" id="review-link">Review link</button>
@@ -99,7 +103,7 @@
             </form>
           </div>
           <div id="pending" class="panel" hidden>
-            <div class="section-title"><span class="tile"><span class="bi bi-clock" aria-hidden="true"></span></span><div><h2>Servers waiting for a drive</h2><p class="muted">These servers will connect when you add your first drive.</p></div></div>
+            <div class="section-title"><span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span><div><h2>Servers without a drive</h2><p class="muted">Add a drive to browse shared files. Network services, printers and VPNs work without a drive.</p></div></div>
             <ul id="pending-list"></ul><p id="pending-error" class="error" role="alert"></p>
           </div>
         </section>
@@ -164,7 +168,7 @@
         </section>
 
         <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
-          <div class="page-heading"><h1>Device settings</h1><p class="muted">Servers assign group permissions to your Windows profile’s device identity.</p></div>
+          <div class="page-heading"><h1>Device settings</h1></div>
           <div class="settings-grid">
             <div class="panel">
               <div class="section-title"><span class="tile"><span class="bi bi-monitor" aria-hidden="true"></span></span><h2>Device name</h2></div>
@@ -172,27 +176,59 @@
                 <label for="device-name">Name shown to administrators</label>
                 <input id="device-name" maxlength="100" required autocomplete="off" aria-describedby="rename-note">
                 <p id="rename-note" class="hint">Changing the name reconnects servers and closes open remote files.</p>
-                <button type="submit" class="primary">Save device settings</button><p id="device-error" class="error" role="alert"></p>
+                <button type="submit" class="primary">Save name</button><p id="device-error" class="error" role="alert"></p>
               </form>
             </div>
             <div class="panel fingerprint-panel">
               <div class="section-title"><span class="tile"><span class="bi bi-fingerprint" aria-hidden="true"></span></span><h2>Device fingerprint</h2></div>
-              <p class="muted">This public ID identifies your device during approval. It stays the same when you rename the device.</p>
+              <p class="muted">Servers use this ID to recognize your device, even after a rename.</p>
               <code id="device-id"></code>
               <button type="button" id="copy-device-id"><span class="bi bi-copy" aria-hidden="true"></span>Copy fingerprint</button>
             </div>
-            <div class="panel update-panel">
-              <div>
-                <h2>Automatic client updates</h2>
-                <p class="muted">Download signed releases from connected servers and install the newest one the next time Windows restarts. Changes apply to everyone on this PC and require administrator approval.</p>
-                <p id="update-status" role="status">Checking update settings…</p>
-                <p id="update-error" class="error" role="alert"></p>
-              </div>
-              <div class="update-actions">
-                <button type="button" id="update-toggle" role="switch" aria-label="Automatic client updates" aria-checked="true" disabled>On</button>
-                <button type="button" id="update-install" class="primary" hidden>Install now</button>
-              </div>
+            <div class="panel file-performance">
+              <div class="section-title"><span class="tile"><span class="bi bi-layers" aria-hidden="true"></span></span><h2>File performance</h2></div>
+              <form id="performance-form">
+                <label class="perf-option"><span><span id="disk-label">Encrypted disk cache</span>
+                  <span class="hint" id="disk-hint">Reuse game and app files on later launches. The server checks for changes before reuse. Exiting the client clears the cache.</span></span>
+                  <input type="checkbox" role="switch" id="disk-cache" aria-labelledby="disk-label" aria-describedby="disk-hint" aria-controls="cache-options"></label>
+                <div id="cache-options" hidden>
+                  <div class="cache-fields">
+                    <div><label for="cache-folder">Existing folder on a local disk</label>
+                      <input id="cache-folder" placeholder="D:\Cache" maxlength="1024" autocomplete="off" spellcheck="false" required></div>
+                    <div><label for="cache-limit">Disk limit (MiB)</label>
+                      <input id="cache-limit" type="number" min="16" max="65536" required></div>
+                  </div>
+                  <div class="cache-usage" id="disk-usage" hidden></div>
+                  <p id="cache-status" role="status" class="notice" hidden></p>
+                </div>
+                <label class="perf-option"><span><span id="prefetch-label">Adaptive prefetching</span>
+                  <span class="hint" id="prefetch-hint">Read ahead during sequential access on shares that allow it. This can use extra bandwidth.</span></span>
+                  <input type="checkbox" role="switch" id="prefetch" aria-labelledby="prefetch-label" aria-describedby="prefetch-hint"></label>
+                <p id="performance-error" class="error" role="alert"></p>
+                <button type="submit" class="primary" disabled>Save file settings</button>
+              </form>
             </div>
+            <section class="panel update-panel" aria-labelledby="update-title" tabindex="-1">
+              <div class="update-heading">
+                <h2 id="update-title">Automatic client updates</h2>
+                <button type="button" id="update-toggle" role="switch" aria-label="Automatic client updates" aria-checked="true" disabled>On</button>
+              </div>
+              <p class="muted">Download signed updates from connected servers and install at the next Windows restart. Changing this setting requires administrator approval.</p>
+              <p id="update-status" role="status">Checking update settings…</p>
+              <p id="update-service-error" class="error" role="status"></p>
+              <p id="update-error" class="error" role="alert"></p>
+              <section id="update-notes" aria-labelledby="update-notes-title" hidden>
+                <div class="update-heading">
+                  <h3 id="update-notes-title"></h3>
+                  <small id="update-current"></small>
+                </div>
+                <div id="release-history"></div>
+              </section>
+              <div id="update-actions" hidden>
+                <p id="install-impact">Save open files first. Installing now disconnects drives, VPNs and services for everyone on this PC.</p>
+                <button type="button" id="update-install" class="primary" aria-describedby="install-impact" hidden>Install now</button>
+              </div>
+            </section>
           </div>
         </section>
       </div>

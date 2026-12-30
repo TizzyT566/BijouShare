@@ -14,6 +14,7 @@
   <ItemGroup Condition="'$(TrayServerAssembly)' == ''">
     <Compile Remove="TrayProgram.cs" />
     <Compile Include="..\Installer\ConsoleOwnerRegistry.cs" Link="ConsoleOwnerRegistry.cs" />
+    <Compile Include="..\Installer\ServerSetupData.cs" Link="ServerSetupData.cs" />
     <InternalsVisibleTo Include="BijouShare.Server.Tray" />
   </ItemGroup>
   <ItemGroup Condition="'$(TrayServerAssembly)' != ''">

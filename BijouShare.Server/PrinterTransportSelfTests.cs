@@ -48,11 +48,11 @@ internal static class PrinterTransportSelfTests
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = timeout.Token;
-        var printer = new PrinterShare(Guid.NewGuid(), "Test printer", "Test sink", true);
+        var printer = new PrinterShare(Guid.NewGuid(), "Test printer", "Test sink", true, Compression: true);
         var grant = new AccessRule(Guid.NewGuid(), device.GroupIds.Single(), printer.Id, "", 0, 0, false) { PrintAllow = true };
         store.Update(s => { s.Printers.Add(printer); s.Rules.Add(grant); return true; });
         RasterPage[] pages = [new(3, 2, 600, 1200), new(128, 128, 600, 1200)];
-        var request = PrinterProtocol.CreateRequest(printer.Id, pages);
+        var request = PrinterProtocol.CreateRequest(printer.Id, pages) with { AcceptCompression = true };
         var pixels = new byte[checked((int)request.Length)];
         for (var i = 0; i < pixels.Length; i += 4)
         {
@@ -115,6 +115,8 @@ internal static class PrinterTransportSelfTests
         {
             var ready = await client.ReceiveAsync<RpcResponse>(token);
             if (ready is not { RequestId: 1, Error: null }) throw new InvalidDataException("Print setup failed.");
+            check(ready.Compression, "An enabled printer negotiates raster compression");
+            client.CompressRelay = ready.Compression;
         }
         async Task Upload(SecureTransport client)
         {

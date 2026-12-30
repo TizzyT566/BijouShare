@@ -547,6 +547,8 @@ public sealed partial class ClientSettings
 
     public void Validate(bool requireEnrollment = false)
     {
+        if (Performance == null) throw new InvalidDataException("Missing performance settings.");
+        Performance.Validate();
         ValidateNetworkListeners();
         ValidatePrinters();
         if (Servers is null || Servers.Count > 64 || Servers.Any(server => server is null))

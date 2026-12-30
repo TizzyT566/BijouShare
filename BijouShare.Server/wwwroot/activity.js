@@ -26,7 +26,9 @@ function showActivity() {
   const day = $('#activity-day'), group = $('#activity-group'), rows = $('#activity-rows');
   const newer = $('#activity-newer'), older = $('#activity-older'), latest = $('#activity-latest');
   const error = $('#activity-error'), count = $('#activity-count');
-  let events = state.activity, before = null, cursors = [null], sequence = 0;
+  const dateFormat = new Intl.DateTimeFormat(undefined, {timeZone:'UTC'});
+  const timeFormat = new Intl.DateTimeFormat(undefined, {timeZone:'UTC', timeStyle:'medium'});
+  let events = [], before = null, cursors = [null], request;
   function draw() {
     const groups = new Map();
     for (const entry of events) {
@@ -40,7 +42,7 @@ function showActivity() {
       const label = first.fingerprint ? 'Device · ' + first.fingerprint.slice(0, 16) : first.actorType || 'Legacy';
       const header = group.checked ? `<tr class="activity-group"><th scope="rowgroup" colspan="6">${escapeHtml(label)} <span>${items.length} ${items.length === 1 ? 'event' : 'events'}</span></th></tr>` : '';
       return `<tbody>${header}${items.map(entry => `<tr>
-        <td><time datetime="${escapeHtml(entry.time)}">${escapeHtml(new Date(entry.time).toLocaleDateString())}<small>${escapeHtml(new Date(entry.time).toLocaleTimeString())}</small></time></td>
+        <td><time datetime="${escapeHtml(entry.time)}">${dateFormat.format(Date.parse(entry.time))}<small>${timeFormat.format(Date.parse(entry.time))}</small></time></td>
         <td><bdi>${escapeHtml(entry.actor)}</bdi>${!group.checked ? '<small>' + escapeHtml(entry.actorType || 'Legacy') + '</small>' : ''}</td>
         <td>${entry.fingerprint ? '<code class="audit-fingerprint">' + escapeHtml(entry.fingerprint) + '</code>' : '—'}</td>
         <td>${escapeHtml(entry.action.replace(/([a-z])([A-Z])/g, '$1 $2'))}</td>
@@ -50,7 +52,7 @@ function showActivity() {
     }).join('');
     rows.innerHTML = events.length
       ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Activity records"><table>
-          <thead><tr>${['Time', 'Actor', 'Fingerprint', 'Action', 'Target', 'Result'].map(title => '<th scope="col">' + title + '</th>').join('')}</tr></thead>
+          <thead><tr>${['Time (UTC)', 'Actor', 'Fingerprint', 'Action', 'Target', 'Result'].map(title => '<th scope="col">' + title + '</th>').join('')}</tr></thead>
           ${bodies}</table></div>`
       : empty('No events', 'No activity records were found for this period.');
     newer.hidden = cursors.length <= 1;
@@ -58,27 +60,40 @@ function showActivity() {
     count.textContent = day.value ? `Page ${cursors.length} · ${events.length} records` : `Latest ${events.length} records`;
   }
   async function load(next) {
-    const current = ++sequence;
+    request?.abort();
+    const current = request = new AbortController();
     error.textContent = '';
+    rows.setAttribute('aria-busy', 'true');
+    count.textContent = 'Loading activity…';
     newer.disabled = older.disabled = group.disabled = true;
     const cursor = next.at(-1);
-    const url = '/activity?day=' + encodeURIComponent(day.value) + (cursor == null ? '' : '&before=' + cursor);
+    const url = day.value ? '/activity?day=' + encodeURIComponent(day.value) + (cursor == null ? '' : '&before=' + cursor)
+      : '/activity/recent';
     try {
-      const page = day.value ? await api(url) : { events: state.activity, before: null };
-      if (!log.isConnected || current !== sequence) return;
+      const page = await api(url, 'GET', undefined, current.signal);
+      if (!log.isConnected || current !== request) return;
+      if (!day.value) {
+        day.min = state.activityFrom = page.activityFrom;
+        day.max = state.activityThrough = page.activityThrough;
+        state.activity = page.events;
+      }
       events = page.events;
       before = page.before;
       cursors = next;
       draw();
     } catch (exception) {
-      if (current !== sequence) return;
+      if (!log.isConnected || current !== request) return;
       error.textContent = exception.message;
-      events = [];
-      cursors = [null];
-      before = null;
-      draw();
+      count.textContent = 'Activity unavailable';
+      rows.replaceChildren();
+      newer.hidden = older.hidden = true;
     } finally {
-      if (current === sequence) newer.disabled = older.disabled = group.disabled = false;
+      if (current === request) {
+        request = null;
+        rows.removeAttribute('aria-busy');
+        newer.disabled = older.disabled = false;
+        group.disabled = !!error.textContent;
+      }
     }
   }
   group.addEventListener('change', draw);
@@ -86,7 +101,8 @@ function showActivity() {
   older.addEventListener('click', () => load([...cursors, before]));
   day.addEventListener('change', () => load([null]));
   latest.addEventListener('click', () => { day.value = ''; load([null]); });
-  draw();
+  void load([null]);
+  return () => request?.abort();
 }
 
 function renderRetention() {
@@ -121,7 +137,12 @@ function bindRetention() {
     try {
       await api('/server/audit-retention', 'POST', settings);
       if (!state || viewEpoch !== epoch) return;
-      if (await reload()) toast('Activity retention saved.');
+      state.auditRetention = settings;
+      try {
+        if (await reload(true)) toast('Activity retention saved.');
+      } catch {
+        if (state && viewEpoch === epoch) toast('Retention saved. Refresh to update activity history.');
+      }
     } catch (exception) { error.textContent = exception.message; }
     finally {
       fields.count.disabled = fields.unit.disabled = false;

@@ -29,15 +29,18 @@ try
     }
     if (args.Contains("--prepare-service-storage", StringComparer.Ordinal))
     {
-        if (args.Length != 1)
-            throw new ArgumentException("Server storage preparation accepts no options.");
+        Guid setupId = default;
+        if (args.Length > 2 || args[0] != "--prepare-service-storage" ||
+            args.Length == 2 && (!Guid.TryParseExact(args[1], "N", out setupId) || setupId == Guid.Empty))
+            throw new ArgumentException("Invalid server setup identifier.");
         try
         {
-            ServiceStorageSetup.Prepare();
+            ServiceStorageSetup.Prepare(setupId);
             return 0;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or Win32Exception or
-            UnauthorizedAccessException or System.Security.SecurityException or IdentityNotMappedException)
+            UnauthorizedAccessException or System.Security.SecurityException or IdentityNotMappedException or
+            ArgumentException or System.Security.Cryptography.CryptographicException)
         {
             ReportStorageFailure(error);
             return 1;

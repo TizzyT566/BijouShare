@@ -81,6 +81,44 @@ function Get-InstallDirectoryPath([hashtable]$Rows, [string]$Id) {
     $parts -join '\'
 }
 
+function Test-InitialServerSetup($Assembly) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $launcher = $Assembly.GetType('BijouShare.Installer.ServerInitialSetup', $true)
+    $needed = $launcher.GetMethod('Needed', [Reflection.BindingFlags]'NonPublic, Static')
+    $empty = [Func[bool]]{ return $false }
+    $configured = [Func[bool]]{ return $true }
+    Confirm-Check ($needed.Invoke($null, @($null, $false, $empty)) -and
+        !$needed.Invoke($null, @($null, $false, $configured)) -and !$needed.Invoke($null, @($null, $true, $empty)) -and
+        !$needed.Invoke($null, @('/repair', $false, $empty)) -and !$needed.Invoke($null, @('/uninstall', $false, $empty))) 'Only interactive first installs prompt for console setup'
+    $type = $Assembly.GetType('BijouShare.Installer.ServerInitialSetup+InitialDialog', $true)
+    $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+    $form = [Activator]::CreateInstance($type, $flags, $null, @(), $null)
+    try {
+        $fields = @{}
+        foreach ($name in 'server','host','admin','password','confirmation') {
+            $fields[$name] = $type.GetField($name,$flags).GetValue($form)
+            Confirm-Check (!$fields[$name].TextLength) "No preset value for $name"
+        }
+        Confirm-Check ($fields.password.UseSystemPasswordChar -and $fields.confirmation.UseSystemPasswordChar) 'Masked console credentials'
+        $fields.server.Text = 'LabServer'
+        $fields.admin.Text = 'LabAdmin'
+        $fields.password.Text = $fields.confirmation.Text = 'Synthetic-only-42!'
+        $submit = $type.GetMethod('Submit', $flags)
+        foreach ($bad in '', 'https://test.lan', 'test.lan:7443') {
+            $fields.host.Text = $bad
+            $null = $submit.Invoke($form, $null)
+            Confirm-Check ($form.DialogResult -ne 'OK') 'Setup rejects incomplete or malformed addresses'
+        }
+        $fields.host.Text = 'files.example.org'
+        $fields.confirmation.Text = 'WrongPassword'
+        $null = $submit.Invoke($form, $null)
+        Confirm-Check ($form.DialogResult -ne 'OK') 'Mismatched passwords rejected'
+        $fields.confirmation.Text = $fields.password.Text
+        $null = $submit.Invoke($form, $null)
+        Confirm-Check ($form.DialogResult -eq 'OK') 'Server setup accepts valid console settings'
+    } finally { $form.Dispose() }
+}
+
 function Test-ServerAccountDialog($Assembly) {
     # Exercise the actual controls without displaying a window, attempting a
     # Windows logon, or changing any service or account policy.
@@ -238,7 +276,7 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
         Confirm-Check ($registry.Where({ $_.Root -eq 2 -and $_.Key -eq 'Software\Microsoft\Windows\CurrentVersion\Run' -and $_.Name -eq 'BijouShare.Server.Tray' -and $_.Value -ceq '"[#ServerTrayExe]" --tray-only' }).Count -eq 1) 'Server tray at sign-in'
         Confirm-Check ($shortcut[0].Arguments -eq '--tray-only' -and $shortcut[0].Component_ -eq 'ServerTrayHost') 'Server Start menu opens the dedicated tray executable'
         Confirm-Check ($storageActions.Count -eq 1 -and [int]$storageActions[0].Type -eq 3090 -and $storageActions[0].Source -eq 'ServiceExe' -and
-            $storageActions[0].Target -eq '--prepare-service-storage' -and $sequence.PrepareServiceStorage -gt $sequence.InstallFiles -and
+            $storageActions[0].Target -eq '--prepare-service-storage [BIJOUSETUPID]' -and $sequence.PrepareServiceStorage -gt $sequence.InstallFiles -and
             $sequence.PrepareServiceStorage -lt $sequence.StartServices -and $conditions.PrepareServiceStorage -match '\$ServiceHost\s*=\s*3') 'Server prepares private storage as SYSTEM before first service start'
         Confirm-Check ($guards.Where({ $_.Description -match 'Dokan' }).Count -eq 0) 'Server package runs independently of the Dokan driver'
     } else {
@@ -265,6 +303,7 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
             Confirm-Check ((Get-Item -LiteralPath (Join-Path $notices $leaf)).Length -gt 0) "Dokan source or notice $leaf"
         }
         Confirm-Check ($files.Where({ $_.FileName -match '\.(msi|sys)$' }).Count -eq 0) 'The automatic client update contains no driver installer or driver'
+        Confirm-Check ($files.Where({ $_.FileName -match '(\.apk|AndroidUpdate\.sig)$' }).Count -eq 0) 'The Android update is only packaged on the server'
         Confirm-Check ((Get-FileHash -LiteralPath (Join-Path $published 'wintun.dll')).Hash -eq
             'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE' -and
             (Test-Path -LiteralPath (Join-Path $published 'Wintun-LICENSE.txt') -PathType Leaf)) 'Pinned AMD64 Wintun and license'
@@ -344,6 +383,7 @@ try {
             Write-Output 'Verified embedded Dokan x64 package, hash rejection, prerequisite detection, repair, restart and uninstall paths.'
         } else {
             [PackageInspection]::CheckServerConfirmation($assembly)
+            Test-InitialServerSetup $assembly
             Test-ServerAccountDialog $assembly
             Confirm-Check ($null -eq $assembly.GetType('BijouShare.Installer.DokanPrerequisite') -and
                 $assembly.GetManifestResourceNames() -notcontains 'BijouShare.Dokan.x64.msi') 'Server bootstrapper has no client driver prerequisite'
@@ -367,20 +407,55 @@ try {
     $serverKey = Join-Path $PublishDirectory 'Server/ClientUpdate.pub'
     Confirm-Check ((Get-FileHash -LiteralPath $clientKey).Hash -eq (Get-FileHash -LiteralPath $serverKey).Hash) 'Both installations pin the release key'
     Confirm-Check ((Get-FileHash -LiteralPath $bundled).Hash -eq (Get-FileHash -LiteralPath (Join-Path $scratch 'Client/package.msi')).Hash) 'Server ships the exact client MSI'
-    $bytes = [IO.File]::ReadAllBytes((Join-Path $PublishDirectory 'Server/ClientUpdate.sig'))
-    Confirm-Check ($bytes.Length -eq 3359 -and [Text.Encoding]::ASCII.GetString($bytes, 0, 8) -ceq 'BSCU0001') 'Client release header'
     $verifier = [Security.Cryptography.MLDsa]::ImportMLDsaPublicKey([Security.Cryptography.MLDsaAlgorithm]::MLDsa65, [IO.File]::ReadAllBytes($clientKey))
     try {
-        Confirm-Check ($verifier.VerifyData([byte[]]$bytes[0..49], [byte[]]$bytes[50..3358], [byte[]]@())) 'Valid client release signature'
+        foreach ($target in 'Client','Android') {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $PublishDirectory "Server/${target}Update.sig"))
+            if ($target -eq 'Android') {
+                $size = 54
+                $magic = 'BSAU0001'
+                $path = Join-Path $PublishDirectory 'Server/AndroidUpdate.apk'
+                $project = [xml](Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../BijouShare.Android/BijouShare.Android.csproj'))
+                Confirm-Check ([Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($bytes,50)) -eq
+                    [int]$project.Project.PropertyGroup.ApplicationVersion) 'Signed Android version code'
+            } else {
+                $size = 50
+                $magic = 'BSCU0001'
+                $path = $bundled
+            }
+            Confirm-Check ($bytes.Length -eq $size + 3309 -and [Text.Encoding]::ASCII.GetString($bytes, 0, 8) -ceq $magic) "$target release header"
+            Confirm-Check ($verifier.VerifyData([byte[]]$bytes[0..($size-1)], [byte[]]$bytes[$size..($bytes.Length-1)], [byte[]]@())) "Valid $target release signature"
+            $parts = foreach ($i in 8,10,12) { [int]$bytes[$i] * 256 + $bytes[$i+1] }
+            Confirm-Check (($parts -join '.') -ceq $version) "Signed $target version matches the server"
+            $package = [IO.File]::OpenRead($path)
+            try {
+                Confirm-Check ([Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($bytes,14)) -eq $package.Length) "Signed $target package size"
+                Confirm-Check ([Convert]::ToHexString([byte[]]$bytes[18..49]) -ceq [Convert]::ToHexString([Security.Cryptography.SHA3_256]::HashData($package))) "Signed $target package digest"
+            } finally { $package.Dispose() }
+        }
     } finally { $verifier.Dispose() }
-    $parts = foreach ($i in 8,10,12) { [int]$bytes[$i] * 256 + $bytes[$i+1] }
-    Confirm-Check (($parts -join '.') -ceq $version) 'Signed client version matches the server'
-    $package = [IO.File]::OpenRead($bundled)
-    try {
-        Confirm-Check ([Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($bytes,14)) -eq $package.Length) 'Signed client package size'
-        Confirm-Check ([Convert]::ToHexString([byte[]]$bytes[18..49]) -ceq [Convert]::ToHexString([Security.Cryptography.SHA3_256]::HashData($package))) 'Signed client package digest'
-    } finally { $package.Dispose() }
-    Write-Output "Verified the signed client update payload in the server installer."
+    # Read the actual staged MSI through the same signature, file lock and read-only
+    # database path used by the client. This never runs the installer.
+    $app = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PublishDirectory 'Client/BijouShare.Client.dll')))
+    $cacheType = $app.GetType('BijouShare.Client.ClientUpdateCache', $true)
+    $flags = [Reflection.BindingFlags]'NonPublic, Public, Instance'
+    $cache = [Activator]::CreateInstance($cacheType, $flags, $null,
+        @([IO.Path]::GetDirectoryName($bundled), [IO.File]::ReadAllBytes($clientKey)), $null)
+    $readChanges = $cacheType.GetMethod('ReadChangelog', $flags)
+    $changes = $readChanges.Invoke($cache, @([Version]'0.0.0', [Version]$version))
+    $expected = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ClientChangelog.json') -Raw | ConvertFrom-Json
+    Confirm-Check ($changes.Length -gt 0 -and $changes.Length -eq $expected.Length -and
+        $changes[0].Version.ToString() -ceq $version) 'The signed client update includes the release history'
+    for ($i = 0; $i -lt $changes.Length; $i++) {
+        Confirm-Check ($changes[$i].Version.ToString() -ceq $expected[$i].version -and
+            $changes[$i].Changes.Length -eq $expected[$i].changes.Length) 'Release version and entry count'
+        for ($j = 0; $j -lt $changes[$i].Changes.Length; $j++) {
+            Confirm-Check ($changes[$i].Changes[$j].Title -ceq $expected[$i].changes[$j].title -and
+                $changes[$i].Changes[$j].Description -ceq $expected[$i].changes[$j].description) 'Release notes match the published text'
+        }
+    }
+    Write-Output "Verified the embedded changelog for $($changes.Length) releases."
+    Write-Output "Verified signed Windows and Android updates in the server installer."
     Write-Output "Verified client and server installers $version, tray startup, completion messages, and unattended options."
 } finally {
     $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)

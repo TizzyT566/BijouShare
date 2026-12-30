@@ -38,9 +38,10 @@ async function apiFetch(path, method, body, options) {
     headers:{'Content-Type':'application/json','X-CSRF-TOKEN':csrf, Authorization:'Bearer ' + (sessionStorage.getItem(accessKey) || '')},
     body:body === undefined ? undefined : JSON.stringify(body)});
   if (response.ok) return response;
-  if (response.status === 403 || response.status === 401) throw new Error('Click the BijouShare Client tray icon in your Windows session to manage your drives.');
   const result = await response.json().catch(() => ({}));
-  const error = new Error(result.error || `Request failed (${response.status}). Refresh and try again.`);
+  const error = new Error(response.status === 403 || response.status === 401
+    ? 'Open BijouShare Client from the system tray in your Windows session to reconnect this console.'
+    : result.error || `Request failed (${response.status}). Refresh and try again.`);
   error.status = response.status;
   throw error;
 }
@@ -125,10 +126,11 @@ function newDriveView(mountPoint) {
     });
   });
   $('#drive-panels').append(panel);
-  return {tab, label, panel, signature:''};
+  return {tab, label, panel, signature:'', routes:[]};
 }
 
-function selectView(id, remember = true) {
+function selectView(id, remember = true, reviewUpdate = false) {
+  const changed = activeView !== id;
   activeView = id;
   for (const tab of $('#sidebar-tabs').querySelectorAll('[role="tab"]')) {
     const panelId = tab.getAttribute('aria-controls');
@@ -143,7 +145,9 @@ function selectView(id, remember = true) {
   networkServiceView.show(id === 'network-services');
   vpnView.show(id === 'vpns');
   printerView.show(id === 'printers');
-  if (id === 'settings') void refreshUpdates();
+  $('#update-review').hidden = id === 'settings' || !state.pendingUpdate;
+  if (!$('#update-review').hidden) $('#update-ready').textContent = 'BijouShare ' + state.pendingUpdate + ' is ready';
+  if (id === 'settings' && (changed || reviewUpdate)) void refreshUpdates(reviewUpdate);
   if (remember) history.replaceState(null, '', '#' + id);
 }
 
@@ -165,10 +169,22 @@ function monitorTransfers(visible) {
   });
 }
 
+function updateRoutes(view, servers) {
+  view.routes.forEach((node, index) => {
+    const {route, pingMs} = servers[index];
+    const timing = Number.isFinite(pingMs) && pingMs >= 0 ? pingMs + ' ms ping'
+      : Number.isFinite(route?.setupMs) ? route.setupMs + ' ms setup' : '';
+    const text = route ? [route.type, timing].filter(Boolean).map(part => ' · ' + part).join('') : '';
+    if (node.textContent !== text) node.textContent = text;
+  });
+}
+
 function renderDrive(view, drive, servers) {
   const panel = view.panel;
-  const signature = JSON.stringify([drive, servers, state.mountPoint, state.drives.length, state.canOfferElevatedAccess]);
-  if (signature === view.signature) return;
+  // Latency and route changes must not replace the user's selected fingerprint or focused actions.
+  const signature = JSON.stringify([drive, servers.map(({pingMs, route, ...server}) => server),
+    state.mountPoint, state.drives.length, state.canOfferElevatedAccess]);
+  if (signature === view.signature) return updateRoutes(view, servers);
   view.signature = signature;
   const name = drive.name ?? 'BijouShare';
   const title = name + ' (' + drive.mountPoint.slice(0, 2) + ')';
@@ -207,7 +223,7 @@ function renderDrive(view, drive, servers) {
   const openDetails = new Set([...list.querySelectorAll('.server-card details[open]')].map(details => {
     const card = details.closest('.server-card'); return `${card.dataset.host}\n${card.dataset.port}`;
   }));
-  const actions = ['[data-remove]', '[data-restore-children]', 'summary'];
+  const actions = ['[data-remove]', '[data-restore-children]', '[data-copy-path]', 'summary'];
   const focusedControl = list.contains(document.activeElement) ? document.activeElement.closest(actions.join(',')) : null;
   const focusedCard = focusedControl?.closest('.server-card');
   const focusedKey = focusedCard ? `${focusedCard.dataset.host}\n${focusedCard.dataset.port}` : null;
@@ -216,22 +232,25 @@ function renderDrive(view, drive, servers) {
     const [label, detail, style] = server.connected
       ? ['Connected', '', 'connected']
       : (descriptions[server.error] || descriptions.Waiting);
-    const timing = server.pingMs >= 0 ? `${server.pingMs} ms ping` : `${server.route?.setupMs} ms setup`;
-    const route = server.route ? ` · ${server.route.type} · ${timing}` : '';
     const origin = server.parentId ? `Linked through ${server.parentName || server.parentId.slice(0, 16)}` : `${server.host}:${server.port}`;
     const endpointAttributes = `data-host="${escapeHtml(server.host)}" data-port="${server.port}"`;
-    const folder = server.folderName ? `<p class="folder"><span class="bi bi-folder" aria-hidden="true"></span><code>${escapeHtml(drive.mountPoint)}${escapeHtml(server.folderName)}\\</code>${server.connected ? '' : '<span class="folder-note">Available when connected</span>'}</p>` : '';
+    const folder = server.folderName ? `<div class="folder"><span class="bi bi-folder" aria-hidden="true"></span>
+      <code>${escapeHtml(drive.mountPoint)}${escapeHtml(server.folderName)}\\</code>
+      <button type="button" data-copy-path title="Copy folder path" aria-label="Copy folder path for ${escapeHtml(server.serverName || server.host)}"><span class="bi bi-copy" aria-hidden="true"></span></button>
+      ${server.connected ? '' : '<span class="folder-note">Available when connected</span>'}</div>` : '';
     const trustDetails = server.trustedServerId ? `<details${openDetails.has(`${server.host}\n${server.port}`) ? ' open' : ''}><summary>${server.connected ? 'Verified server fingerprint' : 'Server fingerprint from link'}</summary><p class="server-digest">${escapeHtml(server.trustedServerId)}</p></details>` : '';
     const icon = {connected:'check', waiting:'clock', blocked:'alert'}[style] || 'network';
     return `<article class="server-card" ${endpointAttributes}>
       <span class="server-icon"><span class="bi bi-server" aria-hidden="true"></span></span>
-      <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint">${escapeHtml(origin + route)}</p></div>
+      <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint">${escapeHtml(origin)}<span data-route></span></p></div>
       <span class="status ${style}"><span class="bi bi-${icon}" aria-hidden="true"></span>${label}</span>
       <div class="server-info">${folder}${detail ? `<p class="server-description">${escapeHtml(detail)}</p>` : ''}
         <div class="server-actions">${trustDetails}${server.hiddenChildren ? `<button type="button" data-restore-children ${endpointAttributes}>Restore linked servers (${server.hiddenChildren})</button>` : ''}
           <button type="button" data-remove ${endpointAttributes} aria-label="Disconnect ${escapeHtml(server.serverName || server.host)}">Disconnect</button></div>
       </div></article>`;
   }).join('') : '<div class="empty"><span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span><div><strong>No servers on this drive</strong><p>Connect a server to see its folders in File Explorer.</p></div></div>';
+  view.routes = list.querySelectorAll('[data-route]');
+  updateRoutes(view, servers);
   if (focusedKey) [...list.querySelectorAll('.server-card')]
     .find(card => `${card.dataset.host}\n${card.dataset.port}` === focusedKey)?.querySelector(focusSelector)?.focus({preventScroll:true});
 }
@@ -253,7 +272,7 @@ function renderAddDrive() {
 
   const pending = state.servers.filter(server => !server.mountPoint);
   $('#pending').hidden = !pending.length;
-  const endpoints = JSON.stringify(pending.map(({host, port}) => [host, port]));
+  const endpoints = JSON.stringify(pending.map(({host, port, parentId, serverName}) => [host, port, parentId, serverName]));
   if (endpoints === pendingSignature) return;
   pendingSignature = endpoints;
   $('#pending-list').replaceChildren(...pending.map(server => {
@@ -273,10 +292,15 @@ function renderAddDrive() {
 
 function render(next) {
   // Most background polls are identical. Leave text selections, input carets and tab focus alone.
-  const signature = JSON.stringify(next);
+  const { cacheUsage, ...configuration } = next;
+  const signature = JSON.stringify(configuration);
   const notice = $('#service-notice');
   if (!notice.hidden) notice.hidden = true;
-  if (signature === stateSignature) return;
+  if (signature === stateSignature) {
+    state.cacheUsage = cacheUsage;
+    if (state.setupComplete && state.performance?.diskCache) syncPerformance();
+    return;
+  }
   const previous = state;
   state = next;
   $('#loading').hidden = true;
@@ -301,19 +325,23 @@ function render(next) {
   }
   $('#sidebar-name').textContent = state.deviceName;
   $('#device-id').textContent = state.deviceId;
+  if (state.performance)
+    syncPerformance(!previous?.setupComplete || JSON.stringify(previous.performance) !== JSON.stringify(state.performance));
   document.title = state.deviceName + ' · BijouShare';
   if (!previous?.setupComplete || $('#device-name').value === previous.deviceName)
     $('#device-name').value = state.deviceName;
 
+  const byDrive = new Map(state.drives.map(drive => [drive.mountPoint, []]));
+  for (const server of state.servers) byDrive.get(server.mountPoint)?.push(server);
   for (const [letter, view] of driveViews) {
-    if (state.drives.some(drive => drive.mountPoint === letter)) continue;
+    if (byDrive.has(letter)) continue;
     view.tab.remove();
     view.panel.remove();
     driveViews.delete(letter);
   }
   for (const drive of state.drives) {
     if (!driveViews.has(drive.mountPoint)) driveViews.set(drive.mountPoint, newDriveView(drive.mountPoint));
-    renderDrive(driveViews.get(drive.mountPoint), drive, state.servers.filter(server => server.mountPoint === drive.mountPoint));
+    renderDrive(driveViews.get(drive.mountPoint), drive, byDrive.get(drive.mountPoint));
   }
 
   renderAddDrive();
@@ -332,6 +360,19 @@ function render(next) {
 }
 
 const linkDialog = $('#link-dialog');
+let linkExpiry;
+function checkLinkExpiry() {
+  if (!linkDialog.open || linkDialog.hasAttribute('aria-busy')) return;
+  const expired = Date.now() >= Number(linkDialog.dataset.expires);
+  $('#link-confirm').disabled = $('#link-dismiss').disabled = expired;
+  $('#link-later').textContent = expired ? 'Close' : 'Later';
+  if (expired) $('#link-error').textContent = 'This review window has expired. Open the server link again to reconnect.';
+}
+for (const dialog of [linkDialog, $('#remove-dialog')]) {
+  dialog.addEventListener('cancel', event => {
+    if (dialog.hasAttribute('aria-busy')) event.preventDefault();
+  });
+}
 function linkAddress(link) {
   return (link.host.includes(':') ? '[' + link.host + ']' : link.host) + ':' + link.port;
 }
@@ -344,13 +385,18 @@ function reviewLink() {
   $('#link-fingerprint').textContent = link.fingerprint;
   $('#link-drive').textContent = link.mountPoint || 'No drive yet. Services, VPNs and printers are available now. Files will appear on your first drive.';
   $('#link-invite').textContent = link.hasInvite ? 'Included. Connecting replaces any saved invite for this server on this drive.' : 'None. Any saved invite will be kept.';
-  $('#link-expires').textContent = new Date(link.expiresAt).toLocaleTimeString();
+  const expiry = new Date(link.expiresAt);
+  $('#link-expires').textContent = expiry.toLocaleTimeString();
+  linkDialog.dataset.expires = expiry.getTime();
   $('#link-error').textContent = '';
   linkDialog.showModal();
+  checkLinkExpiry();
+  linkExpiry = setTimeout(checkLinkExpiry, Math.max(0, expiry.getTime() - Date.now()));
 }
 $('#review-link').addEventListener('click', reviewLink);
 $('#link-later').addEventListener('click', () => linkDialog.close());
-linkDialog.addEventListener('close', () => { if (!busy) pollState(); });
+linkDialog.addEventListener('close', () => { clearTimeout(linkExpiry); if (!busy) pollState(); });
+document.addEventListener('visibilitychange', checkLinkExpiry);
 for (const action of ['confirm', 'dismiss']) {
   const button = $('#link-' + action);
   button.addEventListener('click', () => submit(button, $('#link-error'), async () => {
@@ -376,12 +422,17 @@ async function submit(button, errorElement, operation) {
   if (busy) return;
   busy = true;
   stateSequence++;
-  button.disabled = true;
+  const dialog = button.closest('dialog');
+  const controls = dialog ? dialog.querySelectorAll('button:enabled') : [button];
+  dialog?.setAttribute('aria-busy', 'true');
+  for (const control of controls) control.disabled = true;
   errorElement.textContent = '';
   try {await operation();}
   catch (error) {errorElement.textContent = error.message;}
   finally {
-    button.disabled = false;
+    for (const control of controls) control.disabled = false;
+    dialog?.removeAttribute('aria-busy');
+    if (dialog === linkDialog) checkLinkExpiry();
     if (state?.setupComplete) $('#add-drive-button').disabled = !state.availableDriveLetters.length;
     busy = false;
   }
@@ -416,20 +467,21 @@ $('#sidebar-tabs').addEventListener('keydown', event => {
 
 $('#setup-name').addEventListener('input', () => $('#setup-name').setCustomValidity(''));
 $('#device-name').addEventListener('input', () => $('#device-name').setCustomValidity(''));
-$('#copy-device-id').addEventListener('click', async () => {
-  const fingerprint = $('#device-id');
+async function copyText(element, label) {
   try {
-    await navigator.clipboard.writeText(fingerprint.textContent);
-    toast('Device fingerprint copied.');
+    await navigator.clipboard.writeText(element.textContent);
+    toast(label + ' copied.');
   } catch {
+    if (!element.isConnected) { toast('Could not copy. Please try again.'); return; }
     const range = document.createRange();
-    range.selectNodeContents(fingerprint);
+    range.selectNodeContents(element);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    toast('Fingerprint selected. Press Ctrl+C to copy it.');
+    toast(label + ' selected. Press Ctrl+C to copy it.');
   }
-});
+}
+$('#copy-device-id').addEventListener('click', () => copyText($('#device-id'), 'Device fingerprint'));
 $('#setup-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (!validateName($('#setup-name'))) return;
@@ -439,26 +491,82 @@ $('#setup-form').addEventListener('submit', async event => {
     toast('Setup complete.');
   });
 });
-let updateSequence = 0;
+let updateRequest;
+$('#review-update').addEventListener('click', () => selectView('settings', true, true));
+function showChangelog(info) {
+  const section = $('#update-notes');
+  const version = info.available && info.pending;
+  section.hidden = !version;
+  const history = $('#release-history');
+  // Polling must leave open releases, text selection and keyboard focus intact.
+  const key = version ? version + (info.changelog ? '-loaded' : '-retry') : '';
+  if (section.dataset.key === key) return;
+  section.dataset.key = key;
+  history.replaceChildren();
+  if (!version) return;
+  $('#update-notes-title').textContent = 'What’s new in ' + version;
+  $('#update-current').textContent = 'Installed version ' + info.current;
+  if (!info.changelog?.length) {
+    const hint = document.createElement('p');
+    hint.textContent = info.changelog ? 'This update did not include release notes.' :
+      'Could not load the release notes. The client will retry automatically.';
+    history.append(hint);
+    return;
+  }
+  for (const release of info.changelog) {
+    const list = document.createElement('ul');
+    for (const change of release.changes) {
+      const item = document.createElement('li');
+      const title = document.createElement('strong');
+      title.textContent = change.title;
+      const description = document.createElement('p');
+      description.textContent = change.description;
+      item.append(title, description);
+      list.append(item);
+    }
+    if (release.version === version) history.append(list);
+    else {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'Also included from ' + release.version + ' · ' + release.changes[0].title;
+      details.append(summary, list);
+      history.append(details);
+    }
+  }
+}
 function showUpdates(info) {
   const toggle = $('#update-toggle');
   toggle.disabled = !info.available;
   toggle.setAttribute('aria-checked', String(info.enabled));
   toggle.textContent = info.enabled ? 'On' : 'Off';
-  $('#update-install').hidden = !info.available || !info.enabled || !info.pending;
+  showChangelog(info);
+  const install = $('#update-install');
+  install.dataset.version = info.pending || '';
+  $('#update-actions').hidden = install.hidden = !info.available || !info.enabled || !info.pending;
   $('#update-status').textContent = !info.available ? 'Requires the installed client and Windows ML-DSA support.' :
     !info.enabled ? 'Automatic downloads and installation are paused.' :
-    info.progress || (info.pending ? 'Version ' + info.pending + ' is ready for the next Windows restart. Installing now disconnects active drives, VPNs and services.' :
-      'Waiting for a newer signed release from a connected server.');
+    [info.pending && 'Version ' + info.pending + ' is ready for the next Windows restart.', info.progress]
+      .filter(Boolean).join(' ') || 'Waiting for a newer signed release from a connected server.';
   if (info.enabled && info.status) $('#update-status').textContent += ' ' + info.status;
-  $('#update-error').textContent = info.enabled && info.error || '';
+  $('#update-service-error').textContent = info.enabled && info.error || '';
 }
-async function refreshUpdates() {
-  const seq = ++updateSequence;
+async function refreshUpdates(review = false) {
+  if (updateRequest && !review) return;
+  updateRequest?.abort();
+  const request = updateRequest = new AbortController();
   try {
-    const info = await api('/updates');
-    if (seq === updateSequence) showUpdates(info);
-  } catch (error) { if (seq === updateSequence) $('#update-error').textContent = error.message; }
+    const info = await api('/updates', 'GET', undefined, request.signal);
+    if (request === updateRequest) {
+      showUpdates(info);
+      if (review && activeView === 'settings') {
+        const panel = $('.update-panel');
+        panel.focus({preventScroll:true});
+        panel.scrollIntoView({block:'start'});
+      }
+    }
+  } catch (error) {
+    if (request === updateRequest) $('#update-service-error').textContent = error.message;
+  } finally { if (request === updateRequest) updateRequest = null; }
 }
 for (const button of [$('#update-toggle'), $('#update-install')]) {
   button.addEventListener('click', event => {
@@ -466,19 +574,75 @@ for (const button of [$('#update-toggle'), $('#update-install')]) {
     const action = button.id === 'update-install' ? 'install' :
       button.getAttribute('aria-checked') === 'true' ? 'disable' : 'enable';
     void submit(button, $('#update-error'), async () => {
-      ++updateSequence;
-      showUpdates(await api('/updates/' + action, 'POST'));
+      updateRequest?.abort();
+      updateRequest = null;
+      const version = action === 'install' ? '?version=' + encodeURIComponent(button.dataset.version) : '';
+      try { showUpdates(await api('/updates/' + action + version, 'POST')); }
+      catch (error) {
+        if (error.status === 409) {
+          await refreshUpdates(true);
+          toast(error.message);
+          return;
+        }
+        throw error;
+      }
       toast(action === 'install' ? 'Installation requested. Reopen the console from the tray after the update.' : 'Update settings saved.');
     });
   });
 }
+function performanceValues() {
+  const diskCache = $('#disk-cache').checked;
+  return { diskCache, prefetch: $('#prefetch').checked,
+    folder: diskCache ? $('#cache-folder').value.trim() : state.performance.folder,
+    limitMiB: diskCache ? $('#cache-limit').valueAsNumber : state.performance.limitMiB };
+}
+function syncPerformance(reset = false) {
+  const saved = state.performance;
+  if (reset) {
+    $('#disk-cache').checked = saved.diskCache;
+    $('#cache-folder').value = saved.folder;
+    $('#cache-limit').value = saved.limitMiB;
+    $('#prefetch').checked = saved.prefetch;
+  }
+  const edit = performanceValues();
+  const sameCache = edit.folder === saved.folder && edit.limitMiB === saved.limitMiB && edit.diskCache === saved.diskCache;
+  $('#cache-options').hidden = !edit.diskCache;
+  $('#cache-folder').disabled = $('#cache-limit').disabled = !edit.diskCache;
+  const unavailable = sameCache && saved.diskCache && !state.cacheUsage;
+  $('#cache-status').hidden = !unavailable;
+  if (unavailable) $('#cache-status').textContent = 'Disk cache unavailable. Check the folder and free space, then retry. Reads continue from the server.';
+  showCacheUsage($('#disk-usage'), sameCache && saved.diskCache && state.cacheUsage, saved.limitMiB);
+  const button = $('#performance-form button');
+  const unchanged = sameCache && edit.prefetch === saved.prefetch;
+  button.disabled = button.form.inert || (unchanged && !unavailable);
+  button.textContent = unavailable && unchanged ? 'Retry disk cache' : 'Save file settings';
+}
+$('#performance-form').addEventListener('input', () => {
+  $('#performance-error').textContent = '';
+  syncPerformance();
+});
+$('#performance-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget, settings = performanceValues();
+  if (busy || form.querySelector('button').disabled) return;
+  const enablePrefetch = settings.prefetch && !state.performance.prefetch;
+  await submit(form.querySelector('button'), $('#performance-error'), async () => {
+    form.inert = true;
+    try {
+      render(await api('/performance', 'PUT', settings));
+      syncPerformance(true);
+      toast(enablePrefetch ? 'File settings saved. Reopen files to use prefetching.' : 'File settings saved.');
+    } finally { form.inert = false; }
+  });
+  syncPerformance();
+});
 $('#device-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (!validateName($('#device-name'))) return;
   await submit(event.currentTarget.querySelector('button'), $('#device-error'), async () => {
     render(await api('/device', 'PUT', {deviceName:$('#device-name').value}));
     $('#device-name').value = state.deviceName;
-    toast('Device settings saved.');
+    toast('Device name saved.');
   });
 });
 $('#add-drive').addEventListener('submit', async event => {
@@ -501,7 +665,7 @@ $('#pending-list').addEventListener('click', async event => {
   if (!button) return;
   await submit(button, $('#pending-error'), async () => {
     render(await api('/servers/remove', 'POST', {host:button.dataset.host, port:Number(button.dataset.port)}));
-    toast('Queued server removed.');
+    toast('Server disconnected.');
   });
 });
 $('#drive-panels').addEventListener('submit', async event => {
@@ -521,6 +685,8 @@ $('#drive-panels').addEventListener('submit', async event => {
 $('#drive-panels').addEventListener('click', async event => {
   const panel = event.target.closest('.drive-panel');
   if (!panel) return;
+  const copy = event.target.closest('[data-copy-path]');
+  if (copy) return copyText(copy.closest('.folder').querySelector('code'), 'Folder path');
   const removeDrive = event.target.closest('.remove-drive');
   if (removeDrive) {
     await submit(removeDrive, panel.querySelector('.remove-drive-error'), async () => {
@@ -591,9 +757,12 @@ async function pollState() {
   if (polling || busy || !state || document.hidden || document.querySelector('dialog[open]')) return;
   if (activeView === 'settings') void refreshUpdates();
   polling = true;
-  try {await reload();} catch {
+  const previous = stateSequence;
+  try {await reload();} catch (error) {
+    if (stateSequence !== previous + 1) return;
     if (state.setupComplete) {
-      $('#service-notice').textContent = 'Cannot reach the client service. Connection status may be out of date; check that BijouShare is running.';
+      $('#service-notice').textContent = error.status === 401 || error.status === 403 ? error.message
+        : 'Connection status may be out of date. ' + error.message;
       $('#service-notice').hidden = false;
     }
   } finally {polling = false;}

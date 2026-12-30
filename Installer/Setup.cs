@@ -69,6 +69,7 @@ namespace BijouShare.Installer
             }
 #if SERVER
             FileStream serverOperation = null;
+            var initial = new ServerInitialSetup();
 #endif
             try
             {
@@ -96,6 +97,8 @@ namespace BijouShare.Installer
                     return 1618;
                 }
                 if (operation == "/serviceaccount") return ServerAccountMaintenance.Run();
+                if (ServerInitialSetup.Needed(operation, unattended, ServerInitialSetup.HasConfiguration) && !initial.Prompt())
+                    return 1602;
                 ServerInstallAccount account = null;
                 string existing = null;
 #endif
@@ -124,8 +127,8 @@ namespace BijouShare.Installer
                 {
                     bool changeLogon = existing != null && account != null;
                     Func<string, int> installWithAccount = null;
-                    if (changeLogon || (account != null && !account.IsLocalService))
-                        installWithAccount = package => InstallWithAccount(package, account, changeLogon);
+                    if (initial.Id != null || changeLogon || (account != null && !account.IsLocalService))
+                        installWithAccount = package => InstallWithAccount(package, account, changeLogon, initial.Id);
                     code = ServerConsoleOwner.Install(operation, unattended,
                         () => RunPackage(operation, quiet, passive, installWithAccount));
                     if (changeLogon)
@@ -178,7 +181,11 @@ namespace BijouShare.Installer
                 return 1603;
             }
 #if SERVER
-            finally { if (serverOperation != null) serverOperation.Dispose(); }
+            finally
+            {
+                initial.Dispose();
+                if (serverOperation != null) serverOperation.Dispose();
+            }
 #endif
         }
 
@@ -211,7 +218,7 @@ namespace BijouShare.Installer
             }
         }
 
-        private static int InstallWithAccount(string package, ServerInstallAccount account, bool changeLogon)
+        private static int InstallWithAccount(string package, ServerInstallAccount account, bool changeLogon, string setupId)
         {
             Application.OleRequired(); // MSI requires COM on the thread that opens the package.
             const int basicProgress = 3, rebootAtEnd = 6;
@@ -223,13 +230,18 @@ namespace BijouShare.Installer
                 if (code != 0) return code;
                 code = MsiSetPropertyW(session, "REBOOT", "ReallySuppress");
                 if (code != 0) return code;
+                if (setupId != null)
+                {
+                    code = MsiSetPropertyW(session, "BIJOUSETUPID", setupId);
+                    if (code != 0) return code;
+                }
                 if (changeLogon)
                 {
                     // The existing service stays stopped until the launcher applies the
                     // validated logon. No upgrade credentials cross the MSI boundary.
                     code = MsiSetPropertyW(session, "BIJOUCHANGELOGON", "1");
                 }
-                else
+                else if (account != null && !account.IsLocalService)
                 {
                     // Fresh install only. Never serialize a password as command-line syntax.
                     code = MsiSetPropertyW(session, "BIJOUSERVICEACCOUNT", account.AccountName);

@@ -15,6 +15,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly NetworkRelayServer networkRelays = new(store, audit);
     private readonly VpnRouter vpnRouter = new(store, audit);
     internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger));
+    internal Lazy<ClientUpdateSource?> AndroidUpdates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, android: true));
     internal VpnRouter.AdminNetwork[] VpnOverview() => vpnRouter.Overview();
     private readonly PrinterJobServer printJobs = new(store, audit, WindowsPrinters.PrintRasterAsync);
     internal ConnectionAdmission Admission { get; private set; } = null!;
@@ -416,13 +417,18 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 transport.DemandActive();
                 if (readyIdentity.Name != device.Name)
                     audit.Write(readyIdentity, "DeviceRenamed", ticket.Source, detail: $"Previous name {device.Name}");
+                transport.SupportsCompression = hello.BinaryPayloads;
                 await transport.SendAsync(new RpcResponse
                 {
+                    SupportsCompression = transport.SupportsCompression,
+                    SupportsReadOptions = hello.BinaryPayloads,
+                    SupportsExtendedReadHash = hello.BinaryPayloads,
                     SupportsSessionResume = hello.BinaryPayloads,
                     SupportsNetworkServices = hello.BinaryPayloads,
                     SupportsRelayResume = hello.BinaryPayloads,
                     SupportsVpnDatagrams = hello.BinaryPayloads && tunnel == null,
-                    ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Release.Version.ToString() : null,
+                    ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Version.ToString() : null,
+                    AndroidUpdateBuild = hello.BinaryPayloads ? AndroidUpdates.Value?.AndroidBuild : null,
                     DeviceName = readyIdentity.Name,
                     UserName = registration ? null : readyIdentity.Name
                 }, timeout.Token);
@@ -491,13 +497,16 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         {
             transport.DemandActive();
             request.Validate();
-            if (request.Operation is "GetClientUpdate" or "ReadClientUpdate")
+            if (request.BrotliLength != 0 && !transport.SupportsCompression)
+                throw new ArgumentException("File compression was not negotiated.");
+            if (request.Operation is "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate")
             {
                 if (!transport.BinaryPayloads || !store.Identity(device.Id).HasSameIdentity(device))
                     throw new UnauthorizedAccessException();
-                var source = Updates.Value ?? throw new RemoteException("Unsupported");
-                if (request.Operation == "GetClientUpdate")
-                    audit.WriteFrequent(device, "ClientUpdate", source.Release.Version.ToString());
+                var android = request.Operation is "GetAndroidUpdate" or "ReadAndroidUpdate";
+                var source = (android ? AndroidUpdates : Updates).Value ?? throw new RemoteException("Unsupported");
+                if (request.Operation is "GetClientUpdate" or "GetAndroidUpdate")
+                    audit.WriteFrequent(device, android ? "AndroidUpdate" : "ClientUpdate", source.Version.ToString());
                 return source.Read(request);
             }
             if (request.Operation == "ListNetworkServices")
@@ -626,10 +635,17 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         lifetime.Token.ThrowIfCancellationRequested();
                         var operation = request.Operation == "Read" ? request with { BorrowReadBuffer = true } : request;
                         response = ExecuteFileRequest(transport, session, device, operation, counters, lease?.Receipts);
-                        await transport.SendAsync(response with
+                        var compressed = response.Compression && request.FileCompression && request.Operation == "Read" &&
+                            response.Data != null ? FilePayload.Compress(response.Data.AsSpan(0, response.DataCount)) : null;
+                        try
                         {
-                            RequestId = request.RequestId
-                        }, lifetime.Token);
+                            var reply = compressed == null ? response : response with
+                            {
+                                BrotliLength = response.DataCount, Data = compressed, BorrowedCount = -1, OwnsData = false
+                            };
+                            await transport.SendAsync(reply with { RequestId = request.RequestId }, lifetime.Token);
+                        }
+                        finally { if (compressed != null) CryptographicOperations.ZeroMemory(compressed); }
                         // Update downloads are service traffic, not shared file reads.
                         if (request.Operation == "Read") counters?.ReadSent(response);
                         var current = store.Identity(deviceId);

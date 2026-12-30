@@ -65,6 +65,7 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
     {
         internal readonly Guid Id = id;
         internal bool AcceptEcho { get; init; }
+        internal Guid HandoverId { get; init; }
         internal VpnDatagramHub.Registration? Games;
         internal readonly Network Network = network;
         internal readonly Lease Lease = lease;
@@ -115,6 +116,8 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
             Handle = id, VpnVersion = VpnDhcp.Version, RequestId = discover ? 1 : 2,
             AcceptVpnEcho = discover && request.AcceptVpnEcho,
             AcceptVpnDatagrams = discover && request.AcceptVpnDatagrams,
+            VpnHandoverId = discover ? request.VpnHandoverId : Guid.Empty,
+            AcceptCompression = discover && request.AcceptCompression,
             Operation = discover ? "OpenVpn" : "RequestVpnLease"
         };
         if (id == Guid.Empty || metadata != expected || request.DataCount != 300 || request.Data is null)
@@ -140,10 +143,12 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
             var grant = store.AuthorizeVpn(device, id);
             var subnet = grant.Subnet;
             var xid = ValidateRequest(first, id, device, subnet);
+            transport.CompressRelay = first.AcceptCompression && grant.Compression;
             var (network, lease) = Reserve(id, device, subnet);
             Task ReplyAsync(byte type) => transport.SendAsync(new RpcResponse
             {
                 RequestId = sequence, VpnVersion = VpnDhcp.Version,
+                Compression = type == VpnDhcp.Ack && transport.CompressRelay,
                 VpnDatagramId = type == VpnDhcp.Ack ? peer?.Games?.Id ?? Guid.Empty : Guid.Empty,
                 Data = VpnDhcp.Message(type, xid, device.PublicIdentity, subnet, lease.Address)
             }, setup.Token);
@@ -160,8 +165,16 @@ internal sealed class VpnRouter(StateStore store, AuditLog audit)
                     !lease.Device.HasSameIdentity(device) || store.AuthorizeVpn(device, id).Subnet != subnet)
                     throw new UnauthorizedAccessException();
                 if (lease.Active is { } existing && !existing.Stop.IsCancellationRequested && !existing.Transport.Retired.IsCancellationRequested)
-                    throw new RemoteException("VpnAlreadyJoined");
-                peer = lease.Active = new(id, network, lease, transport, lifetime) { AcceptEcho = first.AcceptVpnEcho };
+                {
+                    // A phone may lose its route before TCP can signal closure.
+                    // Only the same authenticated enrollment and saved join can
+                    // replace that socket. Current() fences off the retired peer.
+                    if (first.VpnHandoverId == Guid.Empty || first.VpnHandoverId != existing.HandoverId)
+                        throw new RemoteException("VpnAlreadyJoined");
+                    _ = existing.Stop.CancelAsync();
+                }
+                peer = lease.Active = new(id, network, lease, transport, lifetime)
+                    { AcceptEcho = first.AcceptVpnEcho, HandoverId = first.VpnHandoverId };
                 lease.Expires = Environment.TickCount64 + VpnDhcp.LeaseSeconds * 1000L;
             }
             if (first.AcceptVpnDatagrams)

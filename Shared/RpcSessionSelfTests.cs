@@ -25,6 +25,90 @@ internal static class RpcSessionSelfTests
         var (clientStream, serverStream) = DuplexStream.Pair();
         using (clientStream)
         using (serverStream)
+        using (var receiver = new SecureTransport(serverStream, material, true, true))
+        using (var sender = new SecureTransport(clientStream, material, false, true))
+        {
+            var data = new byte[RelayFrame.MaxStreamPayload];
+            await sender.SendAsync(new RelayFrame(data), deadline.Token);
+            var basic = await receiver.ReceiveAsync<RelayFrame>(deadline.Token);
+            check(sender.BytesEncrypted == data.Length + 2 && basic.Data.SequenceEqual(data), "Ordinary relay frames default to uncompressed");
+            var baseline = sender.BytesEncrypted;
+            receiver.CompressRelay = sender.CompressRelay = true;
+            await sender.SendAsync(new RelayFrame(data), deadline.Token);
+            var frame = await receiver.ReceiveAsync<RelayFrame>(deadline.Token);
+            using var record = RelayRecord.CopyDatagram(data.AsSpan(0, 1024));
+            await sender.SendAsync(record, deadline.Token);
+            using var received = await receiver.ReceiveAsync<RelayRecord>(deadline.Token);
+            check(frame.Data.SequenceEqual(data) && !frame.End && received.Data.Span.SequenceEqual(record.Data.Span)
+                && sender.BytesEncrypted - baseline < 1024, "Compressed relay and print frames survive AES-GCM, including borrowed UDP buffers");
+            var packed = new byte[1280];
+            var raw = new byte[1280];
+            raw[0] = 0x45;
+            var size = FilePayload.Pack(raw, packed);
+            check(size > 0 && FilePayload.Unpack(packed.AsSpan(0, size), raw) == 1280 && raw[0] == 0x45,
+                "VPN block encoding preserves IPv4 data");
+            foreach (var invalid in new[] { size - 1, size + 1 })
+            {
+                try { FilePayload.Unpack(packed.AsSpan(0, invalid), raw); throw new InvalidOperationException("Invalid Brotli length accepted"); }
+                catch (InvalidDataException) { }
+            }
+            try { FilePayload.Unpack(packed.AsSpan(0, size), raw.AsSpan(0, 100)); throw new InvalidOperationException("Oversized Brotli result accepted"); }
+            catch (InvalidDataException) { check(true, "Truncated, trailing and oversized compressed records are rejected"); }
+        }
+        (clientStream, serverStream) = DuplexStream.Pair();
+        using (clientStream)
+        using (serverStream)
+        using (var server = new SecureTransport(serverStream, material, true, true))
+        using (var transport = new SecureTransport(clientStream, material, false, true) { SupportsReadOptions = true })
+        using (var session = new RpcClientSession(transport))
+        {
+            var conditional = new RpcRequest { Operation = "Read", Count = 4096, IfReadHash = new byte[32] };
+            foreach (var read in new[] { conditional with { PagingIo = true, BypassReadCache = true },
+                conditional with { BypassReadCache = true }, conditional with { ArchiveReadAhead = true, PrefetchBytes = 8192 },
+                conditional })
+            {
+                var pending = session.CallAsync(read, deadline.Token);
+                var received = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+                check((received.IfReadHash == null) == read.ExtendedRead && received.PagingIo == read.PagingIo &&
+                    received.BypassReadCache == read.BypassReadCache && received.ArchiveReadAhead == read.ArchiveReadAhead,
+                    "Older peers receive conditional hashes only on ordinary reads");
+                await server.SendAsync(new RpcResponse { RequestId = received.RequestId, Data = [1] }, deadline.Token);
+                await pending;
+            }
+        }
+        foreach (var test in new[] { "unrequested confirmation", "confirmation with payload", "oversized prefetch",
+            "oversized compressed prefetch", "oversized prefetch confirmation", "prefetch confirmation without grant" })
+        {
+            (clientStream, serverStream) = DuplexStream.Pair();
+            using var clientSide = clientStream;
+            using var serverSide = serverStream;
+            using var server = new SecureTransport(serverSide, material, true, true);
+            using var transport = new SecureTransport(clientSide, material, false, true)
+                { SupportsCompression = true, SupportsReadOptions = true, SupportsExtendedReadHash = true };
+            using var session = new RpcClientSession(transport);
+            bool ahead = test.Contains("prefetch"), compress = test.Contains("compressed");
+            bool cachedWindow = test.Contains("prefetch confirmation");
+            var request = session.CallAsync(new()
+            {
+                Operation = "Read", Count = 4096, ArchiveReadAhead = ahead, PrefetchBytes = ahead ? 8192 : 0,
+                IfReadHash = test == "confirmation with payload" || cachedWindow ? new byte[32] : null, FileCompression = compress
+            }, deadline.Token);
+            var received = await server.ReceiveAsync<RpcRequest>(deadline.Token);
+            await server.SendAsync(new RpcResponse
+            {
+                RequestId = received.RequestId, ReadUnchanged = !ahead || cachedWindow,
+                Length = test == "oversized prefetch confirmation" ? 8193 : 4096,
+                ArchiveReadAhead = ahead && !test.EndsWith("without grant", StringComparison.Ordinal),
+                Data = cachedWindow ? null : ahead ? compress ? FilePayload.Compress(new byte[16384]) : new byte[16384] :
+                    received.IfReadHash != null ? [1] : null,
+                BrotliLength = compress ? 16384 : 0
+            }, deadline.Token);
+            try { await request; throw new InvalidOperationException("Unexpected file reply accepted."); }
+            catch (InvalidDataException) { check(session.IsClosed, "Rejected " + test); }
+        }
+        (clientStream, serverStream) = DuplexStream.Pair();
+        using (clientStream)
+        using (serverStream)
         using (var server = new SecureTransport(serverStream, material, true, true))
         using (var transport = new SecureTransport(clientStream, material, false, true))
         using (var session = new RpcClientSession(transport))

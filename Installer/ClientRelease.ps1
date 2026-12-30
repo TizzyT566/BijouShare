@@ -1,5 +1,5 @@
 #requires -Version 7.6
-# Signing happens only on the build machine. The two packages carry a public
+# Signing happens only on the build machine. The packages carry a public
 # verification key. A server has no authority to issue new client releases.
 function Open-ReleaseSigner {
     if (-not [Security.Cryptography.MLDsa]::IsSupported) { throw 'This build requires Windows ML-DSA support.' }
@@ -23,12 +23,19 @@ function Open-ReleaseSigner {
     finally { [Array]::Clear($encoded) }
 }
 
-function New-ClientReleaseManifest([string]$package, [version]$version, $signer) {
+function New-ClientReleaseManifest([string]$package, [version]$version, $signer, [int]$AndroidBuild) {
     $stream = [IO.File]::OpenRead($package)
     try {
         if ($stream.Length -le 0 -or $stream.Length -gt 128MB) { throw 'Invalid update package size.' }
-        $header = [byte[]]::new(50)
-        [Text.Encoding]::ASCII.GetBytes('BSCU0001').CopyTo($header, 0)
+        if ($PSBoundParameters.ContainsKey('AndroidBuild')) {
+            if ($AndroidBuild -le 0) { throw 'Invalid Android version code.' }
+            $header = [byte[]]::new(54)
+            [Text.Encoding]::ASCII.GetBytes('BSAU0001').CopyTo($header, 0)
+            [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder($AndroidBuild)).CopyTo($header, 50)
+        } else {
+            $header = [byte[]]::new(50)
+            [Text.Encoding]::ASCII.GetBytes('BSCU0001').CopyTo($header, 0)
+        }
         $offset = 8
         foreach ($part in $version.Major, $version.Minor, $version.Build) {
             $header[$offset] = $part -shr 8

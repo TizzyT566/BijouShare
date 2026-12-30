@@ -14,11 +14,13 @@
   <div id="setup-screen" class="login-screen" hidden>
     <form id="setup" class="login-card setup-card" aria-labelledby="setup-title" autocomplete="off">
       <div class="entry-identity"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b><small>Server console<span data-version></span></small></span></div></div>
-      <h1 id="setup-title">Set up your server</h1><p class="muted">Choose the name your clients will see and create your administrator account.</p>
+      <h1 id="setup-title">Set up your server</h1>
       <label for="setup-server-name">Server name<input id="setup-server-name" name="serverName" autocomplete="off" required maxlength="100" pattern="[A-Za-z0-9\-]+" spellcheck="false" aria-describedby="setup-server-hint"></label>
       <p id="setup-server-hint" class="hint">Use 1–100 letters, digits, or dashes.</p>
-      <label for="setup-admin-name">Administrator name<input id="setup-admin-name" name="adminName" autocomplete="off" required maxlength="100" spellcheck="false" aria-describedby="setup-admin-hint"></label>
-      <p id="setup-admin-hint" class="hint">You will use this account to manage the server.</p>
+      <label for="setup-link-host">Hostname or IP address for links</label>
+      <input id="setup-link-host" name="linkHost" required maxlength="253" placeholder="files.example.com" autocomplete="off" spellcheck="false" aria-describedby="setup-host-hint">
+      <p id="setup-host-hint" class="hint">Enter an address clients can reach. The server adds the port.</p>
+      <label for="setup-admin-name">Console administrator name</label><input id="setup-admin-name" name="adminName" autocomplete="off" required maxlength="100" spellcheck="false">
       <div class="setup-passwords">
         <div><label for="setup-password">Password</label><div class="password-field"><input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="14" maxlength="1024" aria-describedby="setup-password-hint"><button type="button" class="password-toggle" data-password-toggle="setup-password" aria-controls="setup-password" aria-pressed="false" aria-label="Show password">Show</button></div></div>
         <div><label for="setup-confirmation">Confirm password</label><div class="password-field"><input id="setup-confirmation" name="confirmPassword" type="password" autocomplete="new-password" required minlength="14" maxlength="1024"><button type="button" class="password-toggle" data-password-toggle="setup-confirmation" aria-controls="setup-confirmation" aria-pressed="false" aria-label="Show password confirmation">Show</button></div></div>
@@ -75,11 +77,16 @@
   </form></dialog>
   <dialog id="invite-result" aria-labelledby="invite-result-title" aria-describedby="invite-result-description">
     <div class="dialog-heading"><h2 id="invite-result-title">Your invite is ready</h2><button type="button" id="close-invite-result" class="quiet" aria-label="Close invite details">✕</button></div>
-    <p id="invite-result-description" class="muted">Send the invite link through a trusted channel. It includes the server verification fingerprint and a code that grants the selected groups. Copy the link before closing this dialog.</p>
-    <label for="invite-code">Invite code</label><div class="copy-field"><input id="invite-code" class="mono" readonly autocomplete="off" spellcheck="false"><button type="button" data-copy-invite-code>Copy code</button></div>
-    <label for="invite-link-host">Server LAN hostname or IP</label><input id="invite-link-host" maxlength="253" autocomplete="off" spellcheck="false" aria-describedby="invite-host-hint"><p id="invite-host-hint" class="hint">Use an address reachable from the client. The link opens its installed BijouShare application.</p>
-    <p id="invite-local-warning" class="address-warning" role="status" hidden>This address points to the client itself. Enter the server’s LAN address to share this link with another device.</p>
-    <label for="invite-uri">Invite link</label><div class="copy-field"><input id="invite-uri" class="mono" readonly autocomplete="off" spellcheck="false"><button type="button" data-copy-invite-link>Copy link</button></div>
-    <p id="invite-link-error" class="error" role="alert"></p><div class="dialog-actions"><button type="button" id="done-invite-result" class="quiet">Done</button><a id="open-invite-link" class="button-link">Open BijouShare</a></div>
+    <p id="invite-result-description" class="muted">Copy the link before closing. Anyone with it can enroll in the selected groups, so share it privately.</p>
+    <label for="invite-link-host">Hostname or IP for this invite</label><input id="invite-link-host" maxlength="253" autocomplete="off" spellcheck="false" aria-describedby="invite-host-hint"><p id="invite-host-hint" class="hint">Change the default in Settings → Client links.</p>
+    <p id="invite-local-warning" class="address-warning" role="status" hidden>This address only works on the server itself.</p>
+    <label for="invite-uri">Invite link</label>
+    <textarea id="invite-uri" class="mono" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
+    <p id="invite-link-error" class="error" role="alert"></p>
+    <details id="invite-code-details"><summary>Invite code</summary>
+      <div class="copy-field"><input id="invite-code" aria-label="Invite code" class="mono" readonly autocomplete="off" spellcheck="false"><button type="button" data-copy-invite-code>Copy code</button></div>
+    </details>
+    <p id="invite-copy-status" role="status" class="hint"></p>
+    <div class="dialog-actions"><button type="button" id="done-invite-result" class="quiet">Done</button><a id="open-invite-link" class="button-link quiet">Open BijouShare</a><button type="button" class="primary" data-copy-invite-link><span class="bi bi-copy" aria-hidden="true"></span>Copy link</button></div>
   </dialog><div id="toast" role="status" aria-atomic="true" hidden></div>
 </body></html>

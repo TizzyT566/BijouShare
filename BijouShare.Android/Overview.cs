@@ -12,6 +12,7 @@ public sealed partial class MainActivity
     {
         var heading = Heading("Overview");
         ActionButton(heading, "Connect", () => ConnectServer(), true, icon: Icons.bs_plus);
+        UpdateNotice();
         if (data.Servers.Length == 0)
         {
             Empty(Icons.drives, "No servers yet", data.Drives.Length == 0
@@ -39,7 +40,8 @@ public sealed partial class MainActivity
     {
         var card = Card(9, 12);
         var row = Stack(card, true);
-        var online = data.Servers.Count(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id) is { Failure: null });
+        bool offline = network?.Available == false;
+        var online = offline ? 0 : data.Servers.Count(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id) is { Failure: null });
         Metric(Icons.bs_server, "Servers online", Tab.Drives, () => online);
         Metric(Icons.bs_network, "Local ports", Tab.Services, () => data.Listeners
             .Where(s => Services.Ports.GetValueOrDefault(s)?.StartsWith("127.0.0.1:", StringComparison.Ordinal) == true)
@@ -54,7 +56,7 @@ public sealed partial class MainActivity
             status.SetMinimumHeight(Dp(48));
             Icon(status, Icons.bs_info, 17, 8, tint: Muted);
             var failed = data.Servers.Count(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id)?.Failure != null);
-            var message = failed switch
+            var message = offline ? "Offline. Waiting for network." : failed switch
             {
                 0 => "Checking servers…",
                 1 => "1 server needs attention",
@@ -112,7 +114,7 @@ public sealed partial class MainActivity
     {
         if (data.Servers.Length == 1) { OpenServer(data.Servers[0]); return; }
         var names = data.Drives.ToDictionary(d => d.Id, d => d.Name);
-        var options = data.Servers.Select(s => $"{names[s.Drive]}  /  {s.Name ?? s.Location}").ToArray();
+        var options = data.Servers.Select(s => $"{names[s.Drive]}  /  {data.ServerLabel(s)}").ToArray();
         new AlertDialog.Builder(this)!.SetTitle("Browse files")!
             .SetItems(options, (_, e) => Guard(() => OpenServer(data.Servers[e.Which])))!
             .SetNegativeButton("Cancel", (_, _) => { })!.Show();

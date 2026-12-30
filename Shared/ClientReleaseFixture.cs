@@ -9,6 +9,9 @@ internal sealed class ClientReleaseFixture
     internal readonly byte[] PublicKey;
     internal readonly byte[] Package = RandomNumberGenerator.GetBytes(Wire.MaxChunk + 39);
     internal readonly byte[] Manifest = new byte[ClientRelease.ManifestSize];
+    internal const int AndroidBuild = 31415;
+    internal readonly byte[] AndroidPackage = RandomNumberGenerator.GetBytes(Wire.MaxChunk + 19);
+    internal readonly byte[] AndroidManifest = new byte[AndroidRelease.ManifestSize];
     internal ClientReleaseFixture()
     {
         using var signer = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
@@ -21,5 +24,12 @@ internal sealed class ClientReleaseFixture
         BinaryPrimitives.WriteInt32BigEndian(Manifest.AsSpan(14), Package.Length);
         SHA3_256.HashData(Package).CopyTo(Manifest, 18);
         signer.SignData(Manifest.AsSpan(0, ClientRelease.HeaderSize), Manifest.AsSpan(ClientRelease.HeaderSize));
+
+        "BSAU0001"u8.CopyTo(AndroidManifest);
+        Manifest.AsSpan(8, 6).CopyTo(AndroidManifest.AsSpan(8));
+        BinaryPrimitives.WriteInt32BigEndian(AndroidManifest.AsSpan(14), AndroidPackage.Length);
+        SHA3_256.HashData(AndroidPackage).CopyTo(AndroidManifest, 18);
+        BinaryPrimitives.WriteInt32BigEndian(AndroidManifest.AsSpan(50), AndroidBuild);
+        signer.SignData(AndroidManifest.AsSpan(0, AndroidRelease.HeaderSize), AndroidManifest.AsSpan(AndroidRelease.HeaderSize));
     }
 }

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 using BijouShare.Shared;
 
@@ -75,9 +76,11 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         public long BytesWritten;
         public bool TriedArchiveGuard;
         public ArchiveReadGuard? ArchiveGuard;
+        public ArchiveReadGuard? SharedGuard;
+        public bool TriedSharedGuard;
         public object WriteGate { get; } = new();
     }
-    private sealed record RangeLock(Guid Handle, string Physical, long Offset, long Length);
+    private sealed record RangeLock(Guid Handle, ExportPathGuard.FileKey Key, long Offset, long Length);
     private sealed record PolicyScope(ExportShare Share, string Root);
     private static readonly DateTime VolumeTime = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     private static RemoteEntry Root => new("", FileAttributes.Directory, 0, VolumeTime, VolumeTime, VolumeTime,
@@ -181,34 +184,41 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 _ => throw new UnauthorizedAccessException()
             };
         }
+        if (request.Operation == "Open" && request.Handle != Guid.Empty)
+            throw new RemoteException("InvalidHandle");
         var handle = request.Handle != Guid.Empty ? GetHandle(session, request.Handle) : null;
         if (handle is { Cleaned: true } && request.Operation is not ("Read" or "Write" or "Flush" or "Stat" or "Security"))
             throw new RemoteException("InvalidHandle");
         var location = handle?.Location ?? Resolve(request.Path);
-        CheckShare(location);
+        var currentShare = CheckShare(location);
         // Reject disallowed operations before probing the filesystem. This also
         // covers SYNCHRONIZE-only opens that request no explicit data rights.
         if (handle is null) Preauthorize(location, principal, request);
         bool byStream = handle?.Stream is not null && request.Operation is
             "Read" or "Write" or "Flush" or "Stat" or "Security" or "Resize" or "Allocate" or "Lock" or "Unlock";
         using var path = byStream ? null : CheckLocation(location, request.Operation == "List");
+        ExportPathGuard.NativeInfo? streamInfo = null;
         if (byStream)
         {
             if (handle!.Unlinked)
             {
-                if (!request.PagingIo || request.Operation != "Read") throw new UnauthorizedAccessException();
+                // A reader that shared DELETE still owns the original stream.
+                // Read rechecks permissions and limits cleaned handles to paging.
+                if (request.Operation != "Read") throw new UnauthorizedAccessException();
             }
-            else ExportPathGuard.Verify(handle.Stream!.SafeFileHandle, location.Physical, handle.Key);
+            else streamInfo = ExportPathGuard.Verify(handle.Stream!.SafeFileHandle, location.Physical, handle.Key);
             if (IsClientProfilePath(location.Physical)) throw new UnauthorizedAccessException();
         }
-        else if (handle is not null && path!.Key != handle.Key)
+        else if (handle is not null && (handle.Unlinked || path!.Key != handle.Key))
             throw new UnauthorizedAccessException();
+        else if (handle is null && request.Operation != "Open" && path is { ParentExists: false })
+            throw MissingParent(location, principal);
         return request.Operation switch
         {
             "Open" => Open(session, device, principal, location, request, path!),
-            "Stat" => new() { Entry = Stat(location, principal, path, handle) },
+            "Stat" => new() { Entry = Stat(location, principal, path, streamInfo) },
             "List" => List(session, location, principal, request, path!),
-            "Read" => Read(RequireHandle(handle), principal, request),
+            "Read" => Read(RequireHandle(handle), principal, request, currentShare.Prefetch),
             "Write" => Write(RequireHandle(handle), principal, request, transfers),
             "Flush" => Flush(RequireHandle(handle)),
             "Resize" => Resize(RequireHandle(handle), principal, request.Length),
@@ -230,7 +240,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             throw new ArgumentException("Invalid open mode.");
         if (request.Mode == FileMode.CreateNew)
             throw new RemoteException("Exists");
-        if (request.Mode is not (FileMode.Open or FileMode.OpenOrCreate) ||
+        if (request.DeleteOnClose || request.Mode is not (FileMode.Open or FileMode.OpenOrCreate) ||
             (RequiredAccess(request.Access, true) & ~Root.Permissions) != 0)
             throw new UnauthorizedAccessException("The virtual root is read-only.");
         return new()
@@ -272,6 +282,14 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (Effective(location, principal) == Permission.None)
             throw new UnauthorizedAccessException();
         if (request.Operation != "Open") return;
+        if (request.DeleteOnClose)
+        {
+            // DELETE access alone may be granted for a rename. A caller explicitly
+            // requesting deletion must qualify before we create or truncate anything.
+            if (location.Relative.Length == 0 || !AccessMask.Deletes(request.Access))
+                throw new UnauthorizedAccessException();
+            Demand(location, principal, Permission.Delete);
+        }
         // With FILE_OPEN, Windows may discover a directory even when Directory
         // is false. At least one possible object type must permit the open.
         if (!request.Directory)
@@ -333,11 +351,12 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         }
         catch { path.Dispose(); throw; }
     }
-    private void CheckShare(Location location)
+    private ExportShare CheckShare(Location location)
     {
         var current = store.Read(s => s.Shares.SingleOrDefault(x => x.Id == location.Share.Id && x.Enabled));
-        if (current is null || current != location.Share)
+        if (current is null || !current.SameTarget(location.Share))
             throw new UnauthorizedAccessException();
+        return current;
     }
     private Permission Effective(Location location, Device principal)
     {
@@ -364,22 +383,36 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         var index = location.Relative.LastIndexOf('/');
         return Resolve(location.Share.Name + (index < 0 ? "" : "/" + location.Relative[..index]));
     }
-    private RemoteEntry Stat(Location location, Device principal, ExportPathGuard? path, OpenHandle? handle = null)
+    private Exception MissingParent(Location location, Device principal)
+    {
+        // Only distinguish a missing ancestor from a missing leaf when the
+        // caller can inspect the directory chain within this export.
+        const Permission inspect = Permission.ListDirectory | Permission.ReadAttributes;
+        if (location.Relative.Length == 0 || (Effective(location, principal) & Permission.ReadAttributes) == 0)
+            return new FileNotFoundException();
+        while (location.Relative.Length != 0)
+        {
+            location = Parent(location);
+            if ((Effective(location, principal) & inspect) != inspect)
+                return new FileNotFoundException();
+        }
+        return new RemoteException("PathNotFound");
+    }
+    private RemoteEntry Stat(Location location, Device principal, ExportPathGuard? path, in ExportPathGuard.NativeInfo? streamInfo)
     {
         Demand(location, principal, Permission.ReadAttributes);
-        if (handle?.Stream is { } stream)
-        {
-            return new(location.Relative.Length == 0 ? location.Share.Name : Path.GetFileName(location.Physical),
-                ExportAttributes(location, File.GetAttributes(stream.SafeFileHandle)), stream.Length, File.GetCreationTimeUtc(stream.SafeFileHandle),
-                File.GetLastAccessTimeUtc(stream.SafeFileHandle), File.GetLastWriteTimeUtc(stream.SafeFileHandle), Effective(location, principal));
-        }
-        var leaf = path!.Leaf;
-        var attributes = File.GetAttributes(leaf);
-        return new(location.Relative.Length == 0 ? location.Share.Name : Path.GetFileName(location.Physical),
-            ExportAttributes(location, attributes), path.Directory ? 0 : RandomAccess.GetLength(leaf),
-            File.GetCreationTimeUtc(leaf), File.GetLastAccessTimeUtc(leaf), File.GetLastWriteTimeUtc(leaf),
-            Effective(location, principal));
+        return Describe(location, streamInfo ?? path!.Metadata, Effective(location, principal));
     }
+
+    // Inspection already obtained the size, attributes and timestamps in one
+    // native call. Use that verified snapshot only for the current operation.
+    private static string EntryName(Location location) =>
+        location.Relative.Length == 0 ? location.Share.Name : Path.GetFileName(location.Physical);
+    private static RemoteEntry Describe(Location location, in ExportPathGuard.NativeInfo info, Permission allowed,
+        string? name = null) =>
+        new(name ?? EntryName(location),
+            ExportAttributes(location, info.Attributes), info.Length, info.CreationTimeUtc,
+            info.LastAccessTimeUtc, info.LastWriteTimeUtc, allowed);
     private static FileAttributes ExportAttributes(Location location, FileAttributes attributes)
     {
         // Drive roots are normally Hidden|System on Windows. An explicitly named export is a
@@ -402,7 +435,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 var location = Resolve(share.Name);
                 Demand(location, principal, Permission.ReadAttributes);
                 using var path = CheckLocation(location);
-                entries.Add(Stat(location, principal, path));
+                entries.Add(Describe(location, path.Metadata, Effective(location, principal)));
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
         }
@@ -425,6 +458,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     private RpcResponse List(Guid session, Location location, Device principal, RpcRequest request, ExportPathGuard path)
     {
         Demand(location, principal, Permission.ListDirectory);
+        if (!path.Exists) throw new FileNotFoundException();
         if (!path.Directory)
             throw new RemoteException("NotADirectory");
         if (request.Offset is < 0 or > int.MaxValue || request.Count is < 0 or > 256)
@@ -466,7 +500,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                     Path.Combine(location.Physical, entry.Name));
                 var allowed = Effective(child, principal);
                 if ((allowed & Permission.ReadAttributes) == 0 ||
-                    !ExportPathGuard.VisibleChild(child.Physical, entry is DirectoryInfo) ||
+                    !ExportPathGuard.TryInspectChild(child.Physical, entry is DirectoryInfo, out var info) ||
                     IsProtectedExportPath(child.Physical, protectedRoots))
                     continue;
                 // Offsets and lookahead are over visible entries only. Revalidate
@@ -477,8 +511,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                     cursor.Pending = true;
                     break;
                 }
-                result.Add(new(entry.Name, entry.Attributes, entry is FileInfo file ? file.Length : 0,
-                    entry.CreationTimeUtc, entry.LastAccessTimeUtc, entry.LastWriteTimeUtc, allowed));
+                result.Add(Describe(child, info, allowed, entry.Name));
                 cursor.Position++;
                 estimatedBytes += 768 + 6 * entry.Name.Length;
             }
@@ -494,7 +527,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     private static Permission RequiredAccess(uint access, bool directory)
     {
         if ((access & (AccessMask.WriteDac | AccessMask.WriteOwner)) != 0)
-            throw new FileAccessDenial("The open requested a change to the Windows owner or ACL. BijouShare manages access through group permissions.");
+            throw new FileAccessDenial($"The open (access 0x{access:X8}) requested a change to the Windows owner or ACL. BijouShare manages access through group permissions.");
         var permission = Permission.None;
         if (AccessMask.Reads(access))
             permission |= directory ? Permission.ListDirectory : Permission.ReadData;
@@ -546,39 +579,57 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (existed && request.Mode == FileMode.CreateNew)
             throw new RemoteException("Exists");
         if (!existed && request.Mode is FileMode.Open or FileMode.Truncate)
-            throw new FileNotFoundException();
+            throw path.ParentExists ? new FileNotFoundException() : MissingParent(location, principal);
         if (request.Directory && existed && !path.Directory)
             throw new RemoteException("NotADirectory");
         var write = AccessMask.Writes(request.Access);
         if (!directory && !write &&
             (request.Mode is FileMode.Truncate or FileMode.Append || existed && request.Mode == FileMode.Create))
             throw new UnauthorizedAccessException();
+        if (!directory && existed && request.Mode is (FileMode.Create or FileMode.Truncate) && AccessMask.AppendOnly(request.Access))
+            throw new UnauthorizedAccessException();
         if (!existed)
         {
             var parent = Parent(location);
             Demand(parent, principal, directory ? Permission.CreateDirectories : Permission.CreateFiles);
-            if (!path.ParentExists)
-                throw new DirectoryNotFoundException();
+            if (!path.ParentExists) throw MissingParent(location, principal);
             ValidateAttributes(request.Attributes);
+        }
+        if (request.DeleteOnClose && ((existed ? path.Metadata.Attributes : request.Attributes) & FileAttributes.ReadOnly) != 0)
+            throw new UnauthorizedAccessException();
+        if (existed && request.Mode == FileMode.Create)
+        {
+            // We open then truncate the verified object, so reproduce CREATE_ALWAYS's
+            // protection against accidentally overwriting hidden or system files.
+            const FileAttributes protectedFlags = FileAttributes.Hidden | FileAttributes.System;
+            if ((path.Metadata.Attributes & protectedFlags & ~request.Attributes) != 0)
+                throw new UnauthorizedAccessException();
         }
         if (directory && existed && request.Mode is FileMode.Create or FileMode.Truncate or FileMode.Append)
             throw new UnauthorizedAccessException();
         CheckSharing(location.Physical, request.Access, request.Share, directory);
         FileStream? stream = null;
-        bool archiveRead = request.ArchiveReadAhead && !directory && existed && !write && AccessMask.Reads(request.Access)
-            && request.Mode == FileMode.Open && location.Physical.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+        bool cacheable = !directory && existed && !write && AccessMask.Reads(request.Access) &&
+            request.Mode == FileMode.Open && !AccessMask.IsImageRead(request.Access, location.Physical);
+        bool archiveRead = cacheable && request.ArchiveReadAhead && location.Share.Prefetch;
+        bool overlapped = archiveRead || cacheable && store.Read(s => s.Performance.RamCache);
         try
         {
-            ExportPathGuard.FileKey key;
+            ExportPathGuard.NativeInfo metadata;
             if (directory)
             {
-                if (!existed) ExportPathGuard.CreateFolder(location.Physical);
-                if (existed) key = path.Key!.Value;
+                if (existed) metadata = path.Metadata;
                 else
                 {
+                    ExportPathGuard.CreateFolder(location.Physical);
                     using var created = CheckLocation(location, true);
                     if (!created.Directory) throw new UnauthorizedAccessException();
-                    key = created.Key!.Value;
+                    metadata = created.Metadata;
+                    if ((request.Attributes & SettableAttributes) != 0)
+                    {
+                        ApplyAttributes(location, request.Attributes, metadata.Key);
+                        metadata = ExportPathGuard.Verify(created.Leaf, location.Physical, metadata.Key);
+                    }
                 }
             }
             else if (AccessMask.Reads(request.Access) || write || !existed)
@@ -589,8 +640,10 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 uint access = (read ? AccessMask.GenericRead : 0u) |
                     (write ? AccessMask.GenericWrite : 0u) | AccessMask.ReadAttributes;
                 uint flags = 0x00200000u | (uint)FileOptions.RandomAccess |
-                    (archiveRead ? (uint)FileOptions.Asynchronous : 0u) |
+                    (overlapped ? (uint)FileOptions.Asynchronous : 0u) |
                     (request.WriteThrough ? unchecked((uint)FileOptions.WriteThrough) : 0u);
+                // Let NTFS apply creation defaults and inherited indexing flags.
+                if (!existed) flags |= (uint)(request.Attributes & SettableAttributes);
                 var opened = CreateFileNative(@"\\?\" + location.Physical, access,
                     write ? FileShare.Read | FileShare.Delete : FileShare.ReadWrite | FileShare.Delete,
                     IntPtr.Zero, existed ? FileMode.Open : FileMode.CreateNew, flags, IntPtr.Zero);
@@ -602,31 +655,33 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                         var error = Marshal.GetExceptionForHR(hr)!;
                         throw error is COMException ? new IOException(error.Message, hr) : error;
                     }
-                    key = ExportPathGuard.Verify(opened, location.Physical, path.Key);
+                    metadata = ExportPathGuard.Verify(opened, location.Physical, path.Key);
                     if (read || write)
                     {
                         stream = new FileStream(opened, read ? write ? FileAccess.ReadWrite : FileAccess.Read : FileAccess.Write,
-                            4096, archiveRead);
-                        if (existed && request.Mode is FileMode.Create or FileMode.Truncate) stream.SetLength(0);
+                            4096, overlapped);
+                        if (existed && request.Mode is FileMode.Create or FileMode.Truncate)
+                        {
+                            stream.SetLength(0);
+                            metadata = ExportPathGuard.Verify(opened, location.Physical, metadata.Key);
+                        }
                     }
                 }
                 finally { if (stream is null) opened.Dispose(); }
             }
-            else key = path.Key!.Value;
-            if (!existed && request.Attributes != 0)
-                ApplyAttributes(location, request.Attributes, key);
+            else metadata = path.Metadata;
             if (!existed)
                 ClearDirectoryCursors();
             var id = Guid.NewGuid();
             var handle = new OpenHandle(id, session, identity, location, request.Access, request.Share, stream, directory,
                 request.Mode == FileMode.Append || AccessMask.AppendOnly(request.Access))
-                { OpenOutcomeId = request.OutcomeId, ArchiveReadAhead = archiveRead, Key = key };
+                { OpenOutcomeId = request.OutcomeId, ArchiveReadAhead = archiveRead, Key = metadata.Key };
             // Opening requires only requested rights; it must not silently require ReadAttributes as well.
-            using var metadata = stream is null && !existed
-                ? ExportPathGuard.OpenChecked(location.Physical, AccessMask.ReadAttributes, key) : null;
-            var attributes = ExportAttributes(location, File.GetAttributes(stream?.SafeFileHandle ?? metadata ?? path.Leaf));
-            var info = new RemoteEntry(Path.GetFileName(location.Physical), attributes, stream?.Length ?? 0,
-                VolumeTime, VolumeTime, VolumeTime, Effective(location, principal));
+            var allowed = Effective(location, principal);
+            var info = (allowed & Permission.ReadAttributes) != 0
+                ? Describe(location, metadata, allowed)
+                : new RemoteEntry(EntryName(location), ExportAttributes(location, metadata.Attributes),
+                    stream is null ? 0 : metadata.Length, VolumeTime, VolumeTime, VolumeTime, allowed);
             audit.WriteFrequent(principal, "Open", Virtual(location),
                 detail: $"{(existed ? "Existing" : "Created")} {(directory ? "folder" : "file")} · {request.Mode} · Access 0x{request.Access:X8}");
             handles.Add(id, handle);
@@ -634,6 +689,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             return new()
             {
                 Handle = id,
+                Compression = location.Share.Compression,
                 ArchiveReadAhead = archiveRead,
                 Entry = info,
                 Existed = existed
@@ -669,7 +725,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         var required = GetSharingAccess(access);
         if (required == FileShare.None)
             return;
-        foreach (var h in handles.Values.Where(x => x.Location.Physical.Equals(path, StringComparison.OrdinalIgnoreCase)))
+        foreach (var h in handles.Values.Where(x => !x.Unlinked && x.Location.Physical.Equals(path, StringComparison.OrdinalIgnoreCase)))
         {
             if (!directory && AccessMask.Writes(access) && h.Writer)
                 throw SharingConflict(h, "A writable file handle is already open.");
@@ -690,11 +746,11 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         Bounds(offset, length);
         if (length == 0)
             return;
-        if (ranges.Any(x => x.Handle != h.Id && x.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase) &&
+        if (ranges.Any(x => x.Handle != h.Id && x.Key == h.Key &&
             offset < x.Offset + x.Length && x.Offset < offset + length))
             throw new RemoteException("LockViolation");
     }
-    private RpcResponse Read(OpenHandle h, Device principal, RpcRequest request)
+    private RpcResponse Read(OpenHandle h, Device principal, RpcRequest request, bool allowPrefetch)
     {
         if (h.Cleaned && !request.PagingIo)
             throw new RemoteException("InvalidHandle");
@@ -705,39 +761,60 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             throw new ArgumentException("Invalid read size.");
         CheckRanges(h, request.Offset, request.Count);
         int size = request.Count;
+        int window = request.PrefetchBytes == 0 ? Wire.ArchiveReadSize : request.PrefetchBytes;
         bool readAhead = false;
-        if (h.ArchiveReadAhead && request.ArchiveReadAhead && !h.Cleaned && !request.PagingIo &&
-            size is > 0 and < Wire.ArchiveReadSize && request.Offset <= long.MaxValue - Wire.ArchiveReadSize &&
-            !ranges.Any(r => r.Handle != h.Id && r.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase) &&
-                request.Offset < r.Offset + r.Length && r.Offset < request.Offset + Wire.ArchiveReadSize))
+        bool direct = request.PagingIo || request.BypassReadCache || h.Cleaned || h.Unlinked;
+        if (!direct && allowPrefetch && h.ArchiveReadAhead && request.ArchiveReadAhead &&
+            size > 0 && window > size && window <= Wire.ArchiveReadSize && request.Offset <= long.MaxValue - window &&
+            !ranges.Any(r => r.Handle != h.Id && r.Key == h.Key &&
+                request.Offset < r.Offset + r.Length && r.Offset < request.Offset + window))
         {
             lock (h.WriteGate)
             {
-                if (!h.TriedArchiveGuard)
+                // Never switch legacy oplock types on a live file handle.
+                // A handle already serving shared RAM hits keeps doing that.
+                if (!h.TriedArchiveGuard && h.SharedGuard == null)
                 {
                     h.TriedArchiveGuard = true;
                     h.ArchiveGuard = ArchiveReadGuard.TryAcquire(h.Stream.SafeFileHandle);
                 }
                 readAhead = h.ArchiveGuard?.TryGrant(store) == true;
             }
-            if (readAhead) size = Wire.ArchiveReadSize;
+            if (readAhead) size = window;
         }
         var borrowed = request.BorrowReadBuffer && request.Count != 0;
         var buffer = borrowed ? ArrayPool<byte>.Shared.Rent(size) : new byte[size];
         try
         {
             int count;
-            try { count = RandomAccess.Read(h.Stream.SafeFileHandle, buffer.AsSpan(0, size), request.Offset); }
+            bool unchanged = false;
+            // The candidate covers the full requested range. A denied window
+            // is a different range and must return ordinary bytes. Direct reads
+            // always check the actual file even when the digest matches.
+            var hash = request.ArchiveReadAhead == readAhead ? request.IfReadHash : null;
+            try
+            {
+                var target = buffer.AsSpan(0, size);
+                var tuning = !direct && h.Stream.IsAsync && !h.Writer && size > 0
+                    ? store.Read(s => s.Performance) : null;
+                count = ReadRange(h, principal.Id, request.Offset, target, tuning, hash, out unchanged);
+            }
             catch (IOException) when (readAhead)
             {
                 readAhead = false;
                 count = RandomAccess.Read(h.Stream.SafeFileHandle, buffer.AsSpan(0, request.Count), request.Offset);
+            }
+            if (unchanged)
+            {
+                if (borrowed) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                return new() { ReadUnchanged = true, Length = count, ArchiveReadAhead = readAhead };
             }
             if (count > 0) Interlocked.Add(ref h.BytesRead, count);
             if (borrowed)
                 return new()
                 {
                     Data = buffer,
+                    Compression = !direct && h.Location.Share.Compression && request.FileCompression,
                     ArchiveReadAhead = readAhead,
                     BorrowedCount = count,
                     OwnsData = true
@@ -746,11 +823,41 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 Array.Resize(ref buffer, count);
             return new()
             {
-                Data = buffer, ArchiveReadAhead = readAhead
+                Data = buffer, ArchiveReadAhead = readAhead, Compression = !direct && h.Location.Share.Compression && request.FileCompression
             };
         }
         catch { if (borrowed) ArrayPool<byte>.Shared.Return(buffer, clearArray: true); throw; }
     }
+    private int ReadRange(OpenHandle h, Guid device, long offset, Span<byte> data, ServerPerformance? tuning,
+        ReadOnlySpan<byte> hash, out bool unchanged)
+    {
+        ArchiveReadGuard? guard = null;
+        HotReadCache.Range range = default;
+        if (tuning is { RamCache: true })
+        {
+            range = new(h.Location.Share.Id, h.Key, offset, data.Length);
+            if (store.ReadCache.TryRead(range, device, data, hash, out int cached, out bool promote, out unchanged))
+                return cached;
+            if (promote)
+            {
+                lock (h.WriteGate)
+                {
+                    if (h.ArchiveGuard == null && !h.TriedSharedGuard)
+                    {
+                        h.TriedSharedGuard = true;
+                        h.SharedGuard = ArchiveReadGuard.TryAcquire(h.Stream!.SafeFileHandle, shared: true);
+                    }
+                    guard = h.ArchiveGuard ?? h.SharedGuard;
+                }
+            }
+        }
+        int count = RandomAccess.Read(h.Stream!.SafeFileHandle, data, offset);
+        byte[]? digest = count > 0 && !hash.IsEmpty ? SHA3_256.HashData(data[..count]) : null;
+        unchanged = digest != null && CryptographicOperations.FixedTimeEquals(hash, digest);
+        if (guard != null) store.ReadCache.Store(range, guard, data[..count], tuning!.LimitMiB, digest);
+        return count;
+    }
+
     private RpcResponse Write(OpenHandle h, Device principal, RpcRequest request, ServerTransfers.Counters? transfers)
     {
         lock (h.WriteGate)
@@ -771,16 +878,29 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             throw new UnauthorizedAccessException();
         if (request.Data is null || request.DataCount > Wire.MaxChunk)
             throw new ArgumentException("Invalid write size.");
+        bool compressed = request.BrotliLength != 0;
+        if (compressed && (!h.Location.Share.Compression || !FilePayload.ValidSizes(request.DataCount, request.BrotliLength)))
+            throw new ArgumentException("Invalid compressed write.");
+        int length = compressed ? request.BrotliLength : request.DataCount;
         var offset = request.Append || h.AppendOnly ? h.Stream.Length : request.Offset;
-        Bounds(offset, request.DataCount);
-        var count = request.PagingIo ? (int)Math.Min(request.DataCount, Math.Max(0, h.Stream.Length - offset)) : request.DataCount;
+        Bounds(offset, length);
+        var count = request.PagingIo ? (int)Math.Min(length, Math.Max(0, h.Stream.Length - offset)) : length;
         CheckRanges(h, offset, count);
-        if (count == 0)
-            return new()
+        // Check the logical range and permissions before expanding. A short
+        // paging write must still validate the entire compressed payload.
+        var payload = request.Data.AsSpan(request.DataOffset, request.DataCount);
+        var expanded = compressed ? ArrayPool<byte>.Shared.Rent(length) : null;
+        try
+        {
+            if (expanded != null)
             {
-                Length = 0
-            };
-        RandomAccess.Write(h.Stream.SafeFileHandle, request.Data.AsSpan(request.DataOffset, count), offset);
+                FilePayload.Expand(payload, expanded.AsSpan(0, length));
+                payload = expanded;
+            }
+            if (count == 0) return new() { Length = 0 };
+            RandomAccess.Write(h.Stream.SafeFileHandle, payload[..count], offset);
+        }
+        finally { if (expanded != null) ArrayPool<byte>.Shared.Return(expanded, clearArray: true); }
         if (request.WriteThrough)
             h.Stream.Flush(true);
         h.BytesWritten += count;
@@ -827,22 +947,25 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         {
             h.Cleaned = true;
             h.ArchiveGuard?.EndClientReads();
+            // Windows may retain a closed image or mapped file for late paging.
+            // Leave the backing stream alive without holding cache locks.
+            ReleaseReadGuards(h);
             ranges.RemoveAll(range => range.Handle == h.Id);
         }
         return new();
     }
     private void Mutation(Location location, OpenHandle? handle)
     {
-        var writer = handles.Values.FirstOrDefault(x => x.Id != handle?.Id && x.Writer && x.Location.Physical.Equals(location.Physical, StringComparison.OrdinalIgnoreCase));
+        var writer = handles.Values.FirstOrDefault(x => !x.Unlinked && x.Id != handle?.Id && x.Writer && x.Location.Physical.Equals(location.Physical, StringComparison.OrdinalIgnoreCase));
         if (writer is not null)
             throw SharingConflict(writer, "A writable file handle is still open.");
     }
-    private void MetadataMutation(Location location, Device principal, OpenHandle? h)
+    // Attribute-only access does not contend for the file's data writer lease.
+    private void DemandMetadataWrite(Location location, Device principal, OpenHandle? h)
     {
         Demand(location, principal, Permission.WriteAttributes);
         if (h is not null && (h.Access & (AccessMask.WriteAttributes | AccessMask.GenericWrite | AccessMask.GenericAll)) == 0)
             throw new UnauthorizedAccessException();
-        Mutation(location, h);
     }
     private const FileAttributes SettableAttributes = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System |
         FileAttributes.Archive | FileAttributes.Temporary | FileAttributes.NotContentIndexed;
@@ -862,18 +985,22 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     {
         ValidateAttributes(attributes);
         using var target = ExportPathGuard.OpenChecked(location.Physical, AccessMask.WriteAttributes, key);
-        File.SetAttributes(target, (attributes & SettableAttributes) | (File.GetAttributes(target) & FileAttributes.Directory));
+        var flags = (attributes & SettableAttributes) | (File.GetAttributes(target) & FileAttributes.Directory);
+        // A zero FILE_BASIC_INFO field leaves the old flags in place.
+        File.SetAttributes(target, flags == 0 ? FileAttributes.Normal : flags);
     }
     private RpcResponse SetAttributes(Location location, Device principal, OpenHandle? h, FileAttributes attributes, ExportPathGuard path)
     {
-        MetadataMutation(location, principal, h);
-        ApplyAttributes(location, attributes, path.Key ?? throw new FileNotFoundException());
+        DemandMetadataWrite(location, principal, h);
+        var key = path.Key ?? throw new FileNotFoundException();
+        if (attributes == 0) return new();
+        ApplyAttributes(location, attributes, key);
         audit.Write(principal, "Attributes", Virtual(location));
         return new();
     }
     private RpcResponse SetTimes(Location location, Device principal, OpenHandle? h, RpcRequest r, ExportPathGuard path)
     {
-        MetadataMutation(location, principal, h);
+        DemandMetadataWrite(location, principal, h);
         using var target = ExportPathGuard.OpenChecked(location.Physical, AccessMask.WriteAttributes,
             path.Key ?? throw new FileNotFoundException());
         if (r.CreationTime is { } creation)
@@ -893,7 +1020,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (h is not null && !AccessMask.Deletes(h.Access))
             throw new UnauthorizedAccessException();
         Mutation(location, h);
-        foreach (var other in handles.Values.Where(x => x.Id != h?.Id && Within(x.Location.Physical, location.Physical)))
+        foreach (var other in handles.Values.Where(x => !x.Unlinked && x.Id != h?.Id && Within(x.Location.Physical, location.Physical)))
             if (other.DeniesDeleteSharing)
                 throw SharingConflict(other, "An open handle prevents deletion.");
         if (path.Directory)
@@ -921,9 +1048,16 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         CanDelete(location, principal, h, path);
         using var target = ExportPathGuard.OpenChecked(location.Physical, AccessMask.Delete, h.Key);
         ExportPathGuard.Delete(target);
-        h.Unlinked = true;
+        // Cleanup can precede Close by a long time for mapped files. Surviving
+        // handles still identify the old file, never a new file at this name.
+        MarkUnlinked(h.Key);
         ClearDirectoryCursors();
         audit.Write(principal, "Delete", Virtual(location));
+    }
+    private void MarkUnlinked(ExportPathGuard.FileKey key)
+    {
+        foreach (var open in handles.Values)
+            if (open.Key == key) open.Unlinked = true;
     }
     private RpcResponse Move(Location source, Device principal, OpenHandle? h, RpcRequest request, ExportPathGuard path)
     {
@@ -935,13 +1069,14 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         var directory = path.Directory;
         Demand(Parent(destination), principal, directory ? Permission.CreateDirectories : Permission.CreateFiles);
         using var targetPath = CheckLocation(destination);
-        if (!path.Exists || !targetPath.ParentExists) throw new FileNotFoundException();
+        if (!path.Exists) throw new FileNotFoundException();
+        if (!targetPath.ParentExists) throw MissingParent(destination, principal);
         if (directory && Within(destination.Physical, source.Physical) &&
             !destination.Physical.Equals(source.Physical, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Invalid destination.");
         Mutation(source, h);
         Mutation(destination, source.Physical.Equals(destination.Physical, StringComparison.OrdinalIgnoreCase) ? h : null);
-        foreach (var other in handles.Values.Where(x => x.Id != h?.Id &&
+        foreach (var other in handles.Values.Where(x => !x.Unlinked && x.Id != h?.Id &&
             (Within(x.Location.Physical, source.Physical) || x.Location.Physical.Equals(destination.Physical, StringComparison.OrdinalIgnoreCase))))
             if (other.DeniesDeleteSharing || other.Writer)
                 throw SharingConflict(other, "An open handle prevents the rename.");
@@ -951,7 +1086,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             .Select(x => new PolicyScope(x, ShareRoot(x))).ToArray());
         VerifyMoveTree(source, destination, source, principal, scopes);
         var same = source.Physical.Equals(destination.Physical, StringComparison.OrdinalIgnoreCase);
-        if (!same && targetPath.Exists)
+        bool replacing = !same && targetPath.Exists;
+        if (replacing)
         {
             if (!request.Replace)
                 throw new RemoteException("Exists");
@@ -960,23 +1096,24 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             Demand(destination, principal, Permission.Delete | Permission.WriteData);
         }
         foreach (var open in handles.Values)
-            if (open.ArchiveGuard is { } guard && (Within(open.Location.Physical, source.Physical) ||
+            if (!open.Unlinked && open.ArchiveGuard is { } guard && (Within(open.Location.Physical, source.Physical) ||
                 open.Location.Physical.Equals(destination.Physical, StringComparison.OrdinalIgnoreCase)))
                 guard.Drain();
         try
         {
             using var target = ExportPathGuard.OpenChecked(source.Physical, AccessMask.Delete, path.Key!.Value);
-            ExportPathGuard.Rename(target, destination.Physical, request.Replace && targetPath.Exists && !same);
+            targetPath.RenameToHere(target, replacing);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException && (ex.HResult & 0xffff) == 5)
         {
             // Windows can also refuse a directory move while a file inside it is open.
             throw new FileAccessDenial($"Windows denied the rename on backing storage for {StorageAccount}. Check for open files and verify permissions on the source and destination folders.", ex);
         }
+        if (replacing) MarkUnlinked(targetPath.Key!.Value);
         // Enumerators are bound to the original physical directory. Discard them before a
         // renamed/recreated path can reuse that cursor and expose entries from the moved tree.
         ClearDirectoryCursors();
-        foreach (var other in handles.Values.Where(x => Within(x.Location.Physical, source.Physical)).ToArray())
+        foreach (var other in handles.Values.Where(x => !x.Unlinked && Within(x.Location.Physical, source.Physical)).ToArray())
         {
             var suffix = other.Location.Physical[source.Physical.Length..];
             var physical = destination.Physical + suffix;
@@ -995,14 +1132,6 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 DemandHandleAccess(other.Location, owner, other.Access, other.Directory);
             }
             catch (UnauthorizedAccessException) { Release(other); }
-        }
-        foreach (var range in ranges.Where(x => Within(x.Physical, source.Physical)).ToArray())
-        {
-            ranges.Remove(range);
-            ranges.Add(range with
-            {
-                Physical = destination.Physical + range.Physical[source.Physical.Length..]
-            });
         }
         audit.Write(principal, "Rename", Virtual(source) + " -> " + Virtual(destination));
         return new();
@@ -1064,19 +1193,19 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         if (r.Length == 0)
             throw new ArgumentException("Empty lock.");
         CheckRanges(h, r.Offset, r.Length);
-        if (ranges.Any(x => x.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase) &&
+        if (ranges.Any(x => x.Key == h.Key &&
             r.Offset < x.Offset + x.Length && x.Offset < r.Offset + r.Length))
             throw new RemoteException("LockViolation");
         foreach (var open in handles.Values)
-            if (open.Id != h.Id && open.Location.Physical.Equals(h.Location.Physical, StringComparison.OrdinalIgnoreCase))
+            if (open.Id != h.Id && open.Key == h.Key)
                 open.ArchiveGuard?.Drain();
-        ranges.Add(new(h.Id, h.Location.Physical, r.Offset, r.Length));
+        ranges.Add(new(h.Id, h.Key, r.Offset, r.Length));
         return new();
     }
     private RpcResponse Unlock(OpenHandle h, RpcRequest r)
     {
         var range = ranges.SingleOrDefault(x => x.Handle == h.Id && x.Offset == r.Offset && x.Length == r.Length)
-            ?? throw new RemoteException("LockViolation");
+            ?? throw new RemoteException("RangeNotLocked");
         ranges.Remove(range);
         return new();
     }
@@ -1123,9 +1252,24 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         };
     }
     private static string Virtual(Location l) => l.Share.Name + (l.Relative.Length == 0 ? "" : "/" + l.Relative);
+    private void ReleaseReadGuards(OpenHandle h)
+    {
+        if (h.SharedGuard != null)
+        {
+            store.ReadCache.Forget(h.SharedGuard);
+            h.SharedGuard.Dispose();
+            h.SharedGuard = null;
+        }
+        if (h.ArchiveGuard != null)
+        {
+            store.ReadCache.Forget(h.ArchiveGuard);
+            h.ArchiveGuard.Dispose();
+            h.ArchiveGuard = null;
+        }
+    }
     private void Release(OpenHandle h)
     {
-        h.ArchiveGuard?.Dispose();
+        ReleaseReadGuards(h);
         h.Stream?.Dispose();
         if (h.BytesRead != 0 || h.BytesWritten != 0)
             audit.WriteFrequent(h.Identity, "FileTransfer", Virtual(h.Location),
@@ -1158,7 +1302,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                     continue;
                 }
                 var share = store.Read(s => s.Shares.SingleOrDefault(x => x.Id == h.Location.Share.Id && x.Enabled));
-                if (share != h.Location.Share)
+                if (share is null || !share.SameTarget(h.Location.Share))
                 {
                     Release(h);
                     continue;
@@ -1202,7 +1346,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         UnauthorizedAccessException => "AccessDenied",
         FileNotFoundException or DirectoryNotFoundException => "NotFound",
         ArgumentException or NotSupportedException => "InvalidParameter",
-        IOException io when (io.HResult & 0xffff) is 32 or 33 => "SharingViolation",
+        IOException io when (io.HResult & 0xffff) == 32 => "SharingViolation",
+        IOException io when (io.HResult & 0xffff) == 33 => "LockViolation",
         IOException io when (io.HResult & 0xffff) is 80 or 183 => "Exists",
         IOException io when (io.HResult & 0xffff) == 145 => "NotEmpty",
         IOException io when (io.HResult & 0xffff) is 39 or 112 => "DiskFull",

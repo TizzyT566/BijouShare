@@ -12,8 +12,8 @@ try
         return WindowsPrinterQueue.RunHelper(args);
     if (args.Length > 0 && args[0] == "--elevated-drive")
         return await ElevatedDriveHelper.RunAsync(args);
-    if (args is ["--client-updates", var action])
-        return UpdatePolicy.Configure(action);
+    if (args is ["--client-updates", var action, ..])
+        return args.Length > 3 ? 1 : UpdatePolicy.Configure(action, args.ElementAtOrDefault(2));
 
     if (args is ["--cleanup-network-filters"])
     {

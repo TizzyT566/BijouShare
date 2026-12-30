@@ -97,8 +97,8 @@ internal sealed class VpnDatagramHub
                         !Routes.TryGetValue(new Guid(wire.AsSpan(0, 16)), out var peer)) continue;
                     try
                     {
-                        var length = count - VpnDatagramCipher.Overhead;
-                        if (peer.Path.Receive((IPEndPoint)result.RemoteEndPoint, wire.AsSpan(0, count), data.AsSpan(0, length)))
+                        var length = peer.Path.ReceivePacket((IPEndPoint)result.RemoteEndPoint, wire.AsSpan(0, count), data);
+                        if (length > 0)
                             peer.Deliver(data.AsSpan(0, length));
                     }
                     catch (Exception ex) when (ex is SessionExpiredException or ObjectDisposedException) { }

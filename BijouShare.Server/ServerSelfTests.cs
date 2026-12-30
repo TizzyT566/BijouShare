@@ -151,6 +151,7 @@ public static class ServerSelfTests
             Offset = 1,
             Count = 1
         }, second).Data!.Length == 1, "Unlock releases a byte-range lock");
+        Fails("RangeNotLocked", new() { Operation = "Unlock", Handle = writer.Handle, Offset = 1, Length = 2 });
         Call(new()
         {
             Operation = "Resize",
@@ -301,7 +302,7 @@ public static class ServerSelfTests
         });
         Check(Directory.Exists(Path.Combine(root, "share", "new-folder")), "Folder creation is implemented");
         DirectorySharingRegressions(root, files, device, Check);
-        Fails("NotFound", new()
+        Fails("PathNotFound", new()
         {
             Operation = "Open",
             Path = "/Team/missing-parent/child",
@@ -448,6 +449,7 @@ public static class ServerSelfTests
         });
         retained = Open("/Team/retained.bin", full);
         Check(retained.Handle != Guid.Empty, "Final close releases a retained mapped writer lease");
+        var survivor = Open("/Team/retained.bin", AccessMask.GenericRead, second);
         Call(new()
         {
             Operation = "Cleanup",
@@ -455,6 +457,13 @@ public static class ServerSelfTests
             DeleteOnClose = true
         });
         Check(!File.Exists(Path.Combine(root, "share", "retained.bin")), "Delete disposition unlinks a file during cleanup");
+        var reused = Open("/Team/retained.bin", full, second, FileMode.CreateNew);
+        Call(new() { Operation = "Write", Handle = reused.Handle, Data = [17] }, second);
+        Call(new() { Operation = "Lock", Handle = reused.Handle, Length = 1 }, second);
+        Check(Call(new() { Operation = "Read", Handle = survivor.Handle, Count = 1 }, second).Data![0] == 42,
+            "An active reader sharing delete access continues reading the original file after name reuse");
+        Call(new() { Operation = "Close", Handle = survivor.Handle }, second);
+        Fails("InvalidHandle", new() { Operation = "Read", Handle = retained.Handle, Count = 1 });
         Check(Call(new()
         {
             Operation = "Read",
@@ -462,12 +471,15 @@ public static class ServerSelfTests
             PagingIo = true,
             Count = 1
         }).Data![0] == 42,
-            "Unlinked mapped files remain readable through their retained handle");
+            "Unlinked mapped files read the original bytes independently of locks on a replacement");
         Call(new()
         {
             Operation = "Close",
             Handle = retained.Handle
         });
+        Check(Call(new() { Operation = "Read", Handle = reused.Handle, Count = 1 }, second).Data![0] == 17,
+            "Closing the deleted file leaves a replacement with the same name intact");
+        Call(new() { Operation = "Close", Handle = reused.Handle }, second);
         FileSystemRegressions(root, store, files, device, secondDevice, share, Check);
         ExportVisibilityRegressions(root, store, files, device, group, Check);
         await NetworkTests(options, store, files, audit, device, key, publicKey, identityKem, Check);
@@ -779,6 +791,79 @@ public static class ServerSelfTests
         }, "Unsupported create attributes fail before file creation");
         check(!File.Exists(Path.Combine(root, "share", "unsupported.txt")), "Rejected attributes leave no empty file behind");
 
+        const string document = "/Team/document.txt", temporary = "/Team/document.tmp";
+        string originalPath = Path.Combine(root, "share", "document.txt");
+        File.WriteAllText(originalPath, "old");
+        File.WriteAllText(Path.Combine(root, "share", "document.tmp"), "updated");
+        var save = new RpcRequest { Operation = "Move", Path = temporary, Destination = document, Replace = true };
+        Reject("Exists", save with { Replace = false }, "A rename without replacement preserves the existing file");
+        var exclusive = Call(new() { Operation = "Open", Path = document, Access = AccessMask.ReadData, Share = FileShare.Read });
+        Reject("SharingViolation", save, "An open destination without delete sharing prevents replacement");
+        Call(new() { Operation = "Close", Handle = exclusive.Handle });
+        check(File.ReadAllText(originalPath) == "old", "A failed replacement keeps the original data");
+        Call(save);
+        check(File.ReadAllText(originalPath) == "updated" && !File.Exists(Path.Combine(root, "share", "document.tmp")),
+            "An application can save by renaming a temporary file over its destination");
+
+        var editing = Open(document);
+        var properties = Open(document, AccessMask.WriteAttributes, readerSession);
+        var stamp = new DateTime(2020, 8, 9, 10, 11, 12, DateTimeKind.Utc);
+        Call(new() { Operation = "Times", Handle = properties.Handle, LastWriteTime = stamp }, readerSession);
+        var flags = new RpcRequest { Operation = "Attributes", Handle = properties.Handle, Attributes = FileAttributes.Hidden | FileAttributes.ReadOnly };
+        Call(flags, readerSession);
+        Call(flags with { Attributes = 0 }, readerSession);
+        check(File.GetAttributes(originalPath) == flags.Attributes && File.GetLastWriteTimeUtc(originalPath) == stamp,
+            "A separate metadata handle works alongside a writer and zero flags preserve the attributes");
+        Call(flags with { Attributes = FileAttributes.Normal }, readerSession);
+        check(File.GetAttributes(originalPath) == FileAttributes.Normal, "Normal clears the last mutable attribute");
+        Call(new() { Operation = "Close", Handle = properties.Handle }, readerSession);
+        Call(new() { Operation = "Close", Handle = editing.Handle });
+        foreach (var attribute in new[] { FileAttributes.Hidden, FileAttributes.System })
+        {
+            File.SetAttributes(originalPath, attribute);
+            Reject("AccessDenied", new() { Operation = "Open", Path = document, Mode = FileMode.Create, Access = full },
+                $"An ordinary overwrite cannot truncate a {attribute} file");
+            File.SetAttributes(originalPath, FileAttributes.Normal);
+        }
+        check(File.ReadAllText(originalPath) == "updated", "Rejected overwrites preserve the contents");
+        File.SetLastWriteTimeUtc(originalPath, stamp);
+        var documentInfo = Open(document, AccessMask.ReadAttributes);
+        var stat = Call(new() { Operation = "Stat", Path = document }).Entry!;
+        var listed = Call(new() { Operation = "List", Path = "/Team", SearchPattern = "document.txt" }).Entries!.Single();
+        check(documentInfo.Entry is { Length: 7 } opened && opened.CreationTime == File.GetCreationTimeUtc(originalPath) &&
+            opened.LastWriteTime == stamp && opened.LastWriteTime.Kind == DateTimeKind.Utc &&
+            stat.Length == opened.Length && stat.LastWriteTime == stamp && listed.Length == opened.Length && listed.LastWriteTime == stamp,
+            "Metadata-only opens, path queries and directory listings report the verified file size and UTC timestamps");
+        Call(new() { Operation = "Close", Handle = documentInfo.Handle });
+        var beforeMetadataDeny = AddScope(store, device.GroupIds[0], share.Id,
+            new("document.txt", Permission.None, Permission.ReadAttributes, false));
+        try
+        {
+            var restricted = Open(document, AccessMask.WriteAttributes);
+            var virtualRoot = Call(new() { Operation = "Stat" }).Entry!;
+            check(restricted.Entry is { Length: 0 } hidden && hidden.CreationTime == virtualRoot.CreationTime &&
+                hidden.LastAccessTime == virtualRoot.LastAccessTime && hidden.LastWriteTime == virtualRoot.LastWriteTime,
+                "A metadata writer without ReadAttributes receives no size or file timestamps");
+            Reject("AccessDenied", new() { Operation = "Stat", Handle = restricted.Handle },
+                "Stat on a metadata writer still requires ReadAttributes");
+            Call(new() { Operation = "Close", Handle = restricted.Handle });
+        }
+        finally { store.Update(state => state.Rules[state.Rules.FindIndex(rule => rule.Id == beforeMetadataDeny.Id)] = beforeMetadataDeny); }
+
+        var truncated = Open(document, mode: FileMode.Truncate);
+        check(truncated.Entry is { Length: 0 }, "A truncating open returns the new file length");
+        Call(new() { Operation = "Write", Handle = truncated.Handle, Data = "updated"u8.ToArray() });
+        check(Call(new() { Operation = "Stat", Handle = truncated.Handle }).Entry is { Length: 7 },
+            "A stream query sees writes made after opening");
+        Call(new() { Operation = "Close", Handle = truncated.Handle });
+        Reject("AccessDenied", new() { Operation = "Open", Path = document, Access = full | AccessMask.WriteDac },
+            "Remote handles cannot acquire Windows ACL modification rights");
+        Reject("AccessDenied", new() { Operation = "Open", Path = document, Access = full | AccessMask.WriteOwner },
+            "Remote handles cannot acquire Windows owner modification rights");
+        Reject("NotFound", new() { Operation = "Open", Path = temporary, Access = full }, "A missing filename reports name not found");
+        Reject("PathNotFound", new() { Operation = "Open", Path = document + "/file", Access = full },
+            "A regular file used as a directory reports path not found");
+
         var cloudCopy = new RpcRequest
         {
             Operation = "Open", Path = "/Team/cloud-copy.zip", Mode = FileMode.CreateNew,
@@ -800,19 +885,98 @@ public static class ServerSelfTests
         var archivePath = Path.Combine(root, "share", "archive-read.zip");
         var archiveData = RandomNumberGenerator.GetBytes(Wire.ArchiveReadSize + 10);
         File.WriteAllBytes(archivePath, archiveData);
+        var standard = Call(new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
+            Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
+        });
+        check(!standard.ArchiveReadAhead && !standard.Compression && !store.Read(s => s.Performance.RamCache),
+            "File performance options default off, even for clients requesting prefetch");
+        Call(new() { Operation = "Close", Handle = standard.Handle });
+        store.Update(s => s.Performance = new(true, 16));
+        var hot = Open("/Team/archive-read.zip", AccessMask.GenericRead);
+        var range = new RpcRequest { Operation = "Read", Handle = hot.Handle, Count = 8192 };
+        var original = Call(range).Data!;
+        Call(range);
+        check(store.ReadCache.Bytes == 0, "Single-client RAM promotion requires three reads");
+        Call(range);
+        var hash = SHA3_256.HashData(original);
+        var conditional = range with { IfReadHash = hash };
+        check(Call(conditional) is { ReadUnchanged: true, Data: null, Length: 8192 } &&
+            store.ReadCache.Hits == 1 && store.ReadCache.Bytes == original.Length,
+            "Guarded hot block serves an authorized conditional read without a file payload");
+        check(Call(range with { BypassReadCache = true }).Data!.SequenceEqual(original) &&
+            Call(range with { PagingIo = true }).Data!.SequenceEqual(original) && store.ReadCache.Hits == 1,
+            "Paging and no-cache reads never consume server RAM hits");
+        var pagingCheck = conditional with { BypassReadCache = true, PagingIo = true };
+        check(Call(pagingCheck) is { ReadUnchanged: true, Length: 8192, Data: null } && store.ReadCache.Hits == 1,
+            "Paging validation checks the original bytes without a RAM hit");
+        var other = files.Execute(readerSession, secondDevice.Id, new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
+            Share = sharing, Mode = FileMode.Open
+        });
+        var shared = range with { Offset = 123 };
+        Call(shared);
+        var otherRead = files.Execute(readerSession, secondDevice.Id, shared with { Handle = other.Handle });
+        check(Call(shared).Data!.SequenceEqual(otherRead.Data!) && store.ReadCache.Hits == 2,
+            "A second authorized device promotes the same range immediately and another reader can reuse it");
+        check(Call(conditional) is { ReadUnchanged: true, Data: null } &&
+            Call(conditional with { IfReadHash = new byte[32] }).Data!.SequenceEqual(original),
+            "Reused RAM digests confirm a match and return full bytes for a different candidate");
+        files.Execute(readerSession, secondDevice.Id, new() { Operation = "Close", Handle = other.Handle });
+        var metadataOnly = Open("/Team/archive-read.zip", AccessMask.ReadAttributes);
+        Reject("AccessDenied", conditional with { Handle = metadataOnly.Handle },
+            "A cached hash cannot grant data access to a metadata-only handle");
+        Reject("AccessDenied", pagingCheck with { Handle = metadataOnly.Handle },
+            "A conditional paging read still requires read permission");
+        Call(new() { Operation = "Close", Handle = metadataOnly.Handle });
+        using (var local = File.Open(archivePath, FileMode.Open, FileAccess.Write, sharing))
+            local.WriteByte(++archiveData[0]);
+        check(Call(conditional) is { ReadUnchanged: false, Data: { } fresh } && fresh[0] == archiveData[0],
+            "External writes invalidate cached bytes and reject an obsolete client digest");
+        check(Call(pagingCheck) is { ReadUnchanged: false, Data: { } changedPage } &&
+            changedPage.AsSpan().SequenceEqual(archiveData.AsSpan(0, 8192)),
+            "Same-size external updates replace the client's cached page");
+        check(store.ReadCache.Bytes == 0, "An observed oplock break discards all blocks owned by the guard");
+        Call(new() { Operation = "Close", Handle = hot.Handle });
+        store.Update(s =>
+        {
+            return s.Shares[s.Shares.FindIndex(x => x.Id == share.Id)] = share with { Prefetch = true };
+        });
         var archiveHandle = Call(new()
         {
             Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
             Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
         });
         var readArchive = new RpcRequest { Operation = "Read", Handle = archiveHandle.Handle, Offset = 3, Count = 4, ArchiveReadAhead = true };
+        for (int i = 0; i < 3; i++) Call(readArchive with { ArchiveReadAhead = false });
+        check(store.ReadCache.Bytes == 4, "RAM caching can warm up before sequential reads start");
         check(Call(readArchive with { ArchiveReadAhead = false }).Data!.Length == 4,
             "An ordinary ZIP read returns only the requested bytes");
+        check(Call(readArchive) is { ArchiveReadAhead: false, Data.Length: 4 },
+            "A prefetched read falls back to the requested range on a handle with a shared RAM lock");
+        check(Call(readArchive with { IfReadHash = SHA3_256.HashData(archiveData.AsSpan(3, 4)) })
+            is { ArchiveReadAhead: false, ReadUnchanged: false, Data.Length: 4 },
+            "A declined prefetch cannot authorize a disk window even if the requested prefix matches");
+        Call(new() { Operation = "Cleanup", Handle = archiveHandle.Handle });
+        check(store.ReadCache.Bytes == 0 && Call(readArchive with { ArchiveReadAhead = false, PagingIo = true }).Data!.Length == 4,
+            "Cleanup drops cached ranges and leaves the original file available to late paging reads");
+        Call(new() { Operation = "Close", Handle = archiveHandle.Handle });
+        archiveHandle = Call(new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead,
+            Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
+        });
+        readArchive = readArchive with { Handle = archiveHandle.Handle };
         var requestedAt = Environment.TickCount64;
         var window = Call(readArchive);
         check(archiveHandle.ArchiveReadAhead && window.ArchiveReadAhead &&
             window.Data!.AsSpan().SequenceEqual(archiveData.AsSpan(3, Wire.ArchiveReadSize)),
-            "An uncontended NTFS archive returns the exact authorized read-ahead window");
+            "A fresh read-ahead handle returns only the authorized window");
+        var cachedWindow = readArchive with { IfReadHash = SHA3_256.HashData(window.Data!) };
+        check(Call(cachedWindow) is { ArchiveReadAhead: true, ReadUnchanged: true, Length: Wire.ArchiveReadSize, Data: null },
+            "A fresh read-ahead grant confirms the entire disk window without resending it");
         var backingWrite = Task.Run(() =>
         {
             using var external = File.Open(archivePath, FileMode.Open, FileAccess.Write, sharing);
@@ -821,10 +985,29 @@ public static class ServerSelfTests
         });
         check(backingWrite.Wait(TimeSpan.FromSeconds(5)) && Environment.TickCount64 - requestedAt >= Wire.ArchiveReadMilliseconds,
             "A backing file writer waits for the outstanding archive window to expire");
-        var changedArchive = Call(readArchive);
+        var changedArchive = Call(cachedWindow);
         check(!changedArchive.ArchiveReadAhead && changedArchive.Data!.Length == 4 &&
             changedArchive.Data[0] == (byte)~archiveData[3], "After an oplock break, reads see the updated archive data");
         Call(new() { Operation = "Close", Handle = archiveHandle.Handle });
+        var imageHandle = Call(new()
+        {
+            Operation = "Open", Path = "/Team/archive-read.zip", Access = AccessMask.GenericRead | AccessMask.Execute,
+            Share = sharing, Mode = FileMode.Open, ArchiveReadAhead = true
+        });
+        var imageRead = readArchive with { Handle = imageHandle.Handle };
+        for (int i = 0; i < 4; i++) Call(imageRead);
+        check(!imageHandle.ArchiveReadAhead && !Call(imageRead).ArchiveReadAhead && store.ReadCache.Bytes == 0,
+            "Execute-access handles use neither speculative reads nor server RAM caching");
+        var imageCheck = imageRead with { ArchiveReadAhead = false, BypassReadCache = true,
+            IfReadHash = SHA3_256.HashData(changedArchive.Data!) };
+        check(Call(imageCheck) is { ReadUnchanged: true, Length: 4, Data: null },
+            "An executable range is freshly confirmed without resending the bytes");
+        Call(new() { Operation = "Cleanup", Handle = imageHandle.Handle });
+        check(Call(imageCheck with { PagingIo = true }) is { ReadUnchanged: true, Length: 4, Data: null },
+            "Late mapped reads validate through the same executable handle after cleanup");
+        Call(new() { Operation = "Close", Handle = imageHandle.Handle });
+        store.Update(s => s.Performance = new());
+        check(store.ReadCache.Bytes == 0 && store.ReadCache.Hits == 0, "Disabling the server cache clears usage and hit counts");
 
         var policyHandle = Call(new()
         {
@@ -840,10 +1023,13 @@ public static class ServerSelfTests
         {
             check(Environment.TickCount64 - started >= Wire.ArchiveReadMilliseconds,
                 "A permission change waits until previously authorized archive bytes expire");
-            Reject("AccessDenied", policyRead, "Revoking read permission also denies archive read-ahead");
+            Reject("AccessDenied", imageCheck with { Handle = policyHandle, PagingIo = true },
+                "Revocation denies a conditional paging read even with the correct digest");
+            Reject("InvalidHandle", policyRead, "The revoked handle is retired before any further read-ahead");
         }
         finally { store.Update(state => state.Rules[state.Rules.FindIndex(rule => rule.Id == beforeDeny.Id)] = beforeDeny); }
 
+        store.Update(s => s.Shares[s.Shares.FindIndex(x => x.Id == share.Id)] = share);
         var physical = Path.Combine(root, "share", "regression.txt");
         File.WriteAllText(physical, "abcde");
         Reject("AccessDenied", new()
@@ -916,6 +1102,9 @@ public static class ServerSelfTests
         });
 
         File.WriteAllText(Path.Combine(root, "share", "append.txt"), "A");
+        foreach (var mode in new[] { FileMode.Create, FileMode.Truncate })
+            Reject("AccessDenied", new() { Operation = "Open", Path = "/Team/append.txt", Access = AccessMask.AppendData, Mode = mode },
+                $"Append-only access cannot erase a file with {mode}");
         var append = Open("/Team/append.txt", AccessMask.WriteData, mode: FileMode.Append);
         Call(new()
         {
@@ -1025,6 +1214,20 @@ public static class ServerSelfTests
         File.WriteAllText(Path.Combine(root, "share", "rename-only.txt"), "rename");
         var renameSession = Guid.NewGuid();
         RpcResponse Renamer(RpcRequest request) => files.Execute(renameSession, renamerDevice.Id, request);
+        try
+        {
+            Renamer(new()
+            {
+                Operation = "Open", Path = "/Team/delete-on-close.txt", Mode = FileMode.CreateNew,
+                Access = AccessMask.Delete | AccessMask.ReadAttributes, Share = sharing, DeleteOnClose = true
+            });
+            throw new InvalidOperationException("Rename permission alone allowed a delete-on-close create.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            check(!File.Exists(Path.Combine(root, "share", "delete-on-close.txt")),
+                "A denied delete-on-close request leaves no file behind");
+        }
         var rename = Renamer(new()
         {
             Operation = "Open",
@@ -1347,9 +1550,24 @@ public static class ServerSelfTests
         File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.KeyFile), update.PublicKey);
         File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.ManifestFile), update.Manifest);
         File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.PackageFile), update.Package);
+        var androidManifest = Path.Combine(updateDir, AndroidRelease.ManifestFile);
+        var androidPackage = Path.Combine(updateDir, AndroidRelease.PackageFile);
+        ClientUpdateSource? LoadAndroid() => ClientUpdateSource.Load(updateDir, NullLogger.Instance, android: true);
+        check(LoadAndroid() is null, "A Windows-only installation does not advertise an Android update");
+        var tampered = update.AndroidManifest.ToArray();
+        tampered[53] ^= 1;
+        File.WriteAllBytes(androidManifest, tampered);
+        File.WriteAllBytes(androidPackage, update.AndroidPackage);
+        check(LoadAndroid() is null, "A modified Android versionCode invalidates the release signature");
+        File.WriteAllBytes(androidManifest, update.AndroidManifest);
+        File.WriteAllBytes(androidPackage, update.Package.AsSpan(0, update.AndroidPackage.Length));
+        check(LoadAndroid() is null && ClientUpdateSource.Load(updateDir, NullLogger.Instance) is not null,
+            "A mismatched APK disables only Android updates");
+        File.WriteAllBytes(androidPackage, update.AndroidPackage);
         using var service = new FileServer(options, store, files, audit, NullLogger<FileServer>.Instance, transfers)
         {
-            Updates = new(() => ClientUpdateSource.Load(updateDir, NullLogger.Instance))
+            Updates = new(() => ClientUpdateSource.Load(updateDir, NullLogger.Instance)),
+            AndroidUpdates = new(LoadAndroid)
         };
         await service.StartAsync(CancellationToken.None);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -1361,6 +1579,9 @@ public static class ServerSelfTests
             using var socket = new TcpClient();
             using var transport = await AuthenticatedClient.ConnectAsync(socket, "127.0.0.1", options.Port, device.PublicIdentity!, privateKey,
                 identityKem, store.ServerId, deadline.Token, binaryPayloads: false);
+            await transport.SendAsync(new RpcRequest { Operation = "GetAndroidUpdate" }, deadline.Token);
+            check(transport.AndroidUpdateBuild is null && (await transport.ReceiveAsync<RpcResponse>(deadline.Token)).Error == "AccessDenied",
+                "Legacy transports cannot request Android packages");
             await transport.SendAsync(new RpcRequest { Operation = "List" }, deadline.Token);
             check((await transport.ReceiveAsync<RpcResponse>(deadline.Token)).Entries!.Any(e => e.Name == "Team"), "Real TCP handshake and encrypted file listing succeed");
             await CheckFilePortChange(service, store, options, transport, check, deadline.Token);
@@ -1417,7 +1638,28 @@ public static class ServerSelfTests
                     received.Position = 0;
                     check(release.Matches(received), "Authenticated client package transfer preserves all blocks");
                 }
+                var android = AndroidRelease.Verify((await Call(new() { Operation = "GetAndroidUpdate" })).Data!, update.PublicKey);
+                check(binary.AndroidUpdateBuild == ClientReleaseFixture.AndroidBuild && android.Build == binary.AndroidUpdateBuild &&
+                    android.Version == ClientRelease.Current, "Android and Windows updates advertise distinct signed release identities");
+                using (var received = new MemoryStream())
+                {
+                    while (received.Length < android.Size)
+                    {
+                        int count = Math.Min(Wire.MaxChunk, android.Size - (int)received.Length);
+                        var data = (await Call(new() { Operation = "ReadAndroidUpdate", Offset = received.Length, Count = count })).Data;
+                        if (data?.Length != count) throw new InvalidDataException();
+                        received.Write(data);
+                    }
+                    received.Position = 0;
+                    check(android.Matches(received), "An encrypted multi-block APK download matches the signed Android package");
+                }
                 foreach (var invalid in new RpcRequest[] {
+                    new() { Operation = "GetAndroidUpdate", Path = "/Team/private" },
+                    new() { Operation = "GetAndroidUpdate", Count = 1 },
+                    new() { Operation = "ReadAndroidUpdate", Offset = android.Size - 1, Count = 2 },
+                    new() { Operation = "ReadAndroidUpdate", Offset = long.MaxValue, Count = 10 },
+                    new() { Operation = "ReadAndroidUpdate", Count = Wire.MaxChunk + 1 },
+                    new() { Operation = "ReadAndroidUpdate", Count = 1, Data = [1] },
                     new() { Operation = "GetClientUpdate", Path = "/Team/private" },
                     new() { Operation = "ReadClientUpdate", Offset = release.Size, Count = 1 },
                     new() { Operation = "ReadClientUpdate", Offset = long.MaxValue, Count = 10 },
@@ -1427,6 +1669,11 @@ public static class ServerSelfTests
                     catch (RemoteException e) when (e.Code == "InvalidParameter") { }
                 }
                 check(true, "Update RPCs reject alternate paths, payloads and invalid ranges");
+                store.Update(s =>
+                {
+                    int index = s.Shares.FindIndex(x => x.Name == "Team");
+                    return s.Shares[index] = s.Shares[index] with { Compression = true };
+                });
                 var handle = (await Call(new()
                 {
                     Operation = "Open",
@@ -1445,12 +1692,17 @@ public static class ServerSelfTests
                         entry.Detail?.Contains(device.Name, StringComparison.Ordinal) == true),
                     "A conflicting writer receives SharingViolation and the server audit identifies the device holding the file");
                 var payload = RandomNumberGenerator.GetBytes(Wire.MaxChunk);
+                payload.AsSpan(0, Wire.MaxChunk / 2).Clear();
+                var sentBefore = binary.BytesEncrypted;
                 await Call(new()
                 {
                     Operation = "Write",
+                    FileCompression = true,
                     Handle = handle,
                     Data = payload
                 });
+                check(binary.SupportsCompression && binary.BytesEncrypted - sentBefore < Wire.MaxChunk * 3 / 4,
+                    "Compressed file write reduces authenticated bytes on the wire");
                 var concurrent = await Task.WhenAll(Enumerable.Range(0, 64).Select(async index =>
                 {
                     var offset = index * 7919 % (payload.Length - 4096);
@@ -1459,6 +1711,7 @@ public static class ServerSelfTests
                         Operation = "Read",
                         Handle = handle,
                         Offset = offset,
+                        FileCompression = true,
                         Count = 4096
                     });
                     return response.Data!.AsSpan().SequenceEqual(payload.AsSpan(offset, 4096));

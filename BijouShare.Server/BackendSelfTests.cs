@@ -222,6 +222,8 @@ public static class BackendSelfTests
             recent[1].Actor != recent[2].Actor, "Device fingerprints survive renames and distinguish same-named administrators");
         var day = new DateOnly(2032, 3, 31);
         for (int i = 0; i < 400; i++) audit.Write(device, "History", $"item-{i}");
+        check(audit.Recent(3).Select(entry => entry.Target).SequenceEqual(["item-399", "item-398", "item-397"]) &&
+            audit.Recent().Length == 200, "Background refresh returns the three latest events without trimming the activity log");
         var page = audit.ReadDay(day, null);
         var next = audit.ReadDay(day, page.Before);
         var last = audit.ReadDay(day, next.Before);

@@ -13,11 +13,20 @@ internal sealed record Site(Guid Id, Guid Drive, string Pin, string? Name, Feder
     Guid? Parent = null, bool Relay = false, string? Invite = null)
 {
     public string Folder => ServerIdentityNaming.FolderName(Name ?? "Server", Pin);
-    public string Location => Addresses.FirstOrDefault() is { } address ? $"{address.Host}:{address.Port}" : "Relay only";
+    public string Location => Addresses.FirstOrDefault() is { } address
+        ? address.Host.Contains(':') ? $"[{address.Host}]:{address.Port}" : $"{address.Host}:{address.Port}"
+        : "Relay only";
     public override string ToString() => Folder;
 }
 internal sealed record RelaySetting(Guid Site, Guid Id, string Name, NetworkServiceProtocol Protocol, int Port);
-internal sealed record VpnSetting(Guid Site, Guid Id, string Name, string Subnet);
+internal sealed record VpnSetting(Guid Site, Guid Id, string Name, string Subnet)
+{
+    // Stored only in the encrypted profile, scoped to this specific Join.
+    public Guid HandoverId { get; init; }
+    internal VpnSetting WithHandoverId() => HandoverId == Guid.Empty
+        ? this with { HandoverId = new Guid(RandomNumberGenerator.GetBytes(16)) } : this;
+    public override string ToString() => Name;
+}
 internal sealed record Profile(string Name, string Fingerprint, byte[] ProtectedKeys)
 {
     public Drive[] Drives { get; init; } = [];
@@ -27,6 +36,18 @@ internal sealed record Profile(string Name, string Fingerprint, byte[] Protected
     public string[] Hidden { get; init; } = [];
     public long Read { get; init; }
     public long Written { get; init; }
+    public bool AutoDownloadUpdates { get; init; } = true;
+
+    public string ServerLabel(Site site)
+    {
+        if (site.Name == null) return site.Location;
+        if (!Servers.Any(other => other.Id != site.Id && string.Equals(site.Name, other.Name, StringComparison.OrdinalIgnoreCase)))
+            return site.Name;
+        var qualifier = Servers.Any(other => other.Id != site.Id && other.Pin == site.Pin)
+            ? Drives.First(d => d.Id == site.Drive).Name
+            : site.Pin[..8];
+        return $"{site.Name} ({qualifier})";
+    }
 }
 internal interface IProfileStore
 {
@@ -42,7 +63,7 @@ internal sealed record Catalog(NetworkServiceDescriptor[] Services, PrinterDescr
 internal sealed class DirectoryClient(IProfileStore store)
 {
     private readonly object gate = new();
-    private Profile? current = store.Load();
+    private Profile? current = Load(store);
     private readonly Dictionary<Guid, ClientSettings> connections = [];
     private TransferMeter? meter;
     public readonly ConcurrentDictionary<Guid, Catalog> Catalogs = new();
@@ -50,6 +71,16 @@ internal sealed class DirectoryClient(IProfileStore store)
     public bool Configured => Volatile.Read(ref current) != null;
     public Profile Current => Volatile.Read(ref current) ?? throw new InvalidOperationException("Complete device setup first.");
     public event Action? Changed;
+
+    private static Profile? Load(IProfileStore store)
+    {
+        var saved = store.Load();
+        if (saved == null || saved.Networks.All(n => n.HandoverId != Guid.Empty)) return saved;
+        // Existing joins need a durable ID before the first new tunnel opens.
+        var upgraded = saved with { Networks = saved.Networks.Select(n => n.WithHandoverId()).ToArray() };
+        store.Save(upgraded);
+        return upgraded;
+    }
 
     public void Initialize(string name)
     {
@@ -107,8 +138,10 @@ internal sealed class DirectoryClient(IProfileStore store)
             store.Save(next);
             Volatile.Write(ref current, next);
             rootsChanged = next.Drives != before.Drives || next.Servers != before.Servers;
-            stale = connections.Values.Where(c => !next.Servers.Any(s => s.Id == c.Id) ||
-                next.Name != before.Name).ToArray();
+            // Changing a display name or consuming an invite must not tear down the
+            // session which just authenticated. A new destination needs a new socket.
+            stale = connections.Values.Where(c => next.Name != before.Name || next.Servers != before.Servers &&
+                !SameRoute(before.Servers.First(s => s.Id == c.Id), next.Servers.FirstOrDefault(s => s.Id == c.Id))).ToArray();
             foreach (var c in stale)
             {
                 connections.Remove(c.Id);
@@ -117,6 +150,19 @@ internal sealed class DirectoryClient(IProfileStore store)
         }
         foreach (var c in stale) c.Stop();
         if (rootsChanged) Changed?.Invoke();
+    }
+
+    private static bool SameRoute(Site previous, Site? next) =>
+        next != null && previous.Pin == next.Pin && previous.Parent == next.Parent &&
+        previous.Relay == next.Relay && previous.Addresses.SequenceEqual(next.Addresses);
+
+    public void PrepareAfterWake()
+    {
+        ClientSettings[] active;
+        lock (gate) active = [.. connections.Values];
+        // Only idle, resumable connections are retired. In-flight I/O keeps
+        // its own recovery deadline and the original server-issued ticket.
+        foreach (var client in active) client.Rpc.PrepareAfterWake();
     }
 
     public void Checkpoint()
@@ -144,6 +190,14 @@ internal sealed class DirectoryClient(IProfileStore store)
     }
 
     public Site Find(Guid id) => Current.Servers.FirstOrDefault(s => s.Id == id) ?? throw new FileNotFoundException("Server disconnected.");
+    internal (int Build, IRemoteConnection Rpc)[] UpdateSources()
+    {
+        lock (gate)
+            return connections.Values.Where(c => c.AndroidUpdateBuild > 0 &&
+                Catalogs.GetValueOrDefault(c.Id) is { Failure: null })
+                .Select(c => (c.AndroidUpdateBuild, (IRemoteConnection)c.Rpc)).ToArray();
+    }
+
     public ClientSettings For(Guid id)
     {
         lock (gate)
@@ -187,12 +241,13 @@ internal sealed class DirectoryClient(IProfileStore store)
         };
     });
 
-    private void Adopt(Site parent, FederatedServer[] children)
+    private void Adopt(ClientSettings source, FederatedServer[] children)
     {
-        if (parent.Parent != null || children.Length > 128) return;
+        if (children.Length > 128) return;
         Change(p =>
         {
-            if (!p.Servers.Contains(parent)) return p;
+            if (connections.GetValueOrDefault(source.Id) != source ||
+                p.Servers.FirstOrDefault(s => s.Id == source.Id) is not { Parent: null } parent) return p;
             var all = p.Servers.ToList();
             var changed = false;
             foreach (var child in children)
@@ -216,35 +271,59 @@ internal sealed class DirectoryClient(IProfileStore store)
         });
     }
 
-    public async Task RefreshAsync(CancellationToken token)
+    public async Task RefreshAsync(CancellationToken token, Action? progress = null)
     {
         for (int pass = 0; pass < 2; pass++)
         {
             var sites = Current.Servers.Where(s => (s.Parent == null) == (pass == 0));
             await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token },
-                async (s, ct) => await RefreshAsync(s.Id, ct));
+                async (s, ct) =>
+                {
+                    await RefreshAsync(s.Id, ct);
+                    progress?.Invoke();
+                });
         }
         Checkpoint();
     }
 
     public async Task RefreshAsync(Guid id, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        ClientSettings client;
+        lock (gate)
+        {
+            if (!Current.Servers.Any(s => s.Id == id)) return;
+            client = For(id);
+        }
+        // The print service and the dashboard can discover the same server at
+        // once. Share the result, while keeping cancellation local to each caller.
+        var previous = Catalogs.GetValueOrDefault(id);
+        await client.Discovery.WaitAsync(token);
         try
         {
-            var client = For(id);
+            if (!client.IsVerificationCurrent || !ReferenceEquals(previous, Catalogs.GetValueOrDefault(id))) return;
             var start = Stopwatch.GetTimestamp();
             var result = (await client.Rpc.CallAsync(new() { Operation = "ListNetworkServices",
                 RasterPrintVersion = PrinterProtocol.Version, VpnVersion = VpnDhcp.Version }, token: token)).Response;
+            token.ThrowIfCancellationRequested();
             var elapsed = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             var printers = result.RasterPrintVersion == PrinterProtocol.Version
                 ? result.Printers?.Where(x => x.HasValidResolutions()).ToArray() : null;
-            if (result.Children is { Length: > 0 } children) Adopt(Find(id), children);
-            Catalogs[id] = new(result.NetworkServices ?? [], printers ?? [],
-                result.VpnVersion == VpnDhcp.Version ? result.Vpns ?? [] : [], client.Route, elapsed);
+            if (result.Children is { Length: > 0 } children) Adopt(client, children);
+            Publish(new(result.NetworkServices ?? [], printers ?? [],
+                result.VpnVersion == VpnDhcp.Version ? result.Vpns ?? [] : [], client.Route, elapsed));
         }
-        catch (Exception ex) when (!token.IsCancellationRequested)
+        catch (Exception ex)
         {
-            Catalogs[id] = new([], [], [], "", 0, Describe(ex));
+            token.ThrowIfCancellationRequested();
+            Publish(new([], [], [], "", 0, Describe(ex)));
+        }
+        finally { client.Discovery.Release(); }
+
+        void Publish(Catalog catalog)
+        {
+            lock (gate)
+                if (connections.GetValueOrDefault(id) == client) Catalogs[id] = catalog;
         }
     }
 
@@ -255,9 +334,19 @@ internal sealed class DirectoryClient(IProfileStore store)
         RemoteException r => r.Code switch
         {
             "InviteRequired" => "Invite only. Paste a valid invitation.",
+            "InvalidInvite" => "This invitation is invalid or has expired.",
             "DeviceBlocked" or "DeviceRejected" => "This device is blocked.",
             "PendingApproval" => "Awaiting approval",
             "Disconnected" or "Timeout" => "Server unreachable",
+            "RelayUnavailable" => "No direct or relayed connection is available.",
+            "AccessDenied" => "You don’t have permission for this action.",
+            "NotFound" or "PathNotFound" => "The file or folder could not be found.",
+            "AlreadyExists" => "A file or folder with this name already exists.",
+            "SharingViolation" => "The file is in use. Close it and try again.",
+            "ServerBusy" => "The server is busy. Try again shortly.",
+            "VpnAlreadyJoined" => "Waiting for the previous VPN connection to close.",
+            "VpnFull" => "No VPN addresses are available. Retrying…",
+            "InvalidHandle" => "The file session ended. Reopen the file and try again.",
             "OutcomeUnknown" => "Transfer interrupted. Check the destination before retrying.",
             _ => r.Code
         },
@@ -271,6 +360,7 @@ public sealed class ClientSettings
     private readonly DirectoryClient owner;
     private readonly CancellationTokenSource stopped = new();
     internal Guid Id { get; }
+    internal SemaphoreSlim Discovery { get; } = new(1, 1);
     internal RemoteConnection Rpc { get; }
     internal string Route { get; private set; } = "Direct";
     private Site Site => owner.Find(Id);
@@ -307,7 +397,7 @@ public sealed class ClientSettings
         if (invite != null) owner.Change(p => p with { Servers = p.Servers.Select(s =>
             s.Id == Id && s.Invite == invite ? s with { Invite = null } : s).ToArray() });
     }
-    internal void ObserveRelease(string? _) { } // A Windows MSI is never an Android update.
+    internal volatile int AndroidUpdateBuild;
     internal void RememberServerIdentity(string? id, string? name, byte[]? ec, byte[]? kem)
     {
         if (ec == null || kem == null || Site.Pin != id || id != ServerIdentityNaming.Id(ec, kem))

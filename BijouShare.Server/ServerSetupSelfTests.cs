@@ -27,6 +27,31 @@ internal static class ServerSetupSelfTests
         var root = Path.GetFullPath(Path.Combine("artifacts", "server-setup-tests", Guid.NewGuid().ToString("N")));
         var options = new ServerOptions { DataDirectory = root };
         var store = new StateStore(options);
+        using (var setup = new MemoryStream(new byte[ServerSetupData.Capacity]))
+        {
+            const string secret = "Test-console-only-I!m#42";
+            var fixture = new ServerOptions { DataDirectory = Path.Combine(root, "installer-first-run") };
+            var initial = new StateStore(fixture);
+            ServerSetupData.Write(setup, "ExampleServer", "Files.example.org", "WebAdmin", secret);
+            setup.Position = 0;
+            initial.CompleteInstallerSetup(setup);
+            var installed = new StateStore(fixture);
+            Check(installed.ServerName == "ExampleServer" && installed.Read(s => s.LinkHost) == "files.example.org" &&
+                installed.VerifyAdmin("WebAdmin", secret) && !setup.ToArray().Any(b => b != 0) &&
+                !File.ReadAllText(Path.Combine(fixture.DataDirectory, "state.json")).Contains(secret),
+                "Installer creates the first administrator and link host, clears the handoff and persists no plaintext password");
+            setup.Position = 0;
+            ServerSetupData.Write(setup, "Replacement", "wrong.lan", "Replacement", "Another-test-only-42!");
+            setup.Position = 0;
+            installed.CompleteInstallerSetup(setup);
+            Check(installed.ServerId == initial.ServerId && installed.Read(s => s.LinkHost) == "files.example.org" &&
+                installed.VerifyAdmin("WebAdmin", secret), "An existing configuration survives installer replay");
+        }
+        const string protectedMap = "O:BAG:BAD:P(A;;GA;;;BA)(A;;GA;;;SY)";
+        Check(ServiceStorageSetup.IsSetupSectionTrusted(new RawSecurityDescriptor(protectedMap)) &&
+            !ServiceStorageSetup.IsSetupSectionTrusted(new RawSecurityDescriptor(protectedMap + "(A;;GR;;;AU)")) &&
+            !ServiceStorageSetup.IsSetupSectionTrusted(new RawSecurityDescriptor(protectedMap.Replace("O:BA", "O:BU"))),
+            "Installer handoff rejects untrusted owners and readable setup data");
         var installDirectory = Directory.CreateDirectory(Path.Combine(root, "installer-directory"));
         using (ServiceStorageSetup.OpenDirectory(installDirectory))
         {
@@ -60,15 +85,29 @@ internal static class ServerSetupSelfTests
         {
             try
             {
-                store.TryCompleteSetup(invalid.Server, invalid.Admin, invalid.Password, invalid.Confirmation);
+                store.TryCompleteSetup(invalid.Server, invalid.Admin, invalid.Password, invalid.Confirmation, "server.lan");
                 throw new InvalidOperationException("Incomplete server setup was accepted.");
             }
             catch (ArgumentException) { }
         }
+        foreach (var invalid in new[] { null, "", "wrong name", "https://example.com", "host:7443", "[::1]:7443",
+            "one..two", "user@host", "host/path", "host#invite", "10.0.01.7", "300.1.1.1", "::", "0.0.0.0" })
+        {
+            try
+            {
+                store.TryCompleteSetup("TestServer", "operator", password, password, invalid);
+                throw new InvalidOperationException("Invalid link host accepted.");
+            }
+            catch (ArgumentException) { }
+        }
+        Check(StateStore.NormalizeLinkHost("Server-PC") == "server-pc" &&
+            StateStore.NormalizeLinkHost("10.20.30.40") == "10.20.30.40" &&
+            StateStore.NormalizeLinkHost("[2001:db8::1]") == "2001:db8::1",
+            "Link hosts accept machine names, IPv4 and IPv6 without bundling a port");
         Check(!store.IsInitialized && store.Revision == initialRevision && !File.Exists(Path.Combine(root, "state.json")),
             "All setup fields require valid explicit input without applying defaults or partially saving state");
         var attempts = await Task.WhenAll(new[] { "FirstAdmin", "SecondAdmin" }.Select(admin => Task.Run(() =>
-            (Admin: admin, Completed: store.TryCompleteSetup("ChosenServer", admin, password, password)))));
+            (Admin: admin, Completed: store.TryCompleteSetup("ChosenServer", admin, password, password, "files.example.org")))));
         var winner = attempts.Single(attempt => attempt.Completed).Admin;
         Check(attempts.Count(attempt => attempt.Completed) == 1 && store.IsInitialized &&
             store.ServerName == "ChosenServer" && store.AuthenticateAdmin(winner, password) is not null,
@@ -78,14 +117,19 @@ internal static class ServerSetupSelfTests
             "Web setup retains the generated ECDH and ML-KEM server identity when setting the chosen name");
         var revision = store.Revision;
         var bytes = File.ReadAllBytes(Path.Combine(root, "state.json"));
-        Check(!store.TryCompleteSetup("HijackedServer", "Attacker", "Another-password-42!", "Another-password-42!") &&
+        Check(!store.TryCompleteSetup("HijackedServer", "Attacker", "Another-password-42!", "Another-password-42!", "other") &&
             store.Revision == revision && bytes.SequenceEqual(File.ReadAllBytes(Path.Combine(root, "state.json"))) &&
             store.AuthenticateAdmin(winner, password) is not null,
             "Completed setup cannot be replayed to reset credentials or replace server identity metadata");
         var reloaded = new StateStore(options);
         Check(reloaded.IsInitialized && reloaded.ServerName == "ChosenServer" && reloaded.ServerPublicKey == publicKey &&
-            !reloaded.TryCompleteSetup("Again", "AnotherAdmin", password, password),
+            reloaded.Read(s => s.LinkHost) == "files.example.org" &&
+            !reloaded.TryCompleteSetup("Again", "AnotherAdmin", password, password, "other"),
             "The one-time setup decision survives a server restart");
+        reloaded.Update(s => s.LinkHost = "backup.example.org");
+        var edited = new StateStore(options);
+        Check(edited.Read(s => s.LinkHost) == "backup.example.org" && edited.ServerId == store.ServerId &&
+            edited.ServerName == store.ServerName, "Changing the link address persists without changing server identity");
 
         DefaultHttpContext Context(string remote, string host, string? origin = null, string? fetchSite = null)
         {
@@ -137,7 +181,7 @@ internal static class ServerSetupSelfTests
                 throw new InvalidOperationException("The file protocol started before web setup completed.");
             }
             catch (SocketException) { Check(true, "File connections and enrollment remain unavailable until initial setup is committed"); }
-            waitingStore.TryCompleteSetup("ReadyServer", "FileAdmin", password, password);
+            waitingStore.TryCompleteSetup("ReadyServer", "FileAdmin", password, password, "files.lan");
             var connected = false;
             while (!deadline.IsCancellationRequested)
             {

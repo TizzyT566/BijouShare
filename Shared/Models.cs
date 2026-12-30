@@ -94,6 +94,25 @@ public sealed record RelayFrame(byte[] Data, bool End = false)
 // The server derives group permissions from the authenticated device. RPCs cannot select an identity.
 public sealed record RpcRequest
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcceptCompression { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FileCompression { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int BrotliLength { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public byte[]? IfReadHash { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PrefetchBytes { get; init; }
+    [JsonIgnore] internal bool SkipDiskCache { get; init; }
+    // Bypass the server's cache and any speculative window. A negotiated
+    // conditional read can still avoid sending the same bytes over the wire.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BypassReadCache { get; init; }
+    [JsonIgnore] internal bool ExtendedRead => PagingIo || BypassReadCache || ArchiveReadAhead;
+    [JsonIgnore] internal int ReadLimit => ArchiveReadAhead
+        ? PrefetchBytes == 0 ? Wire.ArchiveReadSize : Math.Min(PrefetchBytes, Wire.ArchiveReadSize)
+        : Count;
     // Local to a single client call. Never advertise a destination buffer on the wire.
     [JsonIgnore] internal Memory<byte> ReadDestination { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -106,6 +125,8 @@ public sealed record RpcRequest
     public bool AcceptVpnEcho { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AcceptVpnDatagrams { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid VpnHandoverId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int VpnVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -240,9 +261,15 @@ public sealed record RpcRequest
 
     public void Validate()
     {
-        if (Operation is "GetClientUpdate" or "ReadClientUpdate")
+        if (AcceptCompression || FileCompression && Operation != "Read" ||
+            BypassReadCache && (Operation != "Read" || ArchiveReadAhead) ||
+            BrotliLength != 0 && (Operation != "Write" || !FilePayload.ValidSizes(DataCount, BrotliLength)) ||
+            IfReadHash != null && (Operation != "Read" || IfReadHash.Length != 32 || PagingIo && ArchiveReadAhead) ||
+            PrefetchBytes != 0 && (Operation != "Read" || !ArchiveReadAhead || PrefetchBytes <= Count || PrefetchBytes > Wire.ArchiveReadSize))
+            throw new ArgumentException("Invalid file transfer options.");
+        if (Operation is "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate")
         {
-            var read = Operation == "ReadClientUpdate";
+            var read = Operation is "ReadClientUpdate" or "ReadAndroidUpdate";
             if (this != new RpcRequest { Operation = Operation, RequestId = RequestId,
                     Offset = read ? Offset : 0, Count = read ? Count : 0 } ||
                 read && (Offset is < 0 or >= Wire.MaxUpdateBytes || Count is <= 0 or > Wire.MaxChunk))
@@ -251,7 +278,7 @@ public sealed record RpcRequest
         }
         if (RelayVersion != 0 || RelayTicket != Guid.Empty || RelayReceived != 0)
             throw new ArgumentException("Unexpected relay negotiation.");
-        if (AcceptVpnDatagrams || AcceptVpnEcho || VpnVersion != 0 && Operation != "ListNetworkServices")
+        if (AcceptVpnDatagrams || AcceptVpnEcho || VpnHandoverId != Guid.Empty || VpnVersion != 0 && Operation != "ListNetworkServices")
             throw new ArgumentException("Unexpected VPN negotiation.");
         if (SearchPattern is not null && (Operation != "List" || SearchPattern.Length > 255))
             throw new ArgumentException("Invalid directory search pattern.");
@@ -297,6 +324,19 @@ public readonly record struct DirectoryItem(
 
 public sealed record RpcResponse
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Compression { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsCompression { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsReadOptions { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsExtendedReadHash { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int BrotliLength { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ReadUnchanged { get; init; }
+    [JsonIgnore] internal bool FromDiskCache { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public FederatedServer[]? Children { get; init; }
     [JsonIgnore] internal ArraySegment<byte> ReceivedPayload { get; init; }
@@ -313,6 +353,8 @@ public sealed record RpcResponse
     public bool SupportsVpnDatagrams { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ClientUpdateVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AndroidUpdateBuild { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public Guid VpnDatagramId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -421,6 +463,12 @@ public sealed class RemoteException(string code) : IOException(code)
 
 public static class AccessMask
 {
+    // Windows can probe an image with a plain read handle before requesting
+    // execute access. Both opens need the same predictable, direct I/O path.
+    internal static bool IsImageRead(uint access, string path) =>
+        (access & (Execute | GenericExecute)) != 0 ||
+        path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
     public const uint ReadData = 0x1, WriteData = 0x2, AppendData = 0x4;
     public const uint ReadEa = 0x8, WriteEa = 0x10, Execute = 0x20;
     public const uint DeleteChild = 0x40, ReadAttributes = 0x80, WriteAttributes = 0x100;

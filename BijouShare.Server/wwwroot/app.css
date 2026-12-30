@@ -184,6 +184,36 @@ header button { min-height: 32px; font-size: 12px; flex: none; }
 .row-copy small, .summary-list time { color: var(--muted); font-size: 11px; }
 .summary-list time { white-space: nowrap; }
 .table-wrap { position: relative; max-width: 100%; overflow: auto; }
+.share-filters { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+#share-directory .share-filters :is(input,select) { margin: 0; font-size: 13px; height: 39px; }
+.share-filters input { max-width: 350px; }
+.share-filters select { width: auto; min-width: 145px; }
+#share-count { margin-inline-start: auto; flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+#no-shares { display: flex; justify-content: space-between; align-items: center; margin: 0; }
+.share-name { display: flex; align-items: start; gap: 10px; }
+.share-name .bi { flex: none; margin-block-start: 2px; color: var(--muted); }
+#share-directory td:first-child { min-width: 140px; }
+#share-directory td:nth-child(2) { color: var(--muted); white-space: nowrap; }
+#share-directory td:nth-child(3) { min-width: 145px; }
+#share-directory td:last-child { width: 1%; }
+#share-directory .actions { flex-wrap: nowrap; white-space: nowrap; min-width: max-content; }
+@media (max-width: 930px) {
+  .share-filters { flex-wrap: wrap; }
+  #share-directory :is(table,tbody) { display: block; min-width: 0; }
+  #share-directory thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #share-directory tr { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 12px; padding: 14px 16px; align-items: start; }
+  #share-directory tr + tr { border-top: 1px solid var(--border); }
+  #share-directory tr td { min-width: 0; max-width: none; padding: 0; border: none; }
+  #share-directory tr td:first-child { min-width: 0; }
+  #share-directory tr td:nth-child(2) { grid-row: 2; font-size: 12px; }
+  #share-directory tr td:nth-child(3) { grid-area: 3 / 1 / auto / -1; }
+  #share-directory tr td:nth-child(4) { grid-area: 1 / 2; justify-self: end; }
+  #share-directory tr td:last-child { grid-area: 4 / 1 / auto / -1; width: auto; }
+  #share-directory tr td:empty { display: none; }
+}
+@media (max-width: 620px) {
+  .share-filters input { flex-basis: 100%; max-width: none; }
+}
 .history-tools, .retention-period { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
 .retention-period > * { flex: 1 1 100px; }
 #activity-log label, #activity-day { margin: 0; }
@@ -240,6 +270,18 @@ input:focus, select:focus, textarea:focus { border-color: #bebec2; }
 textarea { resize: vertical; min-height: 110px; }
 input[type="checkbox"] { accent-color: #e8e8ea; width: 15px; height: 15px; margin: 0 7px 0 0; vertical-align: -3px; }
 .check { font-size: 13px; font-weight: 450; }
+.host-field { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin-top: 6px; }
+.host-field input:not([type="checkbox"]) { margin: 0; flex: 1 1 170px; }
+.share-advanced { margin-top: 16px; border-top: 1px solid var(--border); }
+.share-advanced summary { cursor: pointer; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; padding: 14px 0 0; font-size: 13px; font-weight: 600; }
+.share-advanced summary::-webkit-details-marker { display: none; }
+.share-advanced summary .bi { width: 12px; height: 12px; }
+.share-advanced[open] summary .bi { transform: rotate(90deg); }
+.share-advanced[open] #active-options { display: none; }
+#active-options { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); }
+.share-advanced .perf-option { margin-top: 16px; font-size: 13px; }
+.share-advanced .share-fields { margin-top: 14px; border-top: 1px solid var(--border); }
+#ram-limit { font-variant-numeric: tabular-nums; }
 .check-grid, .invite-limits, .setup-passwords { display: grid; grid-template-columns: 1fr 1fr; gap: 0 15px; }
 .check-grid .check { margin-top: 10px; }
 .copy-field { display: flex; align-items: stretch; gap: 7px; margin-top: 6px; }
@@ -260,6 +302,11 @@ dialog h2 { font-size: 22px; }
 .dialog-actions { justify-content: flex-end; flex-wrap: wrap; border-top: 1px solid var(--border); margin-top: 22px; padding-top: 18px; gap: 8px; }
 .confirmation-name { margin: 12px 0 5px; font-weight: 600; overflow-wrap: anywhere; }
 #confirmation-detail, #invite-result-description { font-size: 13px; }
+#invite-uri { min-height: 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; word-break: break-all; }
+#invite-code-details { margin-top: 12px; font-size: 13px; }
+#invite-code-details summary { cursor: pointer; color: var(--muted); }
+#invite-copy-status:empty { display: none; }
+#done-invite-result { margin-right: auto; }
 .memberships, .invite-limits fieldset { padding: 0; border: 0; min-width: 0; margin: 17px 0 0; }
 .share-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
 .vpn-network { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr)); gap: 0 14px; }

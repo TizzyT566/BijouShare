@@ -25,12 +25,14 @@
     <?if $(Role) = Server ?>
       <Property Id="BIJOUSERVICEACCOUNT" Value="NT AUTHORITY\LocalService" Secure="yes" />
       <Property Id="BIJOUSERVICEPASSWORD" Hidden="yes" Secure="yes" />
+      <!-- Only the random name of the protected memory section crosses MSI. -->
+      <Property Id="BIJOUSETUPID" Secure="yes" />
       <!-- Only the interactive launcher changes an existing logon. Leave the
            service stopped until the package has committed, then start it once. -->
       <Property Id="BIJOUCHANGELOGON" Secure="yes" />
       <Launch Condition="NOT BIJOUCHANGELOGON OR EXISTING_SERVICE"
               Message="The server service was removed while Setup was open. Run Setup again." />
-      <CustomAction Id="PrepareServiceStorage" FileRef="ServiceExe" ExeCommand="--prepare-service-storage"
+      <CustomAction Id="PrepareServiceStorage" FileRef="ServiceExe" ExeCommand="--prepare-service-storage [BIJOUSETUPID]"
                     Execute="deferred" Impersonate="no" Return="check" />
       <InstallExecuteSequence>
         <!-- Only create a missing registration. Reinstalling a service can reset its
@@ -42,6 +44,8 @@
         <Custom Action="PrepareServiceStorage" Before="StartServices" Condition="$ServiceHost=3" />
       </InstallExecuteSequence>
     <?elseif $(Role) = Client ?>
+      <!-- The existing client release signature covers this stream inside the MSI. -->
+      <Binary Id="BijouShareChangelog" SourceFile="$(sys.SOURCEFILEDIR)\ClientChangelog.json" />
       <CustomAction Id="CleanupNetworkFilters" FileRef="ServiceExe" ExeCommand="--cleanup-network-filters"
                     Execute="deferred" Impersonate="no" Return="check" />
       <InstallExecuteSequence>

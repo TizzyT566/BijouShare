@@ -13,8 +13,9 @@ internal static class PrintUpload
             var reply = await remote.ReceiveAsync<RpcResponse>(token);
             if (reply.RequestId != stage) throw new InvalidDataException("Invalid print acknowledgement.");
             if (reply.Error != null) throw new RemoteException(reply.Error);
+            if (stage == 1) remote.CompressRelay = remote.SupportsCompression && reply.Compression;
         }
-        await remote.SendAsync(request, token);
+        await remote.SendAsync(request with { AcceptCompression = remote.SupportsCompression }, token);
         await Expect(1);
         // Each binary chunk and the commit marker have two framing bytes.
         var frames = (request.Length + PrinterProtocol.ChunkSize - 1) / PrinterProtocol.ChunkSize + 1;
