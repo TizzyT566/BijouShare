@@ -23,6 +23,11 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
 
     private PrinterDescriptor Describe(PrinterShare printer)
     {
+        if (printer.Publisher is { } share)
+        {
+            var mode = store.Publishers.Find(share)?.Shares[share.Source!.Id].Printer;
+            return new(printer.Id, printer.Name) { DefaultResolution = mode?.DefaultResolution, Resolutions = mode?.Resolutions };
+        }
         if (modes.Count > 1024)
         {
             // Drop expired entries left behind by renamed or deleted queues.
@@ -90,7 +95,8 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
                     var current = store.Revision;
                     if (current == Interlocked.Read(ref revision)) return;
                     var authorized = store.AuthorizePrinter(device, request.Handle);
-                    if (!StringComparer.OrdinalIgnoreCase.Equals(authorized.QueueName, target.QueueName))
+                    if ((authorized.Publisher == null) != (target.Publisher == null) ||
+                        !StringComparer.OrdinalIgnoreCase.Equals(authorized.QueueName, target.QueueName))
                         throw new UnauthorizedAccessException();
                     Interlocked.Exchange(ref revision, current);
                 }
@@ -155,7 +161,12 @@ internal sealed class PrinterJobServer(StateStore store, AuditLog audit,
                 }
                 var watcher = WatchAccess();
                 committing = true;
-                try { await print(target.QueueName, document, pages, $"BijouShare - {device.Name}", rendering.Token); }
+                try
+                {
+                    if (target.Publisher is { } share)
+                        await store.Publishers.PrintAsync(share, document, pages, rendering.Token);
+                    else await print(target.QueueName, document, pages, $"BijouShare - {device.Name}", rendering.Token);
+                }
                 finally { await rendering.CancelAsync(); await watcher; }
                 submitted = true;
                 audit.Write(device, "Print", targetName, "OK", $"{pages.Length} page(s), {pages[0].DpiX} x {pages[0].DpiY} DPI, {request.Length:N0} raster bytes submitted to {target.QueueName}.");

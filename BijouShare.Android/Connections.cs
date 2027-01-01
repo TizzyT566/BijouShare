@@ -217,6 +217,7 @@ public sealed partial class MainActivity
         }));
         Divider(card, 8);
         Fingerprint(card, "Device fingerprint", data.Fingerprint);
+        SharingShortcut(data);
         UpdateSettings(data);
     }
 

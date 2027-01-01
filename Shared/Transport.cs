@@ -132,6 +132,7 @@ public sealed class SecureTransport : IDisposable
     internal bool SupportsCompression { get; set; }
     internal bool SupportsReadOptions { get; set; }
     internal bool SupportsExtendedReadHash { get; set; }
+    internal bool SupportsFileRoots { get; set; }
     internal bool CompressRelay { get; set; }
     public bool SupportsNetworkServices { get; internal set; }
     public bool SupportsRelayResume { get; internal set; }

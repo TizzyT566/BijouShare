@@ -8,6 +8,10 @@ using BijouShare.Shared;
 var startupStage = "opening the Windows user session";
 try
 {
+    if (args.Length > 0 && args[0] == "--send-drop")
+        return await SendToTargets.SendAsync(args);
+    if (SendToTargets.IsLauncher(Environment.ProcessPath))
+        return 1;
     if (args.Length > 0 && args[0] == "--printer-queue")
         return WindowsPrinterQueue.RunHelper(args);
     if (args.Length > 0 && args[0] == "--elevated-drive")
@@ -158,49 +162,62 @@ try
     if (commandLine.Command == ClientCommand.Probe)
     {
         using var loggerFactory = LoggerFactory.Create(b => b.AddConsole());
-        var results = await Task.WhenAll(settings.ServerSnapshot().Select(async endpoint =>
+        var mounts = settings.ServerSnapshot().Select(e => e.MountPoint ?? settings.MountPoint).Distinct();
+        var drives = await Task.WhenAll(mounts.Select(async driveLetter =>
         {
-            using var connection = new RemoteConnection(settings.ForServer(endpoint), loggerFactory.CreateLogger<RemoteConnection>());
-            long offset = 0;
-            var count = 0;
-            try
+            using var connection = new MultiServerConnection(settings, loggerFactory, driveLetter);
+            var folders = await connection.ProbeFoldersAsync();
+            var outcomes = new List<(int Status, int Count)>();
+            foreach (var status in connection.Statuses.Where(s => !s.Connected))
             {
-                while (true)
+                var code = status.Error ?? "Disconnected";
+                if (EnrollmentMessage(code) is { } message)
                 {
-                    var response = (await connection.CallAsync(new()
-                    {
-                        Operation = "List",
-                        Offset = offset
-                    })).Response;
-                    if (offset == 0)
-                    {
-                        Console.WriteLine($"{endpoint.FolderName ?? endpoint.Host}: authenticated device {connection.DeviceName}. Visible shares:");
-                    }
-                    foreach (var entry in response.Entries ?? throw new InvalidDataException("Server returned an invalid share listing."))
-                    {
-                        Console.WriteLine($"  {endpoint.FolderName ?? endpoint.Host}\\{entry.Name} ({entry.Permissions})");
-                        count++;
-                    }
-                    if (!response.More)
-                        break;
-                    if (response.Length <= offset)
-                        throw new InvalidDataException("The server directory listing did not advance.");
-                    offset = response.Length;
+                    Console.WriteLine($"{status.Name}: {message}");
+                    outcomes.Add((code is "PendingApproval" or "EnrollmentReplaced" ? 2 : 3, 0));
                 }
-                Console.WriteLine($"{endpoint.FolderName ?? endpoint.Host}: {count} visible share(s).");
-                return (Status: 0, Count: count);
+                else
+                {
+                    Console.Error.WriteLine($"{status.Name}: {code}");
+                    outcomes.Add((1, 0));
+                }
             }
-            catch (RemoteException ex) when (EnrollmentMessage(ex.Code) is { } message)
+            foreach (var (folder, authenticatedName) in folders)
             {
-                Console.WriteLine($"{endpoint.Name}: {message}");
-                return (Status: ex.Code is "PendingApproval" or "EnrollmentReplaced" ? 2 : 3, Count: 0);
+                var root = driveLetter + folder;
+                long offset = 0;
+                var count = 0;
+                try
+                {
+                    Console.WriteLine($"{root}: authenticated device {authenticatedName}. Visible shares:");
+                    while (true)
+                    {
+                        var response = (await connection.CallAsync(new()
+                        {
+                            Operation = "List", Path = "/" + folder, Offset = offset
+                        })).Response;
+                        foreach (var entry in response.Entries ?? throw new InvalidDataException("Server returned an invalid share listing."))
+                        {
+                            Console.WriteLine($"  {root}\\{entry.Name} ({entry.Permissions})");
+                            count++;
+                        }
+                        if (!response.More) break;
+                        if (response.Length <= offset)
+                            throw new InvalidDataException("The server directory listing did not advance.");
+                        offset = response.Length;
+                    }
+                    Console.WriteLine($"{root}: {count} visible share(s).");
+                    outcomes.Add((0, count));
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or CryptographicException or InvalidOperationException)
+                {
+                    Console.Error.WriteLine($"{root}: {ex.Message}");
+                    outcomes.Add((1, 0));
+                }
             }
-            catch (Exception ex) when (ex is IOException or CryptographicException or InvalidOperationException)
-            {
-                Console.Error.WriteLine($"{endpoint.Name}: {ex.Message}");
-                return (Status: 1, Count: 0);
-            }
+            return outcomes;
         }));
+        var results = drives.SelectMany(d => d).ToArray();
         if (results.Any(result => result.Status == 0))
         {
             Console.WriteLine($"{results.Sum(result => result.Count)} visible share(s) across configured servers.");

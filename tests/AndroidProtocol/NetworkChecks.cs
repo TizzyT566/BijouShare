@@ -6,7 +6,7 @@ using BijouShare.Shared;
 
 internal sealed class NetworkChecks : IDisposable
 {
-    private readonly TcpListener target = new(IPAddress.Loopback, 0);
+    private readonly TcpListener target = new(PeerChecks.AvailableEndpoint());
     private readonly UdpClient datagrams;
     private readonly Guid share = Guid.NewGuid();
 
@@ -31,7 +31,7 @@ internal sealed class NetworkChecks : IDisposable
     internal async Task CheckAsync(DirectoryClient phone, Guid site, CancellationToken token)
     {
         var service = phone.Catalogs[site].Services.Single(s => s.Id == share);
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
+        using var probe = new TcpListener(PeerChecks.AvailableEndpoint());
         probe.Start();
         var endpoint = (IPEndPoint)probe.LocalEndpoint;
         var setting = new RelaySetting(site, share, service.Name, service.Protocol, endpoint.Port);

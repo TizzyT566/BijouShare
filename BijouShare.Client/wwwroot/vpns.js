@@ -146,7 +146,7 @@ const vpnView = (() => {
       row.vpn = vpn;
       if (list.children[index] !== row.card) list.insertBefore(row.card, list.children[index] ?? null);
       row.card.querySelector('h2').textContent = vpn.name;
-      row.card.querySelector('.muted').textContent = vpn.serverName + ' · ' + vpn.serverId.slice(0, 16);
+      row.card.querySelector('.muted').textContent = vpn.serverName + ' · ' + shortServerId(vpn.serverId);
       row.card.querySelector('code').textContent = vpn.subnet + ' · Mask ' + vpn.mask;
       const status = row.card.querySelector('.network-service-state');
       const text = vpn.error || [vpn.status || 'Not connected', vpn.address && 'Your IP ' + vpn.address,

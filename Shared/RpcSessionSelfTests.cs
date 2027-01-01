@@ -11,6 +11,16 @@ internal static class RpcSessionSelfTests
         using (var transport = new SecureTransport(stream, material, false))
         using (var session = new RpcClientSession(transport))
         {
+            transport.RemoteServerId = new string('a', 64);
+            try
+            {
+                await session.CallAsync(new() { Operation = "Stat", FileRoot = new string('b', 64), Path = "/Projects" }, deadline.Token);
+                throw new InvalidOperationException("An older server received a publisher path.");
+            }
+            catch (RemoteException ex) when (ex.Code == "ServerUpgradeRequired")
+            {
+                check(stream.Length == 0 && !session.IsClosed, "A device path stays private when a server lacks file root support");
+            }
             try
             {
                 await session.CallAsync(new(), deadline.Token);

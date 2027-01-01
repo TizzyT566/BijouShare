@@ -225,8 +225,12 @@ public sealed class ClientActivation(ClientSettings settings, ClientManagement m
         var length = (uint)path.Capacity;
         try
         {
+            // The windowless Send To host must authenticate the same installed
+            // client as the console host, never a pipe owned by another launcher.
+            var expected = SendToTargets.IsLauncher(Environment.ProcessPath)
+                ? Path.Combine(AppContext.BaseDirectory, "BijouShare.Client.exe") : Environment.ProcessPath;
             if (process.IsInvalid || !QueryFullProcessImageName(process, 0, path, ref length) ||
-                !string.Equals(Path.GetFullPath(path.ToString()), Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(Path.GetFullPath(path.ToString()), expected, StringComparison.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException("The client activation channel belongs to another executable. Open the installed client to manage connections.");
             return process;
         }

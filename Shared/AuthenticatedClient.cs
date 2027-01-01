@@ -128,6 +128,7 @@ public static class AuthenticatedClient
             transport.SupportsReadOptions = binaryPayloads && ready.SupportsReadOptions;
             transport.SupportsExtendedReadHash = transport.SupportsReadOptions && ready.SupportsExtendedReadHash;
             transport.SupportsNetworkServices = binaryPayloads && ready.SupportsNetworkServices;
+            transport.SupportsFileRoots = ready.SupportsFileRoots;
             transport.SupportsRelayResume = transport.SupportsNetworkServices && ready.SupportsRelayResume;
             transport.SupportsVpnDatagrams = binaryPayloads && ready.SupportsVpnDatagrams;
             transport.ClientUpdateVersion = ready.ClientUpdateVersion;

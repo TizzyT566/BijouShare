@@ -72,6 +72,7 @@ internal static class ClientSelfTests
         ClientProfileSelfTests.Run(Check);
         CheckMountLogonAccess(Check);
         await ClientManagementSelfTests.RunAsync(Check);
+        await SharingSelfTests.RunAsync(Check);
         NetworkListenerSelfTests.Run(Check);
         VpnAdapterSelfTests.Run(Check);
         await ClientVpnSelfTests.RunAsync(Check);
@@ -435,7 +436,7 @@ internal static class ClientSelfTests
             var view = current.ForServer(endpoint);
             view.RememberServerIdentity(id, "Archive", serverEc, serverKem);
             var saved = ClientSettings.Load(path);
-            check(saved.Servers.All(e => e.ServerId == id && e.FolderName == "Archive_" + id[..16] &&
+            check(saved.Servers.All(e => e.ServerId == id && e.FolderName == "Archive_" + id[..ServerIdentityNaming.FolderIdLength] &&
                 e.ServerIdentityPublicKey == Convert.ToBase64String(serverEc) && e.ServerMlKemPublicKey == Convert.ToBase64String(serverKem)),
                 "Authenticated connections save the expected identity and both persistent server public keys across drives");
             var alias = current.AddServer("archive-alias", 7443, null, "N:", id);
@@ -443,7 +444,7 @@ internal static class ClientSelfTests
             current.ForServer(alias).RememberServerIdentity(id, "Archive", serverEc, serverKem);
             view.RememberServerIdentity(id, "Archive-New", serverEc, serverKem);
             var renamed = ClientSettings.Load(path);
-            check(otherDrive.FolderName == "Archive-New_" + id[..16] && alias.FolderName == otherDrive.FolderName &&
+            check(otherDrive.FolderName == "Archive-New_" + id[..ServerIdentityNaming.FolderIdLength] && alias.FolderName == otherDrive.FolderName &&
                 renamed.Servers.Single(s => s.Host == alias.Host).FolderName == otherDrive.FolderName &&
                 unproven.FolderName is null && unproven.ServerIdentityPublicKey is null && unproven.ServerMlKemPublicKey is null,
                 "A rename propagates to every proven alias while an unobserved address with the same expected ID stays unverified");

@@ -13,6 +13,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly FileSessionLeases leases = new(store, files, TimeProvider.System);
     internal FederationHub Federation { get; } = new(store, audit, logger);
     private readonly NetworkRelayServer networkRelays = new(store, audit);
+    private readonly DataDrops drops = new(store, audit);
     private readonly VpnRouter vpnRouter = new(store, audit);
     internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger));
     internal Lazy<ClientUpdateSource?> AndroidUpdates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, android: true));
@@ -93,6 +94,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         using var sessions = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var sweep = leases.RunAsync(sessions.Token);
         var relaySweep = networkRelays.RunAsync(sessions.Token);
+        var dropSweep = drops.RunAsync(sessions.Token);
+        var publisherSweep = store.Publishers.RunAsync(store, sessions.Token);
         var federation = Federation.RunAsync(ServeTunnelAsync, sessions.Token);
         try
         {
@@ -173,7 +176,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
             store.Sessions.Shutdown();
             await sessions.CancelAsync();
-            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep).Append(federation)); }
+            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep).Append(dropSweep).Append(publisherSweep).Append(federation)); }
             finally
             {
                 networkRelays.Sweep(shutdown: true);
@@ -425,6 +428,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     SupportsExtendedReadHash = hello.BinaryPayloads,
                     SupportsSessionResume = hello.BinaryPayloads,
                     SupportsNetworkServices = hello.BinaryPayloads,
+                    SupportsFileRoots = true,
                     SupportsRelayResume = hello.BinaryPayloads,
                     SupportsVpnDatagrams = hello.BinaryPayloads && tunnel == null,
                     ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Version.ToString() : null,
@@ -497,6 +501,13 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         {
             transport.DemandActive();
             request.Validate();
+            if (request.Operation.StartsWith("Drop", StringComparison.Ordinal))
+            {
+                if (!transport.BinaryPayloads) throw new RemoteException("Unsupported");
+                var result = drops.Execute(device, request);
+                if (request.Operation == "DropPut" && !result.More && !result.Existed) counters?.AddWrite(request.DataCount);
+                return result;
+            }
             if (request.BrotliLength != 0 && !transport.SupportsCompression)
                 throw new ArgumentException("File compression was not negotiated.");
             if (request.Operation is "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate")
@@ -513,6 +524,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 return new RpcResponse
                 {
                     NetworkServices = store.ListNetworkServices(device),
+                    PublishedRoots = store.PublishedFileRoots(device),
                     Children = Federation.Discover(device),
                     VpnVersion = request.VpnVersion == VpnDhcp.Version ? VpnDhcp.Version : 0,
                     Vpns = request.VpnVersion == VpnDhcp.Version ? store.VisibleVpns(device) : null,
@@ -566,6 +578,17 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         throw new InvalidDataException("Invalid RPC request sequence.");
                     var first = previousId == 0;
                     previousId = request.RequestId;
+                    if (first && request.Operation is "OpenPublisher" or "AttachPublisher")
+                    {
+                        try
+                        {
+                            if (!admission.TryStartRelay(deviceId)) throw new UnauthorizedAccessException();
+                            transport.Kind = "Publisher";
+                            await store.Publishers.ServeAsync(store, device, transport, request, lifetime.Token);
+                        }
+                        finally { request.ReleasePayload(); }
+                        return;
+                    }
                     if (first && request.Operation == "OpenFederation")
                     {
                         request.ReleasePayload();
@@ -595,6 +618,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                                 with { RequestId = request.RequestId }, idle.Token);
                         }
                         else if (print) await printJobs.ServeAsync(transport, request, device, lifetime.Token);
+                        else if (store.Read(s => s.PeerShares.Any(x => x.Id == request.Handle)))
+                            await store.Publishers.RelayAsync(store, device, request, transport, admission, audit, lifetime.Token);
                         else await networkRelays.ServeAsync(transport, request, device, admission, lifetime.Token);
                         request.ReleasePayload();
                         return;
@@ -647,13 +672,20 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         }
                         finally { if (compressed != null) CryptographicOperations.ZeroMemory(compressed); }
                         // Update downloads are service traffic, not shared file reads.
-                        if (request.Operation == "Read") counters?.ReadSent(response);
+                        if (request.Operation is "Read" or "DropRead") counters?.ReadSent(response);
                         var current = store.Identity(deviceId);
                         if (!current.HasSameIdentity(device))
                             lifetime.Cancel();
                     }
                     catch { lifetime.Cancel(); throw; }
-                    finally { response?.ReleasePayload(); request.ReleasePayload(); window.Release(); }
+                    finally
+                    {
+                        if (request.Operation == "DropRead" && response?.Data is { } block)
+                            CryptographicOperations.ZeroMemory(block);
+                        response?.ReleasePayload();
+                        request.ReleasePayload();
+                        window.Release();
+                    }
                 });
                 work.RemoveAll(item => item.IsCompletedSuccessfully);
                 work.Add(task);

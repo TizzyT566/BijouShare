@@ -41,8 +41,9 @@ internal sealed class RelayChannel : IDisposable
     }
 
     internal RelayChannel(Func<CancellationToken, ValueTask<RelayRecord>> read, Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> write,
-        NetworkServiceAccess access)
+        NetworkServiceAccess access, Action? checkPolicy = null)
     {
+        this.checkPolicy = checkPolicy;
         readDatagram = read;
         writeDatagram = write;
         canRead = access.HasFlag(NetworkServiceAccess.Send);

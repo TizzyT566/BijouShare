@@ -19,6 +19,9 @@ internal sealed record Site(Guid Id, Guid Drive, string Pin, string? Name, Feder
     public override string ToString() => Folder;
 }
 internal sealed record RelaySetting(Guid Site, Guid Id, string Name, NetworkServiceProtocol Protocol, int Port);
+internal sealed record HostedDocument(Guid Site, Guid Id, string Name, string Uri, bool Directory);
+internal sealed record DropDestination(string Name, string? Tree = null);
+internal sealed record TrustedSender(string Server, string Fingerprint, string Name);
 internal sealed record VpnSetting(Guid Site, Guid Id, string Name, string Subnet)
 {
     // Stored only in the encrypted profile, scoped to this specific Join.
@@ -37,6 +40,11 @@ internal sealed record Profile(string Name, string Fingerprint, byte[] Protected
     public long Read { get; init; }
     public long Written { get; init; }
     public bool AutoDownloadUpdates { get; init; } = true;
+    public HostedDocument[] Hosted { get; init; } = [];
+    public DropDestination? Destination { get; init; }
+    public bool ReceiveDrops { get; init; }
+    public bool AcceptAllDrops { get; init; }
+    public TrustedSender[] TrustedSenders { get; init; } = [];
 
     public string ServerLabel(Site site)
     {
@@ -45,7 +53,7 @@ internal sealed record Profile(string Name, string Fingerprint, byte[] Protected
             return site.Name;
         var qualifier = Servers.Any(other => other.Id != site.Id && other.Pin == site.Pin)
             ? Drives.First(d => d.Id == site.Drive).Name
-            : site.Pin[..8];
+            : site.Pin[..ServerIdentityNaming.FolderIdLength];
         return $"{site.Name} ({qualifier})";
     }
 }
@@ -58,7 +66,18 @@ internal interface IProfileStore
 }
 
 internal sealed record Catalog(NetworkServiceDescriptor[] Services, PrinterDescriptor[] Printers, VpnDescriptor[] Networks,
-    string Route, long Milliseconds, string? Failure = null);
+    string Route, long Milliseconds, string? Failure = null)
+{
+    public PublishedFileRoot[] PublishedRoots { get; init; } = [];
+    internal long CheckedAt { get; } = Environment.TickCount64;
+}
+
+// Never look up a remote by its display label. A device can be offered through
+// two different servers with entirely different shares and permissions.
+internal sealed record DriveLocation(Site Site, string Name, PublishedFileRoot? Device = null)
+{
+    public Document Document => new(Site.Drive, Site.Id, Publisher: Device?.Fingerprint);
+}
 
 internal sealed class DirectoryClient(IProfileStore store)
 {
@@ -190,6 +209,37 @@ internal sealed class DirectoryClient(IProfileStore store)
     }
 
     public Site Find(Guid id) => Current.Servers.FirstOrDefault(s => s.Id == id) ?? throw new FileNotFoundException("Server disconnected.");
+
+    internal DriveLocation[] Locations(Guid drive, bool includePending = false)
+    {
+        var sites = Current.Servers.Where(s => s.Drive == drive && (includePending || s.Name != null)).ToArray();
+        var rows = sites.Select(s => new DriveLocation(s, s.Name == null ? s.Location : s.Folder)).ToList();
+        foreach (var site in sites)
+            foreach (var device in Catalogs.GetValueOrDefault(site.Id)?.PublishedRoots ?? [])
+                rows.Add(new(site, device.FolderName, device));
+
+        var repeats = rows.GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (repeats.Count == 0) return rows.ToArray();
+        var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return rows.Select(row =>
+        {
+            var name = row.Device != null && repeats.Contains(row.Name) ? $"{row.Name} (via {row.Site.Folder})" : row.Name;
+            var unique = name;
+            for (int i = 2; !labels.Add(unique); i++) unique = $"{name} ({i})";
+            return row with { Name = unique };
+        }).ToArray();
+    }
+
+    internal async Task DiscoverLocations(Guid drive, CancellationToken token)
+    {
+        // DocumentsUI can start the provider without ever opening the app.
+        // Coalesce discovery with the app and print service on each connection.
+        var sites = Current.Servers.Where(s => s.Drive == drive &&
+            (Catalogs.GetValueOrDefault(s.Id) is not { } c || Environment.TickCount64 - c.CheckedAt >= 10_000));
+        await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token },
+            async (site, ct) => await RefreshAsync(site.Id, ct));
+    }
     internal (int Build, IRemoteConnection Rpc)[] UpdateSources()
     {
         lock (gate)
@@ -234,6 +284,9 @@ internal sealed class DirectoryClient(IProfileStore store)
         return p with
         {
             Servers = p.Servers.Where(s => s.Id != id).ToArray(),
+            Hosted = p.Hosted.Where(h => h.Site != id).ToArray(),
+            TrustedSenders = p.Servers.Any(s => s.Id != id && s.Pin == removed.Pin) ? p.TrustedSenders :
+                p.TrustedSenders.Where(t => t.Server != removed.Pin).ToArray(),
             Networks = p.Networks.Where(n => n.Site != id).ToArray(),
             Listeners = p.Listeners.Where(n => n.Site != id).ToArray(),
             Hidden = removed.Parent == null ? p.Hidden.Where(h => !h.StartsWith(id.ToString("N"), StringComparison.Ordinal)).ToArray()
@@ -310,8 +363,13 @@ internal sealed class DirectoryClient(IProfileStore store)
             var printers = result.RasterPrintVersion == PrinterProtocol.Version
                 ? result.Printers?.Where(x => x.HasValidResolutions()).ToArray() : null;
             if (result.Children is { Length: > 0 } children) Adopt(client, children);
+            var roots = result.PublishedRoots ?? [];
+            if (roots.Length > 1024 || roots.Any(r => r == null || r.Fingerprint == client.TrustedServerId ||
+                !PeerProtocol.ValidName(r.FolderName)) ||
+                roots.Select(r => r.Fingerprint).Distinct(StringComparer.Ordinal).Count() != roots.Length)
+                throw new InvalidDataException("Invalid published file locations.");
             Publish(new(result.NetworkServices ?? [], printers ?? [],
-                result.VpnVersion == VpnDhcp.Version ? result.Vpns ?? [] : [], client.Route, elapsed));
+                result.VpnVersion == VpnDhcp.Version ? result.Vpns ?? [] : [], client.Route, elapsed) { PublishedRoots = roots });
         }
         catch (Exception ex)
         {
@@ -323,7 +381,11 @@ internal sealed class DirectoryClient(IProfileStore store)
         void Publish(Catalog catalog)
         {
             lock (gate)
-                if (connections.GetValueOrDefault(id) == client) Catalogs[id] = catalog;
+            {
+                if (connections.GetValueOrDefault(id) != client) return;
+                Catalogs[id] = catalog;
+            }
+            if (!(previous?.PublishedRoots ?? []).SequenceEqual(catalog.PublishedRoots)) Changed?.Invoke();
         }
     }
 
@@ -343,6 +405,8 @@ internal sealed class DirectoryClient(IProfileStore store)
             "NotFound" or "PathNotFound" => "The file or folder could not be found.",
             "AlreadyExists" => "A file or folder with this name already exists.",
             "SharingViolation" => "The file is in use. Close it and try again.",
+            "DropBusy" => "Too many transfers are in progress. Try again shortly.",
+            "DropExpired" => "The transfer expired or was declined.",
             "ServerBusy" => "The server is busy. Try again shortly.",
             "VpnAlreadyJoined" => "Waiting for the previous VPN connection to close.",
             "VpnFull" => "No VPN addresses are available. Retrying…",

@@ -1,0 +1,12 @@
+#application-list { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+#application-list .panel-title h2 { min-width: 0; overflow-wrap: anywhere; }
+#application-list .panel-title h2 .bi { flex-shrink: 0; }
+#application-list .panel-body > p:not(.hint, .error) { margin-top: 9px; font-size: 13px; }
+#application-list .application-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; align-items: center; }
+#application-list .application-actions output { flex: 1 1 15rem; }
+#application-list form .application-actions:last-child { border-top: 1px solid var(--border); padding-top: 15px; justify-content: end; }
+#application-list .application-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: 0 16px; }
+#application-list label { margin-top: 14px; }
+#application-list form > label:first-child { margin-top: 0; }
+#application-list .hint:empty { display: none; }
+#application-confirm { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }

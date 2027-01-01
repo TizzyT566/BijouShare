@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
-const tabs = ['overview', 'groups', 'shares', 'devices', 'invites', 'federation', 'activity', 'settings'];
+const tabs = ['overview', 'groups', 'shares', 'devices', 'invites', 'federation', 'activity', 'applications', 'settings'];
 const entityNames = { shares: 'share', devices: 'device', pendingDevices: 'device request', invites: 'invite' };
 const permissionLabels = {
   ListDirectory: 'List folders', ReadData: 'Read files', WriteData: 'Write files',
@@ -12,7 +12,8 @@ const permissionLabels = {
 let csrf = '', state = null, tab = 'overview', editorSave = null, editorBusy = false;
 let pendingDeletion = null, toastTimer;
 let viewEpoch = 0, stateLoadSequence = 0;
-let devicePollBusy = false;
+let listPollBusy = false;
+const liveLists = ['devices', 'invites', 'shares'];
 let setupRequired = false;
 let disposeView;
 let shareSearch = '', shareType = '';
@@ -22,20 +23,33 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
 const nameOf = (list, id) => list.find(item => item.id === id)?.name ?? 'Unknown';
 const enabled = value => `<span class="pill ${value ? '' : 'off'}">${value ? 'Enabled' : 'Disabled'}</span>`;
 const protocolLabel = protocol => ({1: 'TCP', 2: 'UDP', 3: 'TCP + UDP'})[protocol];
-const shareKinds = {filesystem: 'File system', network: 'Network service', vpn: 'VPN', printer: 'Printer'};
-const shareIcon = kind => ({network: 'network', vpn: 'shield', printer: 'printer'})[kind] ?? 'folder';
-function shareTarget(share) {
+const shareKinds = {filesystem: 'File system', network: 'Network service', vpn: 'VPN', printer: 'Printer', drop: 'Data Drop'};
+const shareIcon = kind => ({network: 'network', vpn: 'shield', printer: 'printer', drop: 'drop'})[kind] ?? 'folder';
+function shareTarget(share, withListener = false) {
+  if (share.kind === 'drop') return 'Transfers between group members';
+  if (share.publisher) return share.publisher + (share.kind === 'filesystem' ? ' · Read only' : '') +
+    (share.kind === 'network' ? ' · ' + protocolLabel(share.protocol) + ' ' + share.port : '') +
+    (share.enabled && !share.online && !(withListener && share.listenerStatus === 'Waiting') ? ' · Offline' : '');
   if (share.kind === 'vpn') return share.subnet;
   if (share.kind === 'printer') return share.queueName;
   if (share.kind !== 'network') return share.localPath;
   const host = share.host.includes(':') && !share.host.startsWith('[') ? '[' + share.host + ']' : share.host;
   return `${host}:${share.port} · ${protocolLabel(share.protocol)}`;
 }
+function serverListenerStatus(share) {
+  if (!share.publisher || share.kind !== 'network' || share.listenerPort == null) return '';
+  const status = {
+    Listening: 'Listening', Waiting: 'Waiting for device', Disabled: 'Disabled',
+    PortInUse: 'Port in use', Unavailable: 'Unavailable'
+  }[share.listenerStatus] ?? 'Unavailable';
+  return `<small class="listener-status">Server <code>127.0.0.1:${escapeHtml(share.listenerPort)}</code> · ${escapeHtml(status)}</small>`;
+}
 const icon = name => `<span class="bi bi-${name}" aria-hidden="true"></span>`;
 const empty = (title, text) => `<div class="empty"><strong>${escapeHtml(title)}</strong><p>${escapeHtml(text)}</p></div>`;
 const heading = (title, text, action = '') => `<div class="page-heading"><div><h1 tabindex="-1">${title}</h1><p class="muted">${text}</p></div>${action}</div>`;
 const newButton = (label, entity, reason = '') => `<button class="primary" data-new="${entity}" ${reason ? `disabled title="${escapeHtml(reason)}"` : ''}>${icon('plus')} ${label}</button>`;
-const serverFolderName = () => `${state.serverName}_${state.serverId.slice(0, 16)}`;
+const shortFingerprint = value => value.slice(0, state?.folderIdLength ?? 8);
+const serverFolderName = () => `${state.serverName}_${shortFingerprint(state.serverId)}`;
 
 function isLoopbackAddress(host) {
   if (!host) return false;
@@ -263,43 +277,46 @@ async function enter() {
   if (await reload()) { $('#server-loading').hidden = true; $('#login-screen').hidden = true; $('#setup-screen').hidden = true; $('#app').hidden = false; }
 }
 
-function canRefreshDevices() {
-  return state && (tab === 'devices' || tab === 'invites') && !document.hidden && !editorBusy && !$('#refresh').disabled &&
+function canRefreshList() {
+  return state && liveLists.includes(tab) && !document.hidden && !editorBusy && !$('#refresh').disabled &&
     (tab !== 'devices' || !deviceWorkspaceEditing()) &&
     !$('#editor').open && !$('#confirmation').open && !$('#invite-result').open &&
     !document.activeElement?.closest('#content :is(button, a, input, select, textarea, summary, [contenteditable])');
 }
-async function refreshAccessLists() {
+async function refreshLists() {
   if (!state || document.hidden) return;
   updateInviteExpiry();
-  if (devicePollBusy || !canRefreshDevices()) return;
-  devicePollBusy = true;
-  const epoch = viewEpoch, sequence = ++stateLoadSequence;
+  if (listPollBusy || !canRefreshList()) return;
+  listPollBusy = true;
+  const epoch = viewEpoch, sequence = ++stateLoadSequence, page = tab;
+  const current = () => epoch === viewEpoch && sequence === stateLoadSequence && page === tab && canRefreshList();
   try {
-    const updated = await api('/state?summary=true');
-    if (epoch !== viewEpoch || sequence !== stateLoadSequence || !canRefreshDevices()) return;
+    const directory = page === 'shares';
+    const updated = await api(directory ? '/share-directory' : '/state?summary=true');
+    if (!current()) return;
     $('#access-notice').hidden = true;
-    const changed = state.inviteOnly !== updated.inviteOnly || state.serverName !== updated.serverName ||
+    const changed = directory ? JSON.stringify(state.shares) !== JSON.stringify(updated.shares) :
+      state.inviteOnly !== updated.inviteOnly || state.serverName !== updated.serverName ||
       state.serverId !== updated.serverId || JSON.stringify(state.pendingDevices) !== JSON.stringify(updated.pendingDevices) ||
       JSON.stringify(state.groups) !== JSON.stringify(updated.groups) ||
       (tab === 'devices' ? JSON.stringify(state.devices) !== JSON.stringify(updated.devices)
         : JSON.stringify(state.invites) !== JSON.stringify(updated.invites));
-    state = updated;
+    state = directory ? {...state, ...updated} : updated;
     if (changed) {
       const headingFocused = document.activeElement === $('#content h1');
       render();
       if (headingFocused) $('#content h1')?.focus({preventScroll:true});
     }
   } catch (error) {
-    if (epoch === viewEpoch && sequence === stateLoadSequence && canRefreshDevices()) {
+    if (current()) {
       $('#access-notice').textContent = 'This list may be out of date. ' + error.message;
       $('#access-notice').hidden = false;
     }
   }
-  finally { devicePollBusy = false; }
+  finally { listPollBusy = false; }
 }
-setInterval(refreshAccessLists, 5000);
-document.addEventListener('visibilitychange', refreshAccessLists);
+setInterval(refreshLists, 5000);
+document.addEventListener('visibilitychange', refreshLists);
 
 function toast(message) {
   clearTimeout(toastTimer);
@@ -350,6 +367,7 @@ window.addEventListener('hashchange', () => {
   if (!state) return;
   closeMobileNavigation();
   render();
+  if (tab === 'shares') void refreshLists();
   $('#content h1')?.focus({preventScroll: true});
   window.scrollTo(0, 0);
 });
@@ -451,7 +469,7 @@ function monitorOverview() {
       names.add(name);
     }
     devices.forEach(({id, name, traffic}, index) => {
-      const title = repeatedNames.has(name) ? name + ' · ' + id.slice(0, 8) : name;
+      const title = repeatedNames.has(name) ? name + ' · ' + shortFingerprint(id) : name;
       let card = cards.get(id);
       if (!card) {
         const host = document.createElement('section');
@@ -494,7 +512,7 @@ function renderOverview() {
     <span class="row-icon">${icon(shareIcon(share.kind))}</span><div class="row-copy"><strong>${escapeHtml(share.name)}</strong><small class="mono">${escapeHtml(shareTarget(share))}</small></div>${enabled(share.enabled)}</li>`).join('');
   const events = activity.slice(0, 3).map(event => {
     const action = event.action.replace(/([a-z])([A-Z])/g, '$1 $2');
-    return `<li><span class="row-icon">${icon(event.result === 'OK' ? 'activity' : 'alert')}</span><div class="row-copy"><strong>${escapeHtml(action)}</strong><small><bdi>${escapeHtml(event.actor)}</bdi>${event.fingerprint ? ' · ' + escapeHtml(event.fingerprint.slice(0, 16)) : ''}${event.result === 'OK' ? '' : ' · ' + escapeHtml(event.result)}</small></div><time datetime="${escapeHtml(event.time)}" title="${escapeHtml(new Date(event.time).toLocaleString())}">${escapeHtml(new Date(event.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</time></li>`;
+    return `<li><span class="row-icon">${icon(event.result === 'OK' ? 'activity' : 'alert')}</span><div class="row-copy"><strong>${escapeHtml(action)}</strong><small><bdi>${escapeHtml(event.actor)}</bdi>${event.fingerprint ? ' · ' + escapeHtml(shortFingerprint(event.fingerprint)) : ''}${event.result === 'OK' ? '' : ' · ' + escapeHtml(event.result)}</small></div><time datetime="${escapeHtml(event.time)}" title="${escapeHtml(new Date(event.time).toLocaleString())}">${escapeHtml(new Date(event.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</time></li>`;
   }).join('');
   return `<section class="server-hero overview-heading" aria-labelledby="overview-title"><div class="hero-copy"><p class="eyebrow">${icon('server')}Server overview</p><h1 id="overview-title" tabindex="-1">${escapeHtml(state.serverName)}</h1><div class="hero-meta"><span>${icon('network')}TCP <code>${state.filePort}</code></span><span class="hero-divider"></span><span>${icon('lock')}Encrypted file server</span></div>
       <div class="hero-actions">${newButton('Add share', 'shares')}<button type="button" data-new="invites">${icon('key')}Create invite</button></div></div></section>
@@ -527,7 +545,7 @@ function renderSharesTable() {
     const name = `<div class="share-name">${icon(share.isAggregate ? 'layers' : shareIcon(kind))}<div><strong>${escapeHtml(share.name)}</strong>${options ? `<small>${options}</small>` : ''}</div></div>`;
     return share.isAggregate
       ? `<tr><td>${name}</td><td>All shares</td><td>All current and future shares</td><td><span class="pill">Built-in</span></td><td></td></tr>`
-      : `<tr><td>${name}</td><td>${shareKinds[kind]}</td><td class="mono">${escapeHtml(shareTarget(share))}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`;
+      : `<tr><td>${name}</td><td>${shareKinds[kind]}</td><td class="mono">${escapeHtml(shareTarget(share, true))}${serverListenerStatus(share)}</td><td>${enabled(share.enabled)}</td><td>${shareActions(share)}</td></tr>`;
   });
   const filters = rows.length > 1 ? `<div class="share-filters">
     <input type="search" id="share-search" placeholder="Search shares and targets" aria-label="Search shares and targets" autocomplete="off">
@@ -724,13 +742,14 @@ function render() {
   updateSidebar();
   const renderers = {
     federation: federationPage, overview: renderOverview, groups: renderGroupWorkspace,
-    shares: () => heading('Shares', 'Choose which files, network services, VPNs, and printers to share with your groups.', newButton('Add share', 'shares')) + renderSharesTable() +
-      (state.storageAccount ? `<p class="hint">Windows accesses these paths as <strong>${escapeHtml(state.storageAccount)}</strong>. This account needs NTFS write access on each folder where devices can create files or folders.</p>` : ''),
+    applications: applicationsPage,
+    shares: () => heading('Shares', 'Share files, services, printers, VPNs and Data Drops with groups. You can also add items published by devices.', newButton('Add share', 'shares')) + renderSharesTable() +
+      (state.storageAccount && state.shares.some(s => s.localPath) ? `<p class="hint">To let devices create files or folders on this server, give <strong>${escapeHtml(state.storageAccount)}</strong> NTFS write access to the destination folder.</p>` : ''),
     devices: renderDeviceWorkspace, invites: renderInvites, activity: renderActivity, settings: renderSettings
   };
   disposeView?.();
   $('#content').innerHTML = renderers[tab]();
-  if (tab === 'devices' || tab === 'invites') {
+  if (liveLists.includes(tab)) {
     const notice = document.createElement('p');
     notice.id = 'access-notice';
     notice.className = 'callout';
@@ -741,6 +760,7 @@ function render() {
   disposeView = null;
   if (tab === 'overview') disposeView = monitorOverview();
   else if (tab === 'federation') disposeView = bindFederation();
+  else if (tab === 'applications') disposeView = bindApplications();
   else if (tab === 'shares') bindShareFilters();
   else if (tab === 'activity') disposeView = showActivity();
   else if (tab === 'settings') {
@@ -937,12 +957,67 @@ function vpnPoolPreview(address, prefix) {
   return `Gateway ${ip(offset + 1)} · ${(size - 3).toLocaleString()} client address${size === 4 ? '' : 'es'}\nDHCP range ${pool}`;
 }
 
+function showServerListener(source) {
+  const slot = $('#device-listener');
+  if (!source) { slot.replaceChildren(); return; }
+  slot.innerHTML = `<details class="share-advanced">
+    <summary>${icon('chevron')}Advanced settings<span class="active-options"></span></summary>
+    <label class="perf-option"><span><span id="listener-label">Listen on this server</span>
+      <span class="hint" id="listener-hint">Any user or app on this server can connect directly through 127.0.0.1. Device group permissions do not apply to these connections.</span></span>
+      <input type="checkbox" role="switch" name="listenOnServer" aria-labelledby="listener-label" aria-describedby="listener-hint" ${source.listenerPort != null ? 'checked' : ''}></label>
+    <label for="listener-port">Server port</label>
+    <div class="listener-endpoint"><code>127.0.0.1:</code>
+      <input id="listener-port" name="listenerPort" type="number" min="1" max="65535" step="1" required value="${escapeHtml(source.listenerPort ?? source.port)}">
+    </div>
+  </details>`;
+  const toggle = slot.querySelector('[name="listenOnServer"]'), port = $('#listener-port');
+  function update() {
+    port.disabled = !toggle.checked;
+    slot.querySelector('.active-options').textContent = toggle.checked
+      ? port.validity.valid ? `127.0.0.1:${port.valueAsNumber}` : 'Check server port'
+      : '';
+  }
+  toggle.addEventListener('change', update);
+  port.addEventListener('input', update);
+  update();
+}
+
+function serverListenerPort(values) {
+  if (!values.has('listenOnServer')) return null;
+  const port = Number(values.get('listenerPort'));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Enter a server port from 1 to 65535.');
+  return port;
+}
+
 function editShare(id) {
   const existing = state.shares.find(share => share.id === id);
   const share = existing ?? { id: crypto.randomUUID(), enabled: true, kind: 'filesystem' };
+  const offers = state.offers ?? [];
+  if (share.publisher) {
+    openEditor('Edit device share',
+      field('name', 'Share name', share.name) + `<p class="hint">${escapeHtml(shareTarget(share, true))}</p>${serverListenerStatus(share)}
+        <label class="check"><input type="checkbox" name="enabled" ${share.enabled ? 'checked' : ''}>Enabled</label>
+        <div id="device-listener"></div>`,
+      async form => {
+        const values = new FormData(form);
+        const selection = {name: values.get('name').trim(), enabled: values.has('enabled')};
+        if (share.kind === 'network') selection.listenerPort = serverListenerPort(values);
+        await api(`/peer-shares/${share.id}`, 'PUT', selection);
+        return 'Device share saved.';
+      });
+    if (share.kind === 'network') showServerListener(share);
+    return;
+  }
   const [vpnAddress, vpnPrefix = '24'] = (share.subnet ?? '').split('/');
-  const fields = (!existing ? `<label for="share-kind">Share type</label><select id="share-kind" name="kind">${Object.entries(shareKinds).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>` : '') +
+  const fields = (!existing ? `<label for="share-kind">Share type</label><select id="share-kind" name="kind">${Object.entries(shareKinds).map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}<option value="device">From a device (${offers.length})</option></select>` : '') +
     field('name', 'Share name', share.name) +
+    `<fieldset class="share-fields" data-share-kind="drop"><p class="hint">Members can send files to other members who turn on receiving. Assign access in Groups after saving.</p></fieldset>
+    <fieldset class="share-fields" data-share-kind="device">
+      <label for="device-source">Published by a connected device</label>
+      <select id="device-source" name="source" required><option value="">Choose a device share</option>
+      ${offers.map((o, i) => `<option value="${i}">${escapeHtml(o.name)} · ${escapeHtml(o.device)} (${escapeHtml(o.fingerprint.slice(0, 10))}) · ${o.kind === 'File' ? o.directory ? 'Folder · Read only' : 'File · Read only' : o.kind === 'Network' ? protocolLabel(o.protocol) + ' ' + o.port : 'Printer'}</option>`).join('')}</select>
+      <p class="hint" id="publisher-detail">${offers.length ? 'Verify the source device before granting access. Existing All rules apply.' : 'No new items available. Publish an item from a connected device, then reopen this dialog.'}</p>
+    </fieldset>` +
     `<fieldset class="share-fields" data-share-kind="filesystem"><legend class="sr-only">File system target</legend>${field('localPath', 'Absolute server path', share.localPath, 'Examples: D:\\, D:\\Team, or D:\\Reports\\summary.pdf')}</fieldset>
     <fieldset class="share-fields" data-share-kind="network"><legend class="sr-only">Network service target</legend>
       <p class="address-warning" id="relay-warning"><strong>Check the destination before sharing.</strong> Connections come from this server. A local address or a change in DNS can give clients access to private services. Share only trusted hosts and ports.</p>
@@ -964,8 +1039,8 @@ function editShare(id) {
       <span id="printer-status" class="hint" role="status"></span>
     </fieldset>` +
     `<label class="check"><input type="checkbox" name="enabled" ${share.enabled ? 'checked' : ''}>Enabled</label>
-     <details class="share-advanced">
-       <summary>${icon('chevron')}Advanced settings<span id="active-options"></span></summary>
+     <details class="share-advanced" id="share-options">
+       <summary>${icon('chevron')}Advanced settings<span class="active-options" id="active-options"></span></summary>
        <label class="perf-option"><span><span id="compression-label">Compression</span>
          <span class="hint" id="compression-hint"></span></span>
          <input type="checkbox" role="switch" name="compression" aria-labelledby="compression-label" aria-describedby="compression-hint compression-warning" ${share.compression ? 'checked' : ''}></label>
@@ -975,14 +1050,23 @@ function editShare(id) {
            <span class="hint" id="prefetch-hint">Windows clients that opt in can read ahead during sequential access.</span></span>
            <input type="checkbox" role="switch" name="prefetch" aria-labelledby="prefetch-label" aria-describedby="prefetch-hint" ${share.prefetch ? 'checked' : ''}></label>
        </fieldset>
-     </details>`;
+     </details><div id="device-listener"></div>`;
   openEditor(`${existing ? 'Edit' : 'Add'} share`, fields, async form => {
     const values = new FormData(form);
     const name = values.get('name').trim();
     if (!name) throw new Error('Enter a name with at least one non-space character.');
     const common = { id: share.id, name, enabled: values.has('enabled'), compression: values.has('compression') };
     const kind = values.get('kind') ?? share.kind;
-    if (kind === 'printer') {
+    if (kind === 'device' || kind === 'drop') {
+      const selection = {name, enabled: common.enabled};
+      if (kind === 'device') {
+        const offer = offers[values.get('source')];
+        if (!offer) throw new Error('Choose a device share.');
+        Object.assign(selection, {deviceId: offer.deviceId, enrollmentId: offer.enrollmentId, sourceId: offer.sourceId});
+        if (offer.kind === 'Network') selection.listenerPort = serverListenerPort(values);
+      }
+      await api(`/peer-shares/${share.id}`, 'PUT', selection);
+    } else if (kind === 'printer') {
       if (!values.get('queueName')) throw new Error('Select an installed printer queue.');
       await api(`/printers/${share.id}`, 'PUT', {...common, queueName: values.get('queueName')});
     } else if (kind === 'network') {
@@ -1035,13 +1119,24 @@ function editShare(id) {
   }
   compression.addEventListener('change', updateOptions);
   prefetch.addEventListener('change', updateOptions);
+  const publisherHint = $('#publisher-detail').textContent;
+  function selectSource(kind) {
+    const offer = kind === 'device' ? offers[$('#device-source').value] : null;
+    showServerListener(offer?.kind === 'Network' ? offer : null);
+    const input = $('#editor-form').elements.namedItem('name');
+    if (!input.value || input.value === input.dataset.suggested) input.value = input.dataset.suggested = offer?.name ?? '';
+    $('#publisher-detail').textContent = offer ? publisherHint + ' Fingerprint  ' + offer.fingerprint : publisherHint;
+  }
   function showKind(kind) {
+    $('#share-options').hidden = kind === 'drop' || kind === 'device';
+    selectSource(kind);
     for (const fields of $('#editor-fields').querySelectorAll('[data-share-kind]'))
       fields.hidden = fields.disabled = fields.dataset.shareKind !== kind;
     updateOptions();
     if (kind === 'printer') void loadQueues();
   }
   showKind(share.kind);
+  $('#device-source').addEventListener('change', () => selectSource('device'));
   $('#share-kind')?.addEventListener('change', event => showKind(event.target.value));
 }
 

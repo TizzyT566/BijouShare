@@ -60,7 +60,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
     // One instance per logical lease, shared across its authenticated sockets.
     private sealed class UnclaimedOpens
     {
-        private readonly HashSet<long> abandoned = [];
+        private readonly HashSet<(long Id, string? FileRoot)> abandoned = [];
         private readonly SemaphoreSlim drain = new(1, 1);
         private int reserved;
 
@@ -75,11 +75,11 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
             }
         }
 
-        internal void Finish(long outcomeId, bool abandon)
+        internal void Finish(long outcomeId, string? fileRoot, bool abandon)
         {
             lock (abandoned)
             {
-                if (abandon) abandoned.Add(outcomeId);
+                if (abandon) abandoned.Add((outcomeId, fileRoot));
                 else reserved--;
             }
         }
@@ -90,13 +90,13 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
             await drain.WaitAsync(token);
             try
             {
-                long[] pending;
+                (long Id, string? FileRoot)[] pending;
                 lock (abandoned) pending = [.. abandoned];
-                foreach (var id in pending)
+                foreach (var item in pending)
                 {
                     // Idempotent by original Open ID. A lost acknowledgement stays queued.
-                    await session.CallAsync(new() { Operation = "AbandonOpen", OutcomeId = id }, token);
-                    lock (abandoned) { abandoned.Remove(id); reserved--; }
+                    await session.CallAsync(new() { Operation = "AbandonOpen", OutcomeId = item.Id, FileRoot = item.FileRoot }, token);
+                    lock (abandoned) { abandoned.Remove(item); reserved--; }
                 }
             }
             finally { drain.Release(); }
@@ -147,6 +147,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
             active = await GetConnectionAsync(expectedGeneration, routeIdentity, timeout.Token);
 #if !BIJOU_MOBILE
             var cache = request is { Operation: "Read", Count: > 0, SkipDiskCache: false, IfReadHash: null }
+                // Published files lack server-side block validation and may reuse a host-relative path.
+                && (request.FileRoot == null || request.FileRoot == active.ServerId)
                 && (request.ArchiveReadAhead || request.ReadDestination.Length == request.Count)
                 && active.Session.SupportsReadOptions && (!request.ExtendedRead || active.Session.SupportsExtendedReadHash)
                 ? settings.Cache : null;
@@ -276,7 +278,7 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
         {
             // Only the callback which will never hand its result to Dokan can release the Open.
             active?.Leave();
-            openReservation?.Finish(request.OutcomeId, abandon);
+            openReservation?.Finish(request.OutcomeId, request.FileRoot, abandon);
             lock (activityGate) callers--;
         }
     }
@@ -285,7 +287,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
     {
         try
         {
-            return await active.Session.CallAsync(new() { Operation = "GetOutcome", OutcomeId = original.OutcomeId }, token);
+            return await active.Session.CallAsync(new() { Operation = "GetOutcome", OutcomeId = original.OutcomeId,
+                FileRoot = original.FileRoot }, token);
         }
         catch (RemoteException ex) when (ex.Code == "OutcomeNotExecuted")
         {

@@ -3,13 +3,14 @@ using BijouShare.Shared;
 
 namespace BijouShare.Client;
 
-// A URI grant must identify a fixed drive/server pair even after display names change.
-internal readonly record struct Document(Guid Drive, Guid? Site = null, string Path = "")
+// A server grant retains its existing ID. A publisher grant also binds the
+// full identity to that connection, outside the share/file path namespace.
+internal readonly record struct Document(Guid Drive, Guid? Site = null, string Path = "", string? Publisher = null)
 {
     internal bool Root => Path.Length == 0;
     internal bool Share => !Root && Path.IndexOf('/', 1) < 0;
     internal Document? Parent => Site == null ? null :
-        Root ? new(Drive) : new(Drive, Site, Path[..Path.LastIndexOf('/')]);
+        Root ? new(Drive) : this with { Path = Path[..Path.LastIndexOf('/')] };
     internal Document Child(string name)
     {
         if (Site == null || string.IsNullOrWhiteSpace(name) || name is "." or ".." ||
@@ -17,22 +18,26 @@ internal readonly record struct Document(Guid Drive, Guid? Site = null, string P
             name.AsSpan().IndexOfAny("/\\:\"<>|?*") >= 0 || name.Any(char.IsControl) ||
             name.Length > 255 || Path.Length + name.Length >= 2048)
             throw new ArgumentException("Use a single valid file name.");
-        return new(Drive, Site, Path + "/" + name);
+        return this with { Path = Path + "/" + name };
     }
-    public override string ToString() => Site == null ? Drive.ToString("N") : $"{Drive:N}/{Site:N}{Path}";
+    public override string ToString() => Site == null ? Drive.ToString("N") :
+        Publisher == null ? $"{Drive:N}/{Site:N}{Path}" : $"{Drive:N}/{Site:N}~{Publisher}{Path}";
     internal static Document Parse(string? value)
     {
-        if (value is not { Length: > 0 and <= 2113 }) throw new FileNotFoundException();
+        if (value is not { Length: > 0 and <= 2178 }) throw new FileNotFoundException();
         var fields = value.Split('/');
         if (!Guid.TryParseExact(fields[0], "N", out var drive)) throw new FileNotFoundException();
         if (fields.Length == 1) return new(drive);
-        if (!Guid.TryParseExact(fields[1], "N", out var site)) throw new FileNotFoundException();
-        var current = new Document(drive, site);
+        var route = fields[1].Split('~', 2);
+        if (!Guid.TryParseExact(route[0], "N", out var site)) throw new FileNotFoundException();
+        var publisher = route.Length == 1 ? null : ServerIdentityNaming.ValidateId(route[1]);
+        var current = new Document(drive, site, Publisher: publisher);
         for (int i = 2; i < fields.Length; i++) current = current.Child(fields[i]);
         return current;
     }
     internal bool Contains(Document other) => Drive == other.Drive && this != other &&
-        (Site == null || Site == other.Site && other.Path.StartsWith(Path + "/", StringComparison.Ordinal));
+        (Site == null || Site == other.Site && Publisher == other.Publisher &&
+            other.Path.StartsWith(Path + "/", StringComparison.Ordinal));
 }
 
 internal sealed record Item(Document Doc, string Name, bool Directory, long Size, long Modified, Permission Rights)
@@ -45,34 +50,49 @@ internal sealed record Item(Document Doc, string Name, bool Directory, long Size
 
 internal sealed class RemoteFiles(DirectoryClient owner)
 {
-    private RemoteConnection Connection(Document doc)
+    private const Permission PublishedRights = Permission.ReadAttributes | Permission.ReadPermissions |
+        Permission.ReadData | Permission.ListDirectory;
+
+    private (RemoteConnection Rpc, string Scope) Connection(Document doc)
     {
-        if (doc.Site is not { } id || owner.Find(id).Drive != doc.Drive) throw new FileNotFoundException();
-        return owner.For(id).Rpc;
+        if (doc.Site is not { } id) throw new FileNotFoundException();
+        var site = owner.Find(id);
+        if (site.Drive != doc.Drive || doc.Publisher == site.Pin) throw new FileNotFoundException();
+        return (owner.For(id).Rpc, doc.Publisher ?? site.Pin);
     }
     private static Item Row(Document doc, RemoteEntry entry) => new(doc, entry.Name, entry.IsDirectory, entry.Length,
-        new DateTimeOffset(entry.LastWriteTime.ToUniversalTime()).ToUnixTimeMilliseconds(), entry.Permissions);
+        new DateTimeOffset(entry.LastWriteTime.ToUniversalTime()).ToUnixTimeMilliseconds(),
+        doc.Publisher == null ? entry.Permissions : entry.Permissions & PublishedRights);
 
     public async Task<Item> Stat(Document doc, CancellationToken token = default)
     {
         var drive = owner.Current.Drives.FirstOrDefault(x => x.Id == doc.Drive) ?? throw new FileNotFoundException();
         if (doc.Site == null) return new(doc, drive.Name, true, 0, 0, Permission.ListDirectory);
-        var conn = Connection(doc);
-        if (doc.Root) return new(doc, owner.Find(doc.Site.Value).Folder, true, 0, 0, Permission.ListDirectory);
-        var result = await conn.CallAsync(new() { Operation = "Stat", Path = doc.Path }, token: token);
+        var (conn, scope) = Connection(doc);
+        if (doc.Root)
+        {
+            if (doc.Publisher != null && !owner.Catalogs.ContainsKey(doc.Site.Value))
+                await owner.RefreshAsync(doc.Site.Value, token);
+            var location = owner.Locations(doc.Drive, includePending: true).FirstOrDefault(l => l.Document == doc)
+                ?? throw new FileNotFoundException("This device is no longer sharing files.");
+            return new(doc, location.Name, true, 0, 0, Permission.ListDirectory);
+        }
+        var result = await conn.CallAsync(new() { Operation = "Stat", FileRoot = scope, Path = doc.Path }, token: token);
         return Row(doc, result.Response.Entry ?? throw new InvalidDataException());
     }
+
+    internal List<Item> Locations(Guid drive) => owner.Locations(drive).Select(location =>
+        new Item(location.Document, location.Name, true, 0, 0, Permission.ListDirectory)).ToList();
 
     public async Task<List<Item>> List(Document doc, CancellationToken stopAfterPage = default)
     {
         var rows = new List<Item>();
         if (doc.Site == null)
         {
-            foreach (var site in owner.Current.Servers.Where(s => s.Drive == doc.Drive && s.Name != null))
-                rows.Add(new(new(doc.Drive, site.Id), site.Folder, true, 0, 0, Permission.ListDirectory));
-            return rows;
+            await owner.DiscoverLocations(doc.Drive, stopAfterPage);
+            return Locations(doc.Drive);
         }
-        var conn = Connection(doc);
+        var (conn, scope) = Connection(doc);
         long? generation = null;
         long offset = 0;
         while (true)
@@ -80,7 +100,7 @@ internal sealed class RemoteFiles(DirectoryClient owner)
             // Abandon stale views between requests. Canceling a live RPC would
             // tear down the transport shared with media players and other apps.
             stopAfterPage.ThrowIfCancellationRequested();
-            var reply = await conn.CallAsync(new() { Operation = "List", Path = doc.Root ? "/" : doc.Path,
+            var reply = await conn.CallAsync(new() { Operation = "List", FileRoot = scope, Path = doc.Root ? "/" : doc.Path,
                 Offset = offset, SearchPattern = "*" }, generation);
             stopAfterPage.ThrowIfCancellationRequested();
             generation = reply.Generation;
@@ -99,20 +119,21 @@ internal sealed class RemoteFiles(DirectoryClient owner)
     {
         // A share can itself be a file. Its contents can be edited when allowed,
         // but the share entry can never be created, deleted or moved by a phone.
-        if (doc.Root || doc.Share && (directory || delete || mode is not (FileMode.Open or FileMode.Truncate)))
+        if (doc.Root || doc.Share && (directory || delete || mode is not (FileMode.Open or FileMode.Truncate)) ||
+            doc.Publisher != null && (write || delete || append || mode != FileMode.Open))
             throw new UnauthorizedAccessException();
-        var rpc = Connection(doc);
+        var (rpc, scope) = Connection(doc);
         // Open an existing file with append-only access. The server selects
         // EOF under the write lock, even if the Android proxy supplies offset 0.
         uint access = (read ? AccessMask.ReadData : 0u) | (delete ? AccessMask.Delete : 0u) |
             (write ? append ? AccessMask.AppendData : AccessMask.WriteData : 0u);
         var reply = await rpc.CallAsync(new()
         {
-            Operation = "Open", Path = doc.Path, Mode = mode, Directory = directory,
+            Operation = "Open", FileRoot = scope, Path = doc.Path, Mode = mode, Directory = directory,
             Access = access, Share = share
         }, token: token);
         if (reply.Response.Handle == Guid.Empty) throw new InvalidDataException("Invalid file handle.");
-        var file = new RemoteFile(rpc, reply.Response.Handle, reply.Generation, owner.Meter,
+        var file = new RemoteFile(rpc, scope, reply.Response.Handle, reply.Generation, owner.Meter,
             reply.Response.Compression, reply.Response.Entry?.Length ?? 0);
         if (reply.Response.Entry?.IsDirectory != directory)
         {
@@ -146,18 +167,20 @@ internal sealed class RemoteFiles(DirectoryClient owner)
 
     public async Task Move(Document from, Document to, CancellationToken token = default)
     {
-        if (from.Site != to.Site || from.Drive != to.Drive || from.Root || to.Root || from.Share || to.Share)
+        if (from.Site != to.Site || from.Drive != to.Drive || from.Publisher != null || to.Publisher != null ||
+            from.Root || to.Root || from.Share || to.Share)
             throw new UnauthorizedAccessException();
-        await Connection(from).CallAsync(new() { Operation = "Move", Path = from.Path, Destination = to.Path }, token: token);
+        var (rpc, scope) = Connection(from);
+        await rpc.CallAsync(new() { Operation = "Move", FileRoot = scope, Path = from.Path, Destination = to.Path }, token: token);
     }
 }
 
-internal sealed class RemoteFile(RemoteConnection connection, Guid handle, long generation, TransferMeter meter,
+internal sealed class RemoteFile(RemoteConnection connection, string scope, Guid handle, long generation, TransferMeter meter,
     bool compression, long openedLength) : IAsyncDisposable
 {
     private int closed;
     public async Task<RpcResponse> Command(RpcRequest request, CancellationToken token = default) =>
-        (await connection.CallAsync(request with { Handle = handle }, generation, token)).Response;
+        (await connection.CallAsync(request with { FileRoot = scope, Handle = handle }, generation, token)).Response;
 
     public async Task<long> Size(CancellationToken token = default) =>
         (await Command(new() { Operation = "Stat" }, token)).Entry?.Length ?? throw new InvalidDataException();

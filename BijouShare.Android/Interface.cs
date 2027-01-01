@@ -135,7 +135,10 @@ public sealed partial class MainActivity
             b.CompoundDrawablePadding = Dp(6);
         }
         b.Click += (_, _) => Guard(clicked);
-        parent.AddView(b, new LinearLayout.LayoutParams(flex ? 0 : Fit, Fit, flex ? 1 : 0));
+        // Weight distributes width only in a horizontal row. In a column a
+        // flexible button should fill the width and keep its natural height.
+        var weighted = flex && parent.Orientation == Orientation.Horizontal;
+        parent.AddView(b, new LinearLayout.LayoutParams(weighted ? 0 : flex ? Fill : Fit, Fit, weighted ? 1 : 0));
         return b;
     }
 
@@ -180,7 +183,7 @@ public sealed partial class MainActivity
         navigation.SetBackgroundColor(Color.Rgb(23, 23, 26));
         navigation.SetPadding(Dp(4), Dp(6), Dp(4), Dp(6));
         int[] icons = [Icons.overview, Icons.drives, Icons.services, Icons.vpn, Icons.device];
-        foreach (var item in Enum.GetValues<Tab>())
+        foreach (var item in Enum.GetValues<Tab>().Where(t => t != Tab.Sharing))
         {
             var target = Expand(navigation);
             target.SetGravity(GravityFlags.Center);

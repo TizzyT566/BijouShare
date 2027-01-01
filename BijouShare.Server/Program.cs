@@ -127,7 +127,11 @@ try
     builder.Services.AddSingleton<FileService>();
     builder.Services.AddSingleton<FileServer>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<FileServer>());
+    builder.Services.AddSingleton<PublishedServiceListeners>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<PublishedServiceListeners>());
     builder.Services.AddSingleton<ServerPortSettings>();
+    builder.Services.AddSingleton<ApplicationSupervisor>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<ApplicationSupervisor>());
     var console = ServerConsoleAccess.Create(isService || ServerTray.IsInstalledExecutable());
     builder.Services.AddSingleton(console);
     builder.Services.AddHostedService<ServerTrayEndpoint>();

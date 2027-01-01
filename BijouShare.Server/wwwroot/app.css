@@ -277,10 +277,14 @@ input[type="checkbox"] { accent-color: #e8e8ea; width: 15px; height: 15px; margi
 .share-advanced summary::-webkit-details-marker { display: none; }
 .share-advanced summary .bi { width: 12px; height: 12px; }
 .share-advanced[open] summary .bi { transform: rotate(90deg); }
-.share-advanced[open] #active-options { display: none; }
-#active-options { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); }
+.share-advanced[open] .active-options { display: none; }
+.share-advanced .active-options { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); }
 .share-advanced .perf-option { margin-top: 16px; font-size: 13px; }
 .share-advanced .share-fields { margin-top: 14px; border-top: 1px solid var(--border); }
+.listener-status { display: block; font-family: var(--ui-font); }
+.listener-status code { user-select: all; }
+.listener-endpoint { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.listener-endpoint input[type="number"] { margin-top: 0; width: 100px; }
 #ram-limit { font-variant-numeric: tabular-nums; }
 .check-grid, .invite-limits, .setup-passwords { display: grid; grid-template-columns: 1fr 1fr; gap: 0 15px; }
 .check-grid .check { margin-top: 10px; }

@@ -39,7 +39,7 @@ function showActivity() {
     }
     const bodies = Array.from(groups.values(), items => {
       const first = items[0];
-      const label = first.fingerprint ? 'Device · ' + first.fingerprint.slice(0, 16) : first.actorType || 'Legacy';
+      const label = first.fingerprint ? 'Device · ' + shortFingerprint(first.fingerprint) : first.actorType || 'Legacy';
       const header = group.checked ? `<tr class="activity-group"><th scope="rowgroup" colspan="6">${escapeHtml(label)} <span>${items.length} ${items.length === 1 ? 'event' : 'events'}</span></th></tr>` : '';
       return `<tbody>${header}${items.map(entry => `<tr>
         <td><time datetime="${escapeHtml(entry.time)}">${dateFormat.format(Date.parse(entry.time))}<small>${timeFormat.format(Date.parse(entry.time))}</small></time></td>

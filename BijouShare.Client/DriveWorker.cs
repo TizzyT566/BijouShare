@@ -221,7 +221,8 @@ public sealed class DriveWorker(ClientSettings settings, DriveConnections connec
     private async Task MonitorMountAsync(MultiServerConnection connection, DokanInstance instance, string mountPoint,
         string notificationRoot, ConnectionChangeMonitor changes, MountedDriveLabel label, MountAliasPipe alias, CancellationToken token)
     {
-        var previous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Case-only device and server renames also need an Explorer refresh.
+        var previous = new HashSet<string>(StringComparer.Ordinal);
         var absentSamples = 0;
         var nextRootCheck = Environment.TickCount64 + 15_000;
         var lastTick = Environment.TickCount64;
@@ -258,7 +259,7 @@ public sealed class DriveWorker(ClientSettings settings, DriveConnections connec
             }
             if (absentSamples == 0)
                 label.Synchronize(settings, logger);
-            var current = connection.MountedServerFolders.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var current = connection.MountedServerFolders.ToHashSet(previous.Comparer);
             foreach (var removed in previous.Except(current, previous.Comparer).ToArray())
                 if (instance.NotifyDelete(Path.Combine(notificationRoot, removed), true))
                     previous.Remove(removed);

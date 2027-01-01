@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.ComponentModel;
 using System.Security.Cryptography;
-using System.Threading.Channels;
 using BijouShare.Shared;
 
 namespace BijouShare.Client;
@@ -31,44 +30,9 @@ internal sealed class NetworkServiceListener
     internal int PeerCount { get { lock (gate) return peers.Count; } }
     internal Task Completion { get; private set; } = Task.CompletedTask;
 
-    internal sealed class DatagramQueue : IDisposable
-    {
-        // Buffer ordinary media bursts during authentication or rekeying. Both
-        // caps matter: a datagram may be empty or nearly 64 KiB.
-        internal const int MaxPackets = 512, MaxBytes = 1 << 20;
-        private readonly Channel<RelayRecord> channel = Channel.CreateBounded<RelayRecord>(new BoundedChannelOptions(MaxPackets)
-        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
-        private int bytes;
-
-        // Exactly one writer. Never stall every local sender behind a slow peer.
-        internal bool TryWrite(ReadOnlySpan<byte> data)
-        {
-            if (data.Length > MaxBytes - Volatile.Read(ref bytes) || channel.Reader.Count >= MaxPackets) return false;
-            var frame = RelayRecord.CopyDatagram(data);
-            Interlocked.Add(ref bytes, data.Length);
-            if (channel.Writer.TryWrite(frame)) return true;
-            frame.Dispose();
-            Interlocked.Add(ref bytes, -data.Length);
-            return false;
-        }
-
-        internal async ValueTask<RelayRecord> ReadAsync(CancellationToken cancellation)
-        {
-            var packet = await channel.Reader.ReadAsync(cancellation);
-            Interlocked.Add(ref bytes, -packet.Data.Length);
-            return packet;
-        }
-
-        public void Dispose()
-        {
-            channel.Writer.TryComplete();
-            while (channel.Reader.TryRead(out var packet)) packet.Dispose();
-        }
-    }
-
     private sealed class UdpPeer
     {
-        internal readonly DatagramQueue Queue = new();
+        internal readonly RelayDatagramQueue Queue = new();
         internal readonly CancellationTokenSource Idle = new(TimeSpan.FromMinutes(2));
         internal void Touch() => Idle.CancelAfter(TimeSpan.FromMinutes(2));
     }
@@ -114,7 +78,7 @@ internal sealed class NetworkServiceListener
             try
             {
                 socket.ExclusiveAddressUse = true;
-                if (protocol == ProtocolType.Udp) socket.ReceiveBufferSize = DatagramQueue.MaxBytes;
+                if (protocol == ProtocolType.Udp) socket.ReceiveBufferSize = RelayDatagramQueue.MaxBytes;
                 socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
                 if (protocol == ProtocolType.Tcp) socket.Listen(32);
                 return socket;

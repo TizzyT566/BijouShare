@@ -8,11 +8,13 @@
   <link rel="icon" href="/bijou-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/console.css">
   <link rel="stylesheet" href="/client.css">
+  <link rel="stylesheet" href="/sharing.css">
   <link rel="stylesheet" href="/transfer-monitor.css">
   <script src="/transfer-monitor.js" defer></script>
   <script src="/network-services.js" defer></script>
   <script src="/vpns.js" defer></script>
   <script src="/printers.js" defer></script>
+  <script src="/sharing.js" defer></script>
   <script src="/client.js" defer></script>
 </head>
 <body>
@@ -57,6 +59,9 @@
         <button type="button" role="tab" id="tab-network-services" aria-controls="network-services" aria-selected="false" tabindex="-1"><span class="bi bi-network" aria-hidden="true"></span>Network services</button>
         <button type="button" role="tab" id="tab-vpns" aria-controls="vpns" aria-selected="false" tabindex="-1"><span class="bi bi-shield" aria-hidden="true"></span>VPNs</button>
         <button type="button" role="tab" id="tab-printers" aria-controls="printers" aria-selected="false" tabindex="-1"><span class="bi bi-printer" aria-hidden="true"></span>Printers</button>
+        <div class="rail-divider" role="presentation"></div>
+        <button type="button" role="tab" id="tab-publishing" aria-controls="publishing" aria-selected="false" tabindex="-1"><span class="bi bi-folder" aria-hidden="true"></span>Shared by me</button>
+        <button type="button" role="tab" id="tab-data-drop" aria-controls="data-drop" aria-selected="false" tabindex="-1"><span class="bi bi-drop" aria-hidden="true"></span>Data Drop</button>
         <button type="button" role="tab" id="tab-transfers" aria-controls="transfers" aria-selected="false" tabindex="-1"><span class="bi bi-activity" aria-hidden="true"></span>Transfers</button>
         <button type="button" role="tab" id="tab-settings" aria-controls="settings" aria-selected="false" tabindex="-1"><span class="bi bi-settings" aria-hidden="true"></span>Device settings</button>
       </div>
@@ -74,6 +79,7 @@
       <div class="workspace">
         <p id="refresh-error" class="error" role="alert"></p>
         <p id="service-notice" class="notice" role="status" hidden></p>
+        <div class="panel" id="drop-review" hidden><strong role="status"></strong><button id="drop-review-button" type="button">Review files</button></div>
         <div id="update-review" class="panel" hidden>
           <strong id="update-ready" role="status"></strong>
           <button id="review-update" type="button">Review changes<span class="bi bi-chevron" aria-hidden="true"></span></button>
@@ -161,6 +167,92 @@
           <p id="printer-empty" class="muted">Checking for shared printers…</p>
           <div id="printer-list"></div>
         </section>
+        <section id="publishing" role="tabpanel" aria-labelledby="tab-publishing" hidden>
+          <div class="page-heading"><h1>Shared by me</h1>
+            <p class="muted">Publish items from this PC. The server administrator chooses which groups can use them while this client is online.</p>
+          </div>
+          <p id="publish-status" class="notice" role="status" hidden></p>
+          <div class="panel peer-panel">
+            <h2>Publish an item</h2>
+            <form id="publish-form" autocomplete="off">
+              <div class="peer-fields">
+                <label>Server<select id="publish-server" required></select></label>
+                <label>Share type<select id="publish-kind">
+                  <option value="File">File, folder or drive</option><option value="Network">Network service</option><option value="Printer">Printer</option>
+                </select></label>
+                <label>Share name<input id="publish-name" required maxlength="80" placeholder="Name on the server"></label>
+              </div>
+              <div id="publish-file">
+                <label>Local path<input id="publish-path" placeholder="C:\Projects, D:\ or C:\Photos\Image.jpg" maxlength="2048" required></label>
+                <p class="hint">Read-only. Sharing a folder or drive includes its contents. Linked paths and your BijouShare profile are excluded.</p>
+              </div>
+              <div id="publish-network" hidden>
+                <div class="peer-fields">
+                  <label>Hostname or IP<input id="publish-host" placeholder="192.168.1.20" maxlength="253" disabled required></label>
+                  <label>Destination port<input id="publish-port" type="number" min="1" max="65535" disabled required></label>
+                  <label>Protocol<select id="publish-protocol"><option>TCP</option><option>UDP</option><option>Both</option></select></label>
+                </div>
+                <p class="hint">Approved devices can connect through this PC. The server administrator can also allow apps on the server to use this service.</p>
+              </div>
+              <div id="publish-printer" hidden>
+                <label>Local printer<select id="publish-queue" required disabled></select></label>
+                <p class="hint">Only supported hardware printers are listed. Approved print jobs go directly to the selected queue.</p>
+              </div>
+              <div class="peer-actions"><button type="submit" class="primary"><span class="bi bi-plus" aria-hidden="true"></span>Publish</button></div>
+              <p class="error" role="alert"></p>
+            </form>
+          </div>
+          <div class="panel peer-panel"><h2>Published items</h2><div id="publish-list"></div><p class="error" role="alert"></p></div>
+        </section>
+
+        <section id="data-drop" role="tabpanel" aria-labelledby="tab-data-drop" hidden>
+          <div class="page-heading"><h1>Data Drop</h1>
+            <p class="muted">Send files to devices in a shared Data Drop. You can also use File Explorer’s Send to menu.</p>
+          </div>
+          <p id="drop-status" class="notice" role="status" hidden></p>
+          <div class="panel peer-panel" id="drop-incoming" hidden>
+            <h2>Incoming files</h2><div id="drop-offers"></div><p class="error" role="alert"></p>
+          </div>
+          <div class="panel peer-panel">
+            <h2>Send files</h2>
+            <form id="drop-upload">
+              <label>Recipient<select id="drop-target" required></select></label>
+              <code id="drop-fingerprint" class="peer-id"></code>
+              <label>Files<input id="drop-files" type="file" required multiple aria-describedby="drop-selection"></label>
+              <div class="drop-selection" hidden>
+                <span id="drop-selection" class="muted"></span>
+                <button type="button" id="drop-clear" class="quiet">Clear selection</button>
+              </div>
+              <progress id="drop-progress" aria-label="Files processed" hidden></progress>
+              <div class="peer-actions">
+                <button type="submit" class="primary" disabled>Send files<span class="bi bi-arrow" aria-hidden="true"></span></button>
+                <button type="button" id="drop-cancel" hidden>Cancel</button>
+                <span id="drop-sending" class="muted" role="status"></span>
+              </div>
+              <p class="error" role="alert"></p>
+            </form>
+          </div>
+          <div class="panel peer-panel">
+            <h2>Receiving</h2>
+            <form id="drop-settings">
+              <label class="perf-option"><span>Receive files<span class="hint">Makes this device visible to members of your Data Drops.</span></span>
+                <input id="drop-enable" type="checkbox" role="switch"></label>
+              <label>Destination folder<input id="drop-folder" maxlength="2048" autocomplete="off" placeholder="Downloads"></label>
+              <label>When a file arrives<select id="drop-policy">
+                <option value="ask">Ask before accepting, except for trusted devices</option>
+                <option value="all">Automatically accept from every device</option>
+              </select></label>
+              <p class="notice" hidden id="drop-all-warning">While receiving is enabled, all current and future members can send files without asking. This includes pending requests.</p>
+              <div class="peer-actions"><button type="submit" class="primary" disabled>Save settings</button></div><p class="error" role="alert"></p>
+            </form>
+          </div>
+          <div class="panel peer-panel">
+            <h2>Trusted devices</h2><p id="drop-trust-hint" class="muted">Trust a fingerprint to accept files automatically from that device on its server.</p>
+            <div id="drop-trust"></div><p class="error" role="alert"></p>
+          </div>
+          <div class="panel peer-panel" id="drop-history" hidden><h2>Recent transfers</h2><div id="drop-recent"></div></div>
+        </section>
+
         <section id="transfers" role="tabpanel" aria-labelledby="tab-transfers" hidden>
           <div class="page-heading"><h1>Transfers</h1><p class="muted">File data read and written across all drives in your Windows profile.</p></div>
           <p id="transfers-status" class="notice" role="status" hidden></p>

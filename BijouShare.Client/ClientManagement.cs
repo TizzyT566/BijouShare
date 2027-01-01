@@ -54,6 +54,7 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
             pendingLinks = PendingLinks.Snapshot(),
             pendingUpdate = UpdatePolicy.Installed && UpdatePolicy.Enabled ? UpdatePolicy.Pending?.ToString() : null,
             mountPoint = primary,
+            folderIdLength = ServerIdentityNaming.FolderIdLength,
             canOfferElevatedAccess = MountAliasPipe.CanOfferElevatedAccess,
             drives = drives.Select(mountPoint =>
             {

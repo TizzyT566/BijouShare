@@ -28,7 +28,7 @@ internal sealed class WindowsTrayIcon : IDisposable
     private IconData icon;
     private int disposed;
     private int opening;
-    private readonly ConcurrentQueue<string> notices = new();
+    private readonly ConcurrentQueue<(string Text, bool Warning)> notices = new();
     private bool registered;
     private long lastActivation = -60_000;
 
@@ -129,24 +129,27 @@ internal sealed class WindowsTrayIcon : IDisposable
     }
 
     // Called by the profile worker. Queue first so early enrollment responses survive Explorer startup.
-    internal void ShowWarning(string text)
+    internal void ShowWarning(string text) => QueueNotice(text, warning: true);
+    internal void ShowNotice(string text) => QueueNotice(text, warning: false);
+
+    private void QueueNotice(string text, bool warning)
     {
         if (Volatile.Read(ref disposed) != 0 || Completion.IsCompleted)
             return;
-        notices.Enqueue(text.Length <= 255 ? text : text[..254] + "…");
+        notices.Enqueue((text.Length <= 255 ? text : text[..254] + "…", warning));
         if (ready.Task.IsCompletedSuccessfully && ready.Task.Result != 0)
             PostMessageW(ready.Task.Result, ShowNotices, 0, 0);
     }
 
     private void DeliverNotices()
     {
-        while (registered && Volatile.Read(ref disposed) == 0 && notices.TryPeek(out var text))
+        while (registered && Volatile.Read(ref disposed) == 0 && notices.TryPeek(out var item))
         {
             var notice = icon;
             notice.Flags = 0x10; // NIF_INFO
             notice.InfoTitle = title;
-            notice.Info = text;
-            notice.InfoFlags = 0x82; // NIIF_WARNING | NIIF_RESPECT_QUIET_TIME
+            notice.Info = item.Text;
+            notice.InfoFlags = 0x80u | (item.Warning ? 0x02u : 0u); // Respect quiet time, NIIF_WARNING only for warnings.
             if (Shell_NotifyIconW(Modify, in notice))
                 notices.TryDequeue(out _);
             else

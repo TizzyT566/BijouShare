@@ -101,18 +101,18 @@ internal static class NetworkListenerSelfTests
             !NetworkServiceListener.IsTransient(new InvalidDataException()),
             "Relay recovery retries generation races and busy servers but stops on expired tickets, denials and malformed records");
 
-        using var queue = new NetworkServiceListener.DatagramQueue();
+        using var queue = new RelayDatagramQueue();
         bool ordered = true;
-        for (var i = 0; i < NetworkServiceListener.DatagramQueue.MaxPackets; i++)
+        for (var i = 0; i < RelayDatagramQueue.MaxPackets; i++)
             ordered &= queue.TryWrite(BitConverter.GetBytes(i));
         check(ordered && !queue.TryWrite([]), "The per-peer UDP burst queue is packet bounded even for empty datagrams");
-        for (var i = 0; i < NetworkServiceListener.DatagramQueue.MaxPackets; i++)
+        for (var i = 0; i < RelayDatagramQueue.MaxPackets; i++)
         {
             using var packet = queue.ReadAsync(default).GetAwaiter().GetResult();
             ordered &= BitConverter.ToInt32(packet.Data.Span) == i;
         }
         var payload = new byte[32 * 1024];
-        for (var i = 0; i < NetworkServiceListener.DatagramQueue.MaxBytes / payload.Length; i++)
+        for (var i = 0; i < RelayDatagramQueue.MaxBytes / payload.Length; i++)
             ordered &= queue.TryWrite(payload);
         var full = !queue.TryWrite([0]);
         using var next = queue.ReadAsync(default).GetAwaiter().GetResult();

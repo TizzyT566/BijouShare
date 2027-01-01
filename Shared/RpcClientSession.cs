@@ -44,6 +44,13 @@ public sealed class RpcClientSession : IDisposable
 
     public async Task<RpcResponse> CallAsync(RpcRequest request, CancellationToken token)
     {
+        if (request.FileRoot != null && !transport.SupportsFileRoots)
+        {
+            // A saved document URI or a retry can outlive a server upgrade or
+            // rollback. Never let a device path become a legacy server path.
+            if (request.FileRoot != transport.RemoteServerId) throw new RemoteException("ServerUpgradeRequired");
+            request = request with { FileRoot = null };
+        }
         var compress = request.FileCompression && transport.SupportsCompression;
         if (!transport.SupportsReadOptions && (request.ArchiveReadAhead || request.IfReadHash != null || request.BypassReadCache))
             request = request with { ArchiveReadAhead = false, PrefetchBytes = 0, IfReadHash = null, BypassReadCache = false };

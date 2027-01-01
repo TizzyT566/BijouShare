@@ -16,23 +16,46 @@ The Android client speaks the same [v7 protocol](client-protocol.md) as the Wind
 2. Under **Overview**, tap **Add drive** and choose a name. The name appears in the Android system file picker.
 3. On the server, create an invitation for a group with the desired permissions. Use a server address reachable from the phone. A loopback address on the phone points to the phone itself.
 4. Open the `wad://host:port/fingerprint#invite` link or paste it into **Overview → Connect**. Treat the invite as a secret. Confirm the drive, destination and fingerprint before connecting. Links without an invite follow the server's enrollment policy. Tap **Refresh** after an administrator approves the device.
-5. Tap the server row to browse its shares, or select the drive in an app's Android **Open** or **Save as** dialog. Use the info icon to check the pinned fingerprint or disconnect. Disconnecting removes this server's saved listeners and VPN choices.
+5. Tap a server or device in **Drives** to browse its shares, or select the drive in an app's Android **Open** or **Save as** dialog. Use the server info icon to check the pinned fingerprint or disconnect. Disconnecting removes this connection's saved listeners, shared items and VPN choices.
 
 ## Overview
 
 The app opens on **Overview**. Tap a count to manage servers, local services or VPNs. The server count reflects the last connection check. **Refresh** checks again. You can use connected servers while others are still responding. When two servers share a name, the app adds a short fingerprint prefix to help distinguish them. Use the info icon in **Drives** to copy the full fingerprint.
 
-**Browse files** opens your server directly or lets you choose one. **Copy device ID** copies the full fingerprint shown on **Device**. The app version appears beside BijouShare and the Android build number is on **Device**.
+**Browse files** opens your only location or lets you choose a server or sharing device. **Copy device ID** copies the full fingerprint shown on **Device**. The app version appears beside BijouShare and the Android build number is on **Device**.
 
 The **File transfers** panel shows read, write and combined speeds over the last 60 seconds. Tap the panel for exact cumulative byte counts. Printer, VPN and relay traffic are excluded from these counters.
 
 ## Files
 
+Each drive lists servers and sharing devices side by side. Folder names use the server or device name followed by an underscore and the first eight characters of its fingerprint. A device's read-only files appear under its own folder, alongside the server's folder. If two servers offer the same device on a drive, **(via ServerName_id)** distinguishes them. Each server controls access independently. Use the info icon to see the full fingerprints.
+
+Separate device folders require a server running 3.1.2 or later. Android 3.1.3 shortens the visible suffix while keeping existing document IDs. If another app saved a shortcut to a file that moved out of the server folder, select that file again in the Android picker.
+
 The in-app browser supports creating folders, uploads, local copies, opening files, renaming and deletion, subject to server permissions. Files shared individually can be opened and copied. You cannot rename or delete a share itself. Returning from a subfolder restores your position in the parent folder. Uploads use exclusive creation. If a transfer is interrupted, check for a partial destination before retrying. Keep the app open during long manual copies.
 
-The Android Storage Access Framework exposes named roots, server folders and seekable file descriptors. Apps can request a read or write grant through the system picker. The in-app viewer action gives the selected app read access to that file. Apps that only accept traditional filesystem paths need a local copy. The client does not request broad storage access.
+The Android Storage Access Framework discovers available folders when you open a drive, even if BijouShare isn't already running. Apps can request a read or write grant through the system picker, subject to the share's permissions. A grant to a server folder does not extend to a sharing device. Device grants are scoped to the server connection and the device's full fingerprint. The in-app viewer gives the selected app read access to that file. Apps that only accept traditional filesystem paths need a local copy. The client does not request broad storage access.
 
 Tap an audio or video file to open it in Android's default player for that file type. If several apps can open it and no default is set, Android asks you to choose one. The player controls what happens when you press **Back**.
+
+## Data Drop
+
+Open **Data Drop & sharing** from **Overview** or **Device**. Both devices need access to the same Data Drop through their groups. The server relays transfers over each device's encrypted connection.
+
+- **Send files.** Sending works immediately. Choose up to 100 files, select an online recipient and confirm the names, recipient fingerprint and Data Drop. You can also select files in another Android app and use **Share → BijouShare Data Drop**. The sender can keep receiving turned off. Keep the app open until sending finishes.
+- **Receive files.** Receiving starts off. Tap **Choose destination**, select **Downloads (default)** or grant access to a different folder, then tap **Enable**. Allow notifications to see incoming offers while using other apps. Open the notification or return to Data Drop to accept or decline each file. Changing the destination or disabling receiving cancels unfinished deliveries to the previous folder.
+- **Open a received file.** Tap its completed Data Drop notification. Android opens your usual viewer or asks you to choose an app. Each notification points to its own saved copy, even when two files arrived with the same name. The viewer gets temporary read access to that file only.
+- **Auto-accept.** The default is **Ask every time**. Use **Edit** to select trusted devices or accept from everyone with access. Canceling the picker keeps your existing setting. You can also trust a sender when a file arrives. Check the full fingerprint first. Trust applies to that device identity on that specific server. Remove a trusted sender to resume asking, or choose **Ask every time** to clear the list.
+
+**Sending several files.** Android can supply the same selection in more than one list. BijouShare offers each selected URI once and sends up to three files at a time. The summary identifies skipped or declined items. The receiver can approve the displayed files from the same sender together. Future offers still require approval unless the receiver trusts the sender.
+
+## Share files from Android
+
+In **Data Drop & sharing**, under **Share from this device**, tap **Add**. Choose a server, select a file or folder through Android's picker, and confirm the share name. The server administrator can then add the offered item to a share and grant group access. Folders include their contents. Android offers read-only access. Files must have a known size and support seeking. Items with incompatible Windows names are omitted from folder listings.
+
+Android's [storage picker restrictions](https://developer.android.com/about/versions/11/privacy/storage#file-directory-restrictions) determine which volumes and folders you can select. If Android blocks a volume root, select a folder inside it. The app never requests blanket storage access. Use the remove icon to withdraw an item from the server without deleting local files.
+
+Receiving and hosting use a foreground service. If Android stops the app, open BijouShare to reconnect. Published content remains on the phone and is available while the device stays connected and the picker grant remains valid.
 
 ## Services and printing
 

@@ -19,6 +19,7 @@ internal static class MultiServerSelfTests
         await InviteNotices(check);
         await EnrollmentLoss(check);
         await AuthenticatedNames(check);
+        await PublishedRoots(check);
         await OfflineRecovery(check);
         await WakeRecoveryWindow(check);
         await DeferredCloses(check);
@@ -141,16 +142,16 @@ internal static class MultiServerSelfTests
     private static async Task AuthenticatedNames(Action<bool, string> check)
     {
         string? folder = null;
-        var identity = new string('a', 64);
+        var identity = "838cff90".PadRight(64, 'a');
         var remote = new FakeConnection(71);
         using (var router = new MultiServerConnection(new[]
             { ("127.0.0.1:7443", (IRemoteConnection)remote, (Func<string?>)(() => folder), (Func<string?>)(() => identity)) }))
         {
             check(router.Call(new() { Operation = "List" }).Response.Entries is { Count: 0 },
                 "An undiscovered server never creates a folder from its configured IP address");
-            folder = "DarkArchives_838cff90d76c4ed0";
+            folder = ServerIdentityNaming.FolderName("DarkArchives", identity);
             await router.RefreshAsync(CancellationToken.None);
-            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "DarkArchives_838cff90d76c4ed0" }],
+            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "DarkArchives_838cff90" }],
                 "Authenticated discovery creates the exact server-name and short-hash folder");
             var opened = router.Call(new()
             {
@@ -159,9 +160,9 @@ internal static class MultiServerSelfTests
                 Access = AccessMask.GenericRead
             });
             var oldPath = "/" + folder + "/Team/file";
-            folder = "RenamedArchives_1234567890abcdef";
+            folder = ServerIdentityNaming.FolderName("RenamedArchives", identity);
             await router.RefreshAsync(CancellationToken.None);
-            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "RenamedArchives_1234567890abcdef" }],
+            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "RenamedArchives_838cff90" }],
                 "An authenticated rename refreshes the root namespace without retaining an IP alias");
             check(router.MaxTransferSizeFor(oldPath) == Wire.LegacyMaxChunk &&
                 router.Call(new() { Operation = "Read", Path = oldPath, Handle = opened.Response.Handle, Count = 1 }, opened.Generation).Response.Data is [71],
@@ -173,28 +174,143 @@ internal static class MultiServerSelfTests
         var first = new FakeConnection(81);
         var second = new FakeConnection(82);
         var healthy = new FakeConnection(83);
-        const string collision = "SameName_0123456789abcdef";
+        const string collision = "SameName_01234567";
+        var firstId = "01234567".PadRight(64, 'a');
+        var secondId = "01234567".PadRight(64, 'b');
+        var healthyId = new string('f', 64);
         using (var router = new MultiServerConnection(new[]
         {
-            ("one", (IRemoteConnection)first, (Func<string?>)(() => collision), (Func<string?>)(() => new string('a', 64))),
-            ("two", (IRemoteConnection)second, (Func<string?>)(() => collision), (Func<string?>)(() => new string('b', 64))),
-            ("healthy", (IRemoteConnection)healthy, (Func<string?>)(() => "Other_ffffffffffffffff"), (Func<string?>)(() => new string('c', 64)))
+            ("one", (IRemoteConnection)first, (Func<string?>)(() => ServerIdentityNaming.FolderName("SameName", firstId)), (Func<string?>)(() => firstId)),
+            ("two", (IRemoteConnection)second, (Func<string?>)(() => ServerIdentityNaming.FolderName("SameName", secondId)), (Func<string?>)(() => secondId)),
+            ("healthy", (IRemoteConnection)healthy, (Func<string?>)(() => ServerIdentityNaming.FolderName("Other", healthyId)), (Func<string?>)(() => healthyId))
         }))
         {
             await router.RefreshAsync(CancellationToken.None);
-            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_ffffffffffffffff" }],
+            check(router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_ffffffff" }],
                 "Different full identities sharing one short display ID cannot shadow each other's folders");
             var before = first.Calls.Count + second.Calls.Count;
             Expect("ServerIdentityConflict", () => router.Call(new() { Operation = "Open", Path = "/" + collision + "/Team/file" }), check,
                 "Short-hash collisions fail closed instead of selecting an arbitrary server");
             check(first.Calls.Count + second.Calls.Count == before &&
-                router.Statuses.Any(status => status.Name == "Other_ffffffffffffffff" && status.Connected),
+                router.Statuses.Any(status => status.Name == "Other_ffffffff" && status.Connected),
                 "A short-ID collision sends no file requests and leaves other servers usable");
             second.Failure = "Disconnected";
             await router.RefreshAsync(CancellationToken.None);
             Expect("ServerIdentityConflict", () => router.Call(new() { Operation = "Stat", Path = "/" + collision }), check,
                 "A remembered offline identity still prevents a different key from taking its colliding short folder name");
         }
+    }
+
+    private static async Task PublishedRoots(Action<bool, string> check)
+    {
+        string firstId = new('a', 64), secondId = new('b', 64), fingerprint = new('c', 64);
+        var primary = ServerIdentityNaming.FolderName("Archive", firstId);
+        var secondary = ServerIdentityNaming.FolderName("Office", secondId);
+        var publisher = new PublishedFileRoot("Work PC", fingerprint);
+        var first = new FakeConnection(51) { Roots = [publisher], FreeBytes = 11, TotalBytes = 100 };
+        var second = new FakeConnection(52) { FreeBytes = 22, TotalBytes = 200 };
+        using var router = new MultiServerConnection(new (string, IRemoteConnection, Func<string?>, Func<string?>)[]
+        {
+            ("archive", first, () => primary, () => firstId),
+            ("office", second, () => secondary, () => secondId)
+        });
+        Task Refresh() => router.RefreshAsync(CancellationToken.None);
+        await Refresh();
+        var original = publisher.FolderName;
+        check(router.MountedServerFolders.SequenceEqual([primary, secondary, "Work PC_cccccccc"]) &&
+            router.Call(new() { Operation = "Space" }).Response is { FreeBytes: 33, TotalBytes: 300 },
+            "Published roots are siblings of server roots without duplicating disk capacity");
+        var root = router.Call(new() { Operation = "Open", Path = "/" + original, Directory = true });
+        check(root.Response.Entry is { IsDirectory: true } d && d.Name == original,
+            "Opening a device folder reports its own name");
+        router.Call(new() { Operation = "List", Path = "/" + original, Handle = root.Response.Handle }, root.Generation);
+        check(first.Calls.Last().Request is { Path: "/", Handle: var empty } listing &&
+            empty == Guid.Empty && listing.FileRoot == fingerprint, "Listing the device folder uses its full fingerprint");
+        router.Call(new() { Operation = "List", Path = "/" + primary, FileRoot = fingerprint });
+        check(first.Calls.Last().Request.FileRoot == firstId, "The authenticated server route overrides caller-supplied file scopes");
+
+        var path = "/" + original + "/Files/a.txt";
+        var opened = router.Call(new() { Operation = "Open", Path = path, Access = AccessMask.ReadData });
+        var read = new RpcRequest { Operation = "Read", Path = path, Count = 1, Handle = opened.Response.Handle };
+        check(first.Calls.Last().Request is { Path: "/Files/a.txt" } file && file.FileRoot == fingerprint &&
+            router.IsHandleCurrent(opened.Response.Handle, opened.Generation),
+            "A published file uses a device-scoped path and handle on its hosting connection");
+        Expect("InvalidHandle", () => router.Call(read with { Path = "/" + primary + "/Files/a.txt" }, opened.Generation),
+            check, "A publisher handle cannot switch to the server namespace");
+        Expect("NotSameDevice", () => router.Call(new()
+        {
+            Operation = "Move", Path = path, Destination = "/" + primary + "/Files/b.txt"
+        }), check, "A device and its host are different filesystem roots for renames");
+
+        var renamed = publisher with { Name = "New PC" };
+        first.Roots = [renamed];
+        await Refresh();
+        var updated = path.Replace(original, renamed.FolderName);
+        check(!router.MountedServerFolders.Contains(original) && router.MountedServerFolders.Contains(renamed.FolderName) &&
+            router.Call(read, opened.Generation).Response.Data is [51] &&
+            router.Call(read with { Path = updated }, opened.Generation).Response.Data is [51] &&
+            first.Calls.Last().Request.FileRoot == fingerprint,
+            "Device rename refreshes Explorer and keeps handles pinned through both path spellings");
+        Expect("NotFound", () => router.Call(new() { Operation = "Stat", Path = path }), check,
+            "New opens cannot use a publisher's former name");
+        first.Roots = [];
+        await Refresh();
+        check(!router.MountedServerFolders.Contains(renamed.FolderName) &&
+            !router.IsHandleCurrent(opened.Response.Handle, opened.Generation), "Withdrawal invalidates device folders and cached read windows");
+        first.Roots = [renamed];
+        await Refresh();
+        Expect("InvalidHandle", () => router.Call(read, opened.Generation), check,
+            "A publisher reappearing on the same connection cannot revive an invalidated handle");
+        second.Roots = [renamed];
+        await Refresh();
+        var viaFirst = renamed.FolderName + " (via " + primary + ")";
+        var viaSecond = renamed.FolderName + " (via " + secondary + ")";
+        var probed = await router.ProbeFoldersAsync();
+        check(probed.Select(p => p.Folder).SequenceEqual(router.MountedServerFolders),
+            "Command-line probes use the drive's server and host-qualified publisher folders");
+        check(router.MountedServerFolders.ToHashSet().SetEquals([primary, secondary, viaFirst, viaSecond]),
+            "Two servers sharing one device show distinct host-qualified roots");
+        Expect("ServerIdentityConflict", () => router.Call(new() { Operation = "List", Path = "/" + renamed.FolderName }),
+            check, "The ambiguous short folder does not select a host");
+        router.Call(new() { Operation = "Stat", Path = "/" + viaSecond + "/Files/a.txt" });
+        check(second.Calls.Last().Request is { Path: "/Files/a.txt" } routed && routed.FileRoot == fingerprint,
+            "A qualified device folder uses the chosen host with the original device fingerprint");
+        first.Roots = [];
+        await Refresh();
+        check(router.MountedServerFolders.Contains(viaSecond) && !router.MountedServerFolders.Contains(renamed.FolderName),
+            "Withdrawal cannot silently redirect the original path to another server");
+
+        var shadow = new PublishedFileRoot("Archive", firstId[..ServerIdentityNaming.FolderIdLength].PadRight(64, 'd'));
+        second.Roots = [shadow, new PublishedFileRoot("Invalid", "short")];
+        await Refresh();
+        check(router.MountedServerFolders.ToHashSet().SetEquals([primary, secondary, primary + " (via " + secondary + ")"]),
+            "A device cannot hide a configured server folder and malformed roots do not disrupt other shares");
+        var former = primary;
+        primary = ServerIdentityNaming.FolderName("Library", firstId);
+        await Refresh();
+        check(router.MountedServerFolders.ToHashSet().SetEquals([primary, secondary, former + " (via " + secondary + ")"]),
+            "A device cannot take over a former server path after a server rename");
+        first.Roots = [publisher, publisher with { Fingerprint = fingerprint[..ServerIdentityNaming.FolderIdLength].PadRight(64, 'f') }];
+        second.Roots = null;
+        await Refresh();
+        check(router.MountedServerFolders.ToHashSet().SetEquals([primary, secondary]),
+            "Matching short fingerprints on one server cannot be resolved by the short name or host suffix");
+        Expect("ServerIdentityConflict", () => router.Call(new() { Operation = "Stat", Path = "/" + original + " (via " + primary + ")" }),
+            check, "A host-qualified collision also fails closed");
+
+        first.CloseFailure = "Timeout";
+        Expect("Timeout", () => router.Call(read with { Operation = "Close", Count = 0 }, opened.Generation),
+            check, "An invalidated publisher handle can still be released");
+        first.CloseFailure = null;
+        first.Calls.Clear();
+        first.DelayedOperation = "Close";
+        first.ReadStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.ReleaseRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.ReleaseRead.SetResult();
+        await Refresh();
+        await first.ReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        check(first.Calls.Single(c => c.Request.Operation == "Close").Request.FileRoot == fingerprint,
+            "A deferred close keeps its original device scope");
     }
 
     private static async Task RoutingAndHandles(Action<bool, string> check)
@@ -487,7 +603,7 @@ internal static class MultiServerSelfTests
 
     private static async Task OfflineRecovery(Action<bool, string> check)
     {
-        const string folder = "Archives_aaaaaaaaaaaaaaaa";
+        const string folder = "Archives_aaaaaaaa";
         var savedIdentity = new string('a', 64);
         var archive = new FakeConnection(91);
         var healthy = new FakeConnection(92);
@@ -495,7 +611,7 @@ internal static class MultiServerSelfTests
         using var router = new MultiServerConnection(new[]
         {
             ("archive", (IRemoteConnection)archive, (Func<string?>)(() => folder), (Func<string?>)(() => savedIdentity)),
-            ("healthy", (IRemoteConnection)healthy, (Func<string?>)(() => "Other_bbbbbbbbbbbbbbbb"), (Func<string?>)(() => new string('b', 64)))
+            ("healthy", (IRemoteConnection)healthy, (Func<string?>)(() => "Other_bbbbbbbb"), (Func<string?>)(() => new string('b', 64)))
         }, () => now);
         check(router.Call(new() { Operation = "List" }).Response.Entries is { Count: 0 } && router.Statuses.Count == 2,
             "Remembered server identities stay configured but create no folders before successful connection");
@@ -523,11 +639,11 @@ internal static class MultiServerSelfTests
             "An IO disconnect records the failed server without affecting other endpoints");
         archive.ReleaseRead.SetResult();
         now += 5_000;
-        check((await inFlight).Response.Data is [91] && router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_bbbbbbbbbbbbbbbb" }],
+        check((await inFlight).Response.Data is [91] && router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_bbbbbbbb" }],
             "An older in-flight success cannot resurrect a folder after a newer disconnect");
         await router.RefreshAsync(CancellationToken.None);
         check(router.Statuses.Any(status => status.Name == folder && !status.Connected && status.Error == "Disconnected") &&
-            router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_bbbbbbbbbbbbbbbb" }] && savedIdentity == new string('a', 64),
+            router.Call(new() { Operation = "List" }).Response.Entries is [{ Name: "Other_bbbbbbbb" }] && savedIdentity == new string('a', 64),
             "Failed periodic retries keep an offline folder hidden while retaining its remembered identity and status");
         Expect("NotFound", () => router.Call(new() { Operation = "Stat", Path = "/" + folder }), check,
             "An offline server folder is absent for direct path lookups as well as root listings");
@@ -537,7 +653,7 @@ internal static class MultiServerSelfTests
         {
             Operation = "List"
         }).Response.Entries!.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal)
-            .SetEquals(new[] { folder, "Other_bbbbbbbbbbbbbbbb" }) && router.Statuses.All(status => status.Connected),
+            .SetEquals(new[] { folder, "Other_bbbbbbbb" }) && router.Statuses.All(status => status.Connected),
             "A later successful probe restores the same server folder without reconfiguring the shared drive");
 
         var probed = new FakeConnection(93);
@@ -567,7 +683,7 @@ internal static class MultiServerSelfTests
 
     private static async Task WakeRecoveryWindow(Action<bool, string> check)
     {
-        const string folder = "Archive_aaaaaaaaaaaaaaaa";
+        const string folder = "Archive_aaaaaaaa";
         var identity = new string('a', 64);
         var verified = new FakeConnection(33);
         var unverified = new FakeConnection(34) { Failure = "Disconnected" };
@@ -744,6 +860,8 @@ internal static class MultiServerSelfTests
 
     private sealed class FakeConnection(byte marker) : IRemoteConnection, IDisposable
     {
+        public PublishedFileRoot[]? Roots { get; set; }
+        public bool IsHandleCurrent(Guid handle, long generation) => handle == RemoteHandle && generation == Generation;
         public Permission Granted { get; init; } = Permission.FullControl;
         // Deliberately collide across independent server sessions.
         public Guid RemoteHandle { get; } = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
@@ -802,6 +920,7 @@ internal static class MultiServerSelfTests
                 throw new RemoteException(closeFailure);
             var response = request.Operation switch
             {
+                "Ping" => new RpcResponse { PublishedRoots = Roots },
                 "Open" => new RpcResponse { Handle = RemoteHandle, Entry = Entry("file", false) },
                 "Read" => new RpcResponse { Data = [marker] },
                 "List" => new RpcResponse { Entries = [Entry("Team", true)] },

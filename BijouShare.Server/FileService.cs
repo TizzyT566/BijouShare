@@ -12,7 +12,7 @@ namespace BijouShare.Server;
 internal sealed class FileAccessDenial(string detail, Exception? inner = null) : UnauthorizedAccessException(detail, inner);
 internal sealed class FileSharingConflict(string detail) : IOException(detail);
 
-public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
+public sealed partial class FileService(StateStore store, AuditLog audit) : IDisposable
 {
     internal static string StorageAccount { get; } = GetStorageAccount();
     private static string GetStorageAccount()
@@ -92,6 +92,22 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     internal RpcResponse Execute(Guid session, Guid deviceId, RpcRequest request, Device? authenticatedDevice,
         OperationReceipts? receipts, ServerTransfers.Counters? transfers = null, SecureTransport? transport = null)
     {
+        // A scoped request must never resolve under a different device, even
+        // when an export disappears and another host reuses its share name.
+        if (request.FileRoot == null || request.FileRoot != store.ServerId && request.Operation != "GetOutcome")
+        {
+            if (TryPublished(session, deviceId, request, authenticatedDevice, receipts, transport) is { } remote)
+                return remote;
+            if (request.FileRoot != null)
+                throw new RemoteException(request.Handle == Guid.Empty ? "NotFound" : "InvalidHandle");
+        }
+        return ExecuteLocal(session, deviceId, request, authenticatedDevice, receipts, transfers, transport);
+    }
+
+    private RpcResponse ExecuteLocal(Guid session, Guid deviceId, RpcRequest request, Device? authenticatedDevice,
+        OperationReceipts? receipts, ServerTransfers.Counters? transfers, SecureTransport? transport,
+        List<RemoteEntry>? publishedRoots = null)
+    {
         RpcResponse Run()
         {
             transport?.DemandActive();
@@ -107,8 +123,8 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
                 return new();
             }
             if (receipts is not null && request.OutcomeId > 0)
-                return receipts.Execute(request, store.Revision, () => ExecuteLocked(session, device, request, transfers));
-            return ExecuteLocked(session, device, request, transfers);
+                return receipts.Execute(request, store.Revision, () => ExecuteLocked(session, device, request, transfers, publishedRoots));
+            return ExecuteLocked(session, device, request, transfers, publishedRoots);
         }
         // Read/data requests run concurrently; mutations and policy invalidation remain exclusive.
         if (request.Operation is "Read" or "Write" or "Flush" or "Stat" or "Ping" or "Security" or "Space")
@@ -152,11 +168,12 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         }
         finally { gate.ExitWriteLock(); }
     }
-    private RpcResponse ExecuteLocked(Guid session, Device device, RpcRequest request, ServerTransfers.Counters? transfers)
+    private RpcResponse ExecuteLocked(Guid session, Device device, RpcRequest request, ServerTransfers.Counters? transfers,
+        List<RemoteEntry>? publishedRoots)
     {
         var principal = device; // Re-evaluated even on existing handles.
         if (request.Operation == "Ping")
-            return new();
+            return new() { PublishedRoots = store.PublishedFileRoots(principal) };
         if (request.Operation == "Space")
             return Space(principal);
         if (request.Operation == "Close")
@@ -175,14 +192,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             return Cleanup(GetHandle(session, request.Handle), principal, request.DeleteOnClose);
         if (request.Path is "" or "\\" or "/" && request.Handle == Guid.Empty)
         {
-            return request.Operation switch
-            {
-                "Stat" => new() { Entry = Root, Existed = true },
-                "Open" => OpenRoot(request),
-                "List" => Page(ListShares(principal), request),
-                "Security" => new() { Permissions = Root.Permissions },
-                _ => throw new UnauthorizedAccessException()
-            };
+            return request.Operation == "List" ? Page(ListShares(principal, publishedRoots), request) : VirtualRoot(request);
         }
         if (request.Operation == "Open" && request.Handle != Guid.Empty)
             throw new RemoteException("InvalidHandle");
@@ -233,6 +243,14 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             _ => throw new RemoteException("Unsupported")
         };
     }
+
+    private static RpcResponse VirtualRoot(RpcRequest request) => request.Operation switch
+    {
+        "Stat" => new() { Entry = Root, Existed = true },
+        "Open" => OpenRoot(request),
+        "Security" => new() { Permissions = Root.Permissions },
+        _ => throw new UnauthorizedAccessException()
+    };
 
     private static RpcResponse OpenRoot(RpcRequest request)
     {
@@ -425,7 +443,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
         }
         return attributes;
     }
-    private List<RemoteEntry> ListShares(Device principal)
+    private List<RemoteEntry> ListShares(Device principal, List<RemoteEntry>? publishedRoots)
     {
         var entries = new List<RemoteEntry>();
         foreach (var share in store.Read(s => s.Shares.Where(x => x.Enabled).ToArray()))
@@ -439,6 +457,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
         }
+        if (publishedRoots != null) entries.AddRange(publishedRoots);
         return entries;
     }
     private static RpcResponse Page(List<RemoteEntry> entries, RpcRequest r)
@@ -1314,6 +1333,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     }
     public void ReleaseSession(Guid session)
     {
+        ClosePublished(session);
         gate.EnterWriteLock();
         try
         {
@@ -1329,6 +1349,7 @@ public sealed class FileService(StateStore store, AuditLog audit) : IDisposable
     }
     public void Dispose()
     {
+        ClosePublished(null);
         gate.EnterWriteLock();
         try
         {

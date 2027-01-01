@@ -33,6 +33,8 @@ public static class ClientManagementWeb
         services.AddHostedService(provider => provider.GetRequiredService<ClientPrinters>());
         services.AddSingleton<NetworkServices>();
         services.AddHostedService(provider => provider.GetRequiredService<NetworkServices>());
+        services.AddSingleton<LocalSharing>();
+        services.AddHostedService(provider => provider.GetRequiredService<LocalSharing>());
         services.AddHostedService<ClientActivation>();
         services.AddAntiforgery(options =>
         {
@@ -89,6 +91,7 @@ public static class ClientManagementWeb
         });
         app.UseDefaultFiles();
         app.UseStaticFiles();
+        SharingWeb.Map(app);
         app.MapGet("/api/session", (HttpContext context, IAntiforgery antiforgery) => Results.Ok(new
         {
             version = typeof(ClientManagementWeb).Assembly.GetName().Version!.ToString(3),

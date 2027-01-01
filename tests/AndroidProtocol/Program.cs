@@ -28,27 +28,43 @@ static Process Start(string exe, params string[] args)
 }
 
 var dir = Path.GetFullPath(Path.Combine("artifacts", "android-tests", Guid.NewGuid().ToString("N")));
-string exe = Path.GetFullPath(args.FirstOrDefault() ?? "BijouShare.Server/bin/Release/net10.0-windows/BijouShare.Server.exe");
+var renewal = args.SingleOrDefault(a => a == "--publisher-renewal" || a.StartsWith("--publisher-renewal=", StringComparison.Ordinal));
+int renewalAge = 6;
+if (renewal?.Split('=') is [_, var age] && (!int.TryParse(age, out renewalAge) || renewalAge is < 5 or > 60))
+    throw new ArgumentException("Use --publisher-renewal or --publisher-renewal=5 through 60.");
+string exe = Path.GetFullPath(args.FirstOrDefault(arg => arg != renewal) ??
+    "BijouShare.Server/bin/Release/net10.0-windows/BijouShare.Server.exe");
 using (var maker = Start(exe, "--create-test-fixture", dir))
 {
     await maker.WaitForExitAsync();
     if (maker.ExitCode != 0) throw new IOException("Fixture failed.");
 }
-using var fixture = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(dir, "client", "client.json")));
-var json = fixture.RootElement;
-byte[] Unseal(string field) => ProtectedData.Unprotect(json.GetProperty(field).GetBytesFromBase64(),
-    "BijouShare.Client.UserProfile.v1"u8.ToArray(), DataProtectionScope.CurrentUser);
-var store = new FixtureStore();
-byte[] bundle = [..Unseal("protectedMlKemPrivateSeed"), ..Unseal("protectedPrivateKey")];
-store.Save(new("AndroidTest", json.GetProperty("deviceId").GetString()!, store.Wrap(bundle)));
-CryptographicOperations.ZeroMemory(bundle);
+static (FixtureStore Store, string Pin) LoadFixture(string dir)
+{
+    using var fixture = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(dir, "client", "client.json")));
+    var json = fixture.RootElement;
+    byte[] Unseal(string field) => ProtectedData.Unprotect(json.GetProperty(field).GetBytesFromBase64(),
+        "BijouShare.Client.UserProfile.v1"u8.ToArray(), DataProtectionScope.CurrentUser);
+    var store = new FixtureStore();
+    byte[] bundle = [..Unseal("protectedMlKemPrivateSeed"), ..Unseal("protectedPrivateKey")];
+    try { store.Save(new("AndroidTest", json.GetProperty("deviceId").GetString()!, store.Wrap(bundle))); }
+    finally { CryptographicOperations.ZeroMemory(bundle); }
+    return (store, json.GetProperty("servers")[0].GetProperty("trustedServerId").GetString()!);
+}
+var (store, pin) = LoadFixture(dir);
+var second = Path.Combine(dir, "publisher");
+using (var maker = Start(exe, "--create-test-fixture", second))
+{
+    await maker.WaitForExitAsync();
+    if (maker.ExitCode != 0) throw new IOException("Publisher fixture failed.");
+}
+var peer = new DirectoryClient(LoadFixture(second).Store);
 var phone = new DirectoryClient(store);
 var drive = Guid.NewGuid();
 phone.SaveDrive(drive, "Lab");
 var port = Port();
 int web;
 do { web = Port(); } while (web == port);
-var pin = json.GetProperty("servers")[0].GetProperty("trustedServerId").GetString();
 var id = phone.Connect(drive, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"));
 var files = new RemoteFiles(phone);
 var statePath = Path.Combine(dir, "state", "state.json");
@@ -69,12 +85,15 @@ fileRule["shareId"] = fileShareId;
 fileRule["allow"] = "ReadAttributes, ReadData";
 fixtureState["rules"]!.AsArray().Add(fileRule);
 using var network = new NetworkChecks(fixtureState);
+var peers = new PeerChecks(fixtureState, second, port, web);
 File.WriteAllText(statePath, fixtureState.ToJsonString());
-using var service = Start(exe, "--no-browser", "--data-dir", Path.Combine(dir, "state"),
-    "--Server:ListenAddress", "127.0.0.1", "--Server:Port", port.ToString(), "--urls", $"http://127.0.0.1:{web}");
+string[] serverArgs = ["--no-browser", "--data-dir", Path.Combine(dir, "state"),
+    "--Server:ListenAddress", "127.0.0.1", "--Server:Port", port.ToString(), "--urls", $"http://127.0.0.1:{web}"];
+if (renewal != null) serverArgs = [.. serverArgs, "--Server:Crypto:MaxAgeSeconds", renewalAge.ToString()];
+using var service = Start(exe, serverArgs);
 try
 {
-    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(renewal == null ? 75 : 135));
     while (true)
     {
         if (service.HasExited) throw new IOException("Fixture server stopped.");
@@ -84,8 +103,15 @@ try
     await phone.RefreshAsync(deadline.Token);
     var state = phone.Catalogs[id];
     Check(state.Failure == null, state.Failure ?? "Android ML-KEM, P-256, SHA3 and AES-GCM interoperate with the Windows server");
+    if (renewal != null)
+    {
+        await peers.CheckRenewalAsync(phone, id, peer, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"), renewalAge, Check, deadline.Token);
+        return;
+    }
     await UpdateChecks.RunAsync(Path.Combine(dir, "updates"), exe, phone, Check, deadline.Token);
-    var server = (await files.List(new(drive))).Single();
+    await peers.CheckAsync(phone, id, peer, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"), Check, deadline.Token);
+    var beforeFiles = phone.Meter.Totals();
+    var server = (await files.List(new(drive))).Single(item => item.Doc.Site == id && item.Doc.Publisher == null);
     var roots = await files.List(server.Doc);
     var share = roots.Single(i => i.Name == "Team").Doc;
     var media = roots.Single(i => i.Name == "sample.bin");
@@ -160,7 +186,8 @@ try
     await files.Remove(renamed, false);
     await files.Remove(folder, true);
     Check(!Directory.Exists(Path.Combine(dir, "share", "App")), "Rename, delete file and delete directory");
-    Check(phone.Meter.Totals() == new TransferSample(2 + 8192 + input.Length + 64, input.Length + 64 + 12), "Read/write totals");
+    Check(phone.Meter.Totals() == new TransferSample(beforeFiles.ReadBytes + 2 + 8192 + input.Length + 64,
+        beforeFiles.WriteBytes + input.Length + 64 + 12), "Read/write totals");
     phone.Checkpoint();
     var next = new DirectoryClient(store);
     Check(next.Current.Fingerprint == phone.Current.Fingerprint && next.Find(id).Pin == pin &&

@@ -44,14 +44,25 @@ public sealed partial class MainActivity
         fileList.Adapter = new FileAdapter(this, []);
         var header = Stack(fileHeader, true);
         IconAction(header, Icons.bs_back, "Up one folder", OnBackPressed);
-        var server = Label(header, "Shares", 21, true, true);
-        if (!doc.Root) Label(fileHeader, doc.Path[1..].Replace("/", "  /  "));
+        var title = Label(header, "Shares", 17, true, true);
+        var trail = Label(fileHeader, "", 13);
         var status = Label(fileHeader, "Reading folder…");
         using var view = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         listing = view;
         try
         {
-            server.Text = Phone.Client.Find(doc.Site!.Value).Name ?? "Shares";
+            void ShowLocation()
+            {
+                var client = Phone.Client;
+                var drive = client.Current.Drives.First(d => d.Id == doc.Drive);
+                var root = client.Locations(doc.Drive, includePending: true)
+                    .FirstOrDefault(l => l.Document == (doc with { Path = "" }));
+                var name = root?.Name ?? "Shared files";
+                title.Text = doc.Root ? name : doc.Path[(doc.Path.LastIndexOf('/') + 1)..];
+                var parent = doc.Root ? "" : doc.Path[..doc.Path.LastIndexOf('/')].Replace("/", "  /  ");
+                trail.Text = doc.Root ? drive.Name : $"{drive.Name}  /  {name}{parent}";
+            }
+            ShowLocation();
             var (info, rows) = await Task.Run(async () =>
             {
                 var files = Phone.Files;
@@ -66,6 +77,7 @@ public sealed partial class MainActivity
                 return (await parent, items);
             }, view.Token);
             if (page != currentPage || lifetime.IsCancellationRequested) return;
+            ShowLocation();
             if (!doc.Root)
             {
                 var actions = Stack(fileHeader, !Compact);

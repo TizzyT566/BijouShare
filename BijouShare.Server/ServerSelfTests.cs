@@ -49,6 +49,9 @@ public static class ServerSelfTests
         }
         await FederationSelfTests.RunAsync(Path.Combine(root, "federation"), Check);
         PrinterResolutionSelfTests.Run(Check);
+        ApplicationSupervisorTests.Run(root, audit, Check);
+        PeerSelfTests.Run(root, Check);
+        await PublishedServiceListenerTests.RunAsync(root, Check);
         VpnPolicySelfTests.Run(root, Check);
         Check(SourceAddress.Key(IPAddress.Parse("::ffff:192.0.2.1")) == "192.0.2.1" &&
             SourceAddress.Key(IPAddress.Parse("2001:db8:ab:cd::1%5")) == "2001:db8:ab:cd::" &&

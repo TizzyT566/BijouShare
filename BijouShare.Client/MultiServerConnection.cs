@@ -7,7 +7,7 @@ namespace BijouShare.Client;
 
 public sealed record ServerConnectionStatus(string Name, bool Connected, string? Error);
 
-/// <summary>One drive namespace, with an independent authenticated connection beneath each server folder.</summary>
+/// <summary>One drive namespace. Server folders and device folders share their authenticated server connection.</summary>
 public sealed class MultiServerConnection : IRemoteConnection, IDisposable
 {
     private sealed class Target(string label, IRemoteConnection connection, Func<string?> folderName, Func<string?> identity)
@@ -31,6 +31,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         public bool RevocationReported;
         public bool HasConnected;
         public string? AuthenticatedIdentity;
+        public volatile Dictionary<string, Publisher> Publishers = [];
         public long? DisconnectedAt;
         public long RecoveryUntil;
         public readonly ConcurrentDictionary<DeferredClose, byte> DeferredCloses = new();
@@ -51,16 +52,34 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             VerificationToken = view.VerificationToken
         };
     }
-    private sealed record Handle(Target Server, Guid RemoteHandle, long Generation, string FolderName, string? Identity);
-    private readonly record struct DeferredClose(Guid Handle, long Generation, string? Identity);
+    private sealed record Handle(Route Route, Guid RemoteHandle, long Generation)
+    {
+        internal Target Server => Route.Server;
+    }
+    private readonly record struct DeferredClose(Guid Handle, long Generation, Route Route);
     private const int MaximumDeferredCloses = 512; // The server's per-session open handle limit.
-    private sealed record Route(Target Server, string Name, string? Identity);
-    private sealed record RouteStamp(string? Name, string? Identity, bool Connected, long RetainUntil);
+    // The server pin authenticates the connection. The file root selects the
+    // namespace on that connection. A display name is never used as either key.
+    private sealed record Publisher(string Fingerprint, string Name, object Lifetime);
+    private sealed record Route(Target Server, string Name, string? Identity, Publisher? Publisher = null)
+    {
+        internal string? FileRoot => Publisher?.Fingerprint ?? Identity;
+        internal bool HostCurrent => Volatile.Read(ref Server.Removed) == 0 && !Server.VerificationToken.IsCancellationRequested &&
+            Server.Identity == Identity;
+        internal bool Current => HostCurrent && (Publisher == null || Server.Publishers.TryGetValue(Publisher.Fingerprint, out var current) &&
+            current.Lifetime == Publisher.Lifetime);
+        internal bool SameRoot(Route? other) => other != null && Server == other.Server && Identity == other.Identity &&
+            Publisher?.Lifetime == other.Publisher?.Lifetime;
+    }
+    private sealed record RouteStamp(string? Name, string? Identity, bool Connected, long RetainUntil, Dictionary<string, Publisher> Publishers);
     private sealed record RouteTable(Dictionary<string, Route> Names, HashSet<string> Conflicts, Route[] Entries,
         long ExpiresAt = long.MaxValue);
     private Target[] targets;
     private readonly string? mountPoint;
     private readonly object routeGate = new();
+    // Bound history even if an endpoint advertises an entirely new catalog on every probe.
+    private const int MaximumRootBindings = 65_536;
+    private readonly Dictionary<string, (string Host, string Root)> rootBindings = new(StringComparer.OrdinalIgnoreCase);
     private readonly Func<long> milliseconds;
     internal const int WakeRecoveryMilliseconds = 30_000;
     private const int DisconnectGraceMilliseconds = 4_000;
@@ -183,8 +202,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
     public int MaxTransferSize => Wire.MaxChunk;
     public bool IsHandleCurrent(Guid handle, long generation) =>
         handles.TryGetValue(handle, out var mapped) && mapped.Generation == generation &&
-        Volatile.Read(ref mapped.Server.Removed) == 0 && !mapped.Server.VerificationToken.IsCancellationRequested &&
-        mapped.Server.Identity == mapped.Identity && mapped.Server.Connection.IsHandleCurrent(mapped.RemoteHandle, generation);
+        mapped.Route.Current && mapped.Server.Connection.IsHandleCurrent(mapped.RemoteHandle, generation);
     private RouteTable CurrentRoutes
     {
         get
@@ -202,9 +220,9 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
     {
         try
         {
-            return Parse(path).Server?.Connection.MaxTransferSize ?? Wire.MaxChunk;
+            return Parse(path).Route?.Server.Connection.MaxTransferSize ?? Wire.MaxChunk;
         }
-        catch (RemoteException ex) when (ex.Code == "NotFound") { return Wire.LegacyMaxChunk; } // Retained handles can refer to an older server name.
+        catch (RemoteException ex) when (ex.Code is "NotFound" or "ServerIdentityConflict") { return Wire.LegacyMaxChunk; }
     }
 
     private void RefreshRoutes()
@@ -221,17 +239,21 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             {
                 var target = current[index];
                 changed = routeStamps[index].Name != target.FolderName || routeStamps[index].Identity != target.Identity ||
+                    routeStamps[index].Publishers != target.Publishers ||
                     routeStamps[index].Connected != target.Status.Connected || routeStamps[index].RetainUntil != RetainUntil(target);
             }
             if (!changed)
                 return;
-            var stamps = current.Select(target => new RouteStamp(target.FolderName, target.Identity, target.Status.Connected, RetainUntil(target))).ToArray();
+            var stamps = current.Select(target => new RouteStamp(target.FolderName, target.Identity, target.Status.Connected,
+                RetainUntil(target), target.Publishers)).ToArray();
             var names = new Dictionary<string, Route>(StringComparer.OrdinalIgnoreCase);
             var conflicts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var candidates = current.Select((target, index) => stamps[index].Name is { } name
                 ? new Route(target, ValidateName(name), stamps[index].Identity) : null).Where(route => route is not null).Select(route => route!);
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var group in candidates.GroupBy(route => route.Name, StringComparer.OrdinalIgnoreCase))
             {
+                reserved.Add(group.Key);
                 var entries = group.ToArray();
                 if (entries.Length > 1 && (entries.Any(entry => entry.Identity is null) || entries.Select(entry => entry.Identity).Distinct(StringComparer.Ordinal).Count() != 1))
                 {
@@ -242,15 +264,91 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
                 var chosen = entries.FirstOrDefault(entry => entry.Server.Status.Connected) ??
                     entries.FirstOrDefault(entry => RetainUntil(entry.Server) != 0);
                 if (chosen is not null)
+                {
                     names.Add(chosen.Name, chosen);
+                    if (chosen.Identity is { } id && rootBindings.Count < MaximumRootBindings)
+                        rootBindings.TryAdd(chosen.Name, (id, id));
+                }
             }
+            AddPublisherRoutes(names, conflicts, reserved);
             routeStamps = stamps;
             var expiresAt = stamps.Where(stamp => stamp.RetainUntil != 0).Select(stamp => stamp.RetainUntil).DefaultIfEmpty(long.MaxValue).Min();
             Volatile.Write(ref routes, new(names, conflicts, names.Values.ToArray(), expiresAt));
         }
     }
 
+    // Only authenticated, currently selected server routes contribute devices.
+    // Never silently move a previously visible path to another server or device.
+    private void AddPublisherRoutes(Dictionary<string, Route> names, HashSet<string> conflicts, HashSet<string> reserved)
+    {
+        var candidates = (from host in names.Values
+                          where host.Identity != null && host.Identity == host.Server.AuthenticatedIdentity
+                          from publisher in host.Server.Publishers.Values
+                          select new Route(host.Server, publisher.Name, host.Identity, publisher))
+            .ToLookup(route => route.Name, StringComparer.OrdinalIgnoreCase);
+        foreach (var group in candidates)
+        {
+            bool multiple = group.Count() > 1;
+            foreach (var route in group)
+            {
+                var binding = (route.Identity!, route.FileRoot!);
+                var name = route.Name;
+                if (multiple || reserved.Contains(name) ||
+                    rootBindings.TryGetValue(name, out var old) && old != binding)
+                {
+                    if (!reserved.Contains(name)) conflicts.Add(name);
+                    name += $" (via {route.Server.Name})";
+                }
+                if (reserved.Contains(name) || conflicts.Contains(name)) continue;
+                var blocked = rootBindings.TryGetValue(name, out var prior) ? prior != binding : rootBindings.Count >= MaximumRootBindings;
+                if (name.Length > 255 || blocked ||
+                    !names.TryAdd(name, route with { Name = name }))
+                {
+                    names.Remove(name);
+                    conflicts.Add(name);
+                    continue;
+                }
+                rootBindings[name] = binding;
+            }
+        }
+    }
+
+    private static void UpdatePublishers(Target target, PublishedFileRoot[]? roots)
+    {
+        var previous = target.Publishers;
+        if (roots is not { Length: > 0 } || target.Identity is not { } host)
+        {
+            if (previous.Count != 0) target.Publishers = [];
+            return;
+        }
+        var next = new Dictionary<string, Publisher>();
+        foreach (var root in roots)
+        {
+            if (root == null || string.IsNullOrWhiteSpace(root.Name) || root.Fingerprint == host) continue;
+            string name;
+            try
+            {
+                name = ValidateName(root.FolderName);
+            }
+            catch (ArgumentException) { continue; }
+            // A rename keeps the same open handles. A withdrawal and subsequent
+            // republication must never revive old cached file data.
+            var existing = target.AuthenticatedIdentity == host ? previous.GetValueOrDefault(root.Fingerprint) : null;
+            next.TryAdd(root.Fingerprint, new(root.Fingerprint, name, existing?.Lifetime ?? new object()));
+        }
+        if (previous.Count != next.Count || next.Any(p => previous.GetValueOrDefault(p.Key) != p.Value))
+            target.Publishers = next;
+    }
+
     internal void RequestRefresh() => StartProbes(queue: true);
+
+    // The diagnostic command needs the complete namespace before displaying
+    // names that may be disambiguated by a second, slower endpoint.
+    internal async Task<(string Folder, string? DeviceName)[]> ProbeFoldersAsync()
+    {
+        await Task.WhenAll(StartProbes());
+        return CurrentRoutes.Entries.Select(r => (r.Name, (r.Server.Connection as RemoteConnection)?.DeviceName)).ToArray();
+    }
 
     // A reconnect can fail during admission or relay setup while the original file lease is still valid.
     private static bool IsTemporaryDisconnect(string? error) =>
@@ -374,6 +472,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
                 MarkUnavailable(target, "ServerUpgradeRequired");
                 return;
             }
+            var identity = target.Identity;
             if (!target.DeferredCloses.IsEmpty)
             {
                 lock (routeGate)
@@ -382,19 +481,21 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             }
             var space = (await target.Connection.CallAsync(new()
             {
-                Operation = "Space"
+                Operation = "Space", FileRoot = identity
             }, token: lifetime.Token)).Response;
             Interlocked.Exchange(ref target.FreeBytes, Math.Max(0, space.FreeBytes));
             Interlocked.Exchange(ref target.TotalBytes, Math.Max(0, space.TotalBytes));
             lock (routeGate)
             {
                 // A newer IO failure takes precedence over a probe that was already in flight.
-                if (target.FailureRevision == revision && Volatile.Read(ref target.Removed) == 0 && Volatile.Read(ref disposed) == 0)
+                if (target.FailureRevision == revision && Volatile.Read(ref target.Removed) == 0 && Volatile.Read(ref disposed) == 0 &&
+                    !target.VerificationToken.IsCancellationRequested && target.Identity == identity)
                 {
                     target.InviteNoticeSent = false;
                     target.RevocationReported = false;
                     target.HasConnected = true;
-                    target.AuthenticatedIdentity = target.Identity;
+                    UpdatePublishers(target, ping.Response.PublishedRoots);
+                    target.AuthenticatedIdentity = identity;
                     if (target.DisconnectedAt.HasValue)
                         target.RecoveryUntil = 0;
                     target.DisconnectedAt = null;
@@ -445,6 +546,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             {
                 target.DisconnectedAt = null;
                 target.RecoveryUntil = 0;
+                if (target.Publishers.Count != 0) target.Publishers = [];
                 if (RetiresLease(error))
                     target.DeferredCloses.Clear();
             }
@@ -485,42 +587,49 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
-        (Target? Server, string Path, string? Identity) route;
+        Route? route;
+        string path;
         Handle? mapped = null;
         if (request.Handle != Guid.Empty)
         {
             if (request.Operation == "Open" || !handles.TryGetValue(request.Handle, out mapped) || expectedGeneration != mapped.Generation)
                 throw new RemoteException("InvalidHandle");
             var parts = NormalizePath(request.Path);
-            if (Volatile.Read(ref mapped.Server.Removed) != 0 || mapped.Identity != mapped.Server.Identity || parts.Length > 0 &&
-                !parts[0].Equals(mapped.FolderName, StringComparison.OrdinalIgnoreCase) &&
-                !parts[0].Equals(mapped.Server.FolderName, StringComparison.OrdinalIgnoreCase))
+            route = mapped.Route;
+            if (request.Operation != "Close" && !route.Current)
                 throw new RemoteException("InvalidHandle");
-            route = (mapped.Server, parts.Length <= 1 ? "/" : "/" + string.Join('/', parts.Skip(1)), mapped.Identity);
+            if (parts.Length > 0 && !parts[0].Equals(route.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!CurrentRoutes.Names.TryGetValue(parts[0], out var renamed) || !route.SameRoot(renamed))
+                    throw new RemoteException("InvalidHandle");
+                route = renamed;
+            }
+            path = RelativePath(parts);
         }
         else
-            route = Parse(request.Path);
-        if (mapped?.RemoteHandle == Guid.Empty && route.Path != "/")
+            (route, path) = Parse(request.Path);
+        if (mapped?.RemoteHandle == Guid.Empty && path != "/")
             throw new RemoteException("InvalidHandle");
-        if ((mapped is null || mapped.RemoteHandle == Guid.Empty) && (route.Server is null || route.Path == "/"))
+        if ((mapped is null || mapped.RemoteHandle == Guid.Empty) && (route is null || path == "/"))
         {
-            if (request.Operation == "List" && route.Server is not null)
-                return await Forward(route.Server, request with
+            if (request.Operation == "List" && route is not null)
+                return await Forward(route, request with
                 {
-                    Path = "/", Handle = Guid.Empty
-                }, null, route.Identity, linked.Token);
-            var result = new RemoteReply(Namespace(request, route.Server), 0);
+                    Path = "/", Handle = Guid.Empty, FileRoot = route.FileRoot
+                }, null, linked.Token);
+            var result = new RemoteReply(Namespace(request, route), 0);
             if (mapped is not null && request.Operation == "Close")
                 handles.TryRemove(request.Handle, out _);
-            return request.Operation == "Open" && route.Server is not null
-                ? RetainHandle(route.Server, route.Identity, request.Path, result) : result;
+            return request.Operation == "Open" && route is not null
+                ? RetainHandle(route, result) : result;
         }
-        var target = route.Server ?? throw new RemoteException("InvalidHandle");
+        if (route == null) throw new RemoteException("InvalidHandle");
+        var target = route.Server;
         var destination = request.Destination;
         if (destination is not null)
         {
             var other = Parse(destination);
-            if (other.Identity != route.Identity || other.Server != target)
+            if (!route.SameRoot(other.Route))
                 throw new RemoteException("NotSameDevice");
             if (other.Path == "/")
                 throw new RemoteException("AccessDenied");
@@ -528,15 +637,16 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         }
         var forwarded = request with
         {
-            Path = route.Path,
+            Path = path,
             Destination = destination,
+            FileRoot = route.FileRoot,
             Handle = mapped?.RemoteHandle ?? Guid.Empty
         };
         if (mapped is not null && request.Operation == "Close")
         {
             if (!handles.TryRemove(request.Handle, out _))
                 throw new RemoteException("InvalidHandle");
-            try { return await Forward(target, forwarded, mapped.Generation, route.Identity, linked.Token); }
+            try { return await Forward(route, forwarded, mapped.Generation, linked.Token); }
             catch (Exception ex) when (ex is OperationCanceledException || ex is RemoteException remote &&
                 (remote.Code is "Timeout" or "OutcomeUnknown" || IsTemporaryDisconnect(remote.Code)))
             {
@@ -546,9 +656,9 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         }
         if (request.Operation == "Open" && !target.DeferredCloses.IsEmpty)
             await ReleaseDeferredClosesAsync(target, linked.Token);
-        var reply = await Forward(target, forwarded, mapped?.Generation, route.Identity, linked.Token);
+        var reply = await Forward(route, forwarded, mapped?.Generation, linked.Token);
         return request.Operation == "Open" && reply.Response.Handle != Guid.Empty
-            ? RetainHandle(target, route.Identity, request.Path, reply) : reply;
+            ? RetainHandle(route, reply) : reply;
     }
 
     // Windows abandons its local handle after Close even when the server was unreachable.
@@ -559,10 +669,10 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         lock (routeGate)
         {
             if (disposed != 0 || target.Removed != 0 || target.VerificationToken.IsCancellationRequested ||
-                target.Identity != handle.Identity || target.CloseGeneration > handle.Generation || RetiresLease(target.Status.Error))
+                target.Identity != handle.Route.Identity || target.CloseGeneration > handle.Generation || RetiresLease(target.Status.Error))
                 return;
             AdvanceCloseGeneration(target, handle.Generation);
-            var close = new DeferredClose(handle.RemoteHandle, handle.Generation, handle.Identity);
+            var close = new DeferredClose(handle.RemoteHandle, handle.Generation, handle.Route);
             if (target.DeferredCloses.ContainsKey(close))
                 return;
             if (target.DeferredCloses.Count < MaximumDeferredCloses)
@@ -609,8 +719,8 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
                         return;
                     try
                     {
-                        await Forward(target, new() { Operation = "Close", Handle = close.Handle },
-                            close.Generation, close.Identity, cancellation);
+                        await Forward(close.Route, new() { Operation = "Close", Handle = close.Handle, FileRoot = close.Route.FileRoot },
+                            close.Generation, cancellation);
                     }
                     catch (RemoteException ex) when (ex.Code == "InvalidHandle") { } // Already closed, or the lease ended.
                     target.DeferredCloses.TryRemove(close, out _);
@@ -624,31 +734,34 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         }
     }
 
-    private RemoteReply RetainHandle(Target target, string? identity, string path, RemoteReply reply)
+    private RemoteReply RetainHandle(Route route, RemoteReply reply)
     {
         var local = Guid.NewGuid();
         lock (routeGate)
         {
-            if (Volatile.Read(ref target.Removed) != 0 || Volatile.Read(ref disposed) != 0 ||
-                target.Identity != identity)
+            var mapped = new Handle(route, reply.Response.Handle, reply.Generation);
+            if (!route.Current || Volatile.Read(ref disposed) != 0)
+            {
+                if (mapped.RemoteHandle != Guid.Empty) RememberClose(mapped);
                 throw new RemoteException("InvalidHandle");
-            if (!handles.TryAdd(local, new(target, reply.Response.Handle, reply.Generation, NormalizePath(path)[0], identity)))
-                throw new IOException("Cannot retain file handle.");
+            }
+            if (!handles.TryAdd(local, mapped)) throw new IOException("Cannot retain file handle.");
         }
         return new(reply.Response with { Handle = local }, reply.Generation);
     }
 
-    private async Task<RemoteReply> Forward(Target target, RpcRequest request, long? generation, string? routeIdentity, CancellationToken token)
+    private async Task<RemoteReply> Forward(Route route, RpcRequest request, long? generation, CancellationToken token)
     {
-        if (Volatile.Read(ref target.Removed) != 0 || target.Identity != routeIdentity)
+        var target = route.Server;
+        if (request.Operation == "Close" ? !route.HostCurrent : !route.Current)
             throw new RemoteException("InvalidHandle");
         try
         {
             // The socket may reconnect to a different identity while this request is queued.
             var result = target.Connection is RemoteConnection remote
-                ? await remote.CallForIdentityAsync(request, generation, routeIdentity, token)
+                ? await remote.CallForIdentityAsync(request, generation, route.Identity, token)
                 : await target.Connection.CallAsync(request, generation, token);
-            if (Volatile.Read(ref target.Removed) != 0 || target.Identity != routeIdentity)
+            if (request.Operation is "Open" or "Close" ? !route.HostCurrent : !route.Current)
                 throw new RemoteException("InvalidHandle");
             // Existing IO can complete after another request detects a disconnect.
             // Only a fresh successful probe may restore an offline root folder.
@@ -658,7 +771,9 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
             "PendingApproval" or "EnrollmentReplaced" or "InviteRequired" or "InvalidInvite" or "InviteUnsupported" or
             "HybridUnavailable" or "ServerLinkRequired")
         {
-            MarkUnavailable(target, ex.Code);
+            // A disconnected publisher does not take its hosting server offline.
+            if (route.Publisher == null || !IsTemporaryDisconnect(ex.Code))
+                MarkUnavailable(target, ex.Code);
             throw;
         }
         catch (CryptographicException ex)
@@ -670,7 +785,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
         finally { RefreshRoutes(); }
     }
 
-    private RpcResponse Namespace(RpcRequest request, Target? target)
+    private RpcResponse Namespace(RpcRequest request, Route? target)
     {
         var entry = DirectoryEntry(target?.Name ?? "");
         switch (request.Operation)
@@ -722,7 +837,7 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
                     More = request.Offset + entries.Count < visible.Length
                 };
             case "Space":
-                var selected = target is null ? CurrentRoutes.Entries.Select(entry => entry.Server) : new[] { target };
+                var selected = target is null ? CurrentRoutes.Entries.Where(r => r.Publisher == null).Select(r => r.Server) : new[] { target.Server };
                 long free = 0, total = 0;
                 foreach (var server in selected.Where(server => Volatile.Read(ref server.Status).Connected))
                 {
@@ -749,18 +864,20 @@ public sealed class MultiServerConnection : IRemoteConnection, IDisposable
     private static RemoteEntry DirectoryEntry(string name) => new(name, FileAttributes.Directory,
         0, NamespaceTime, NamespaceTime, NamespaceTime, NamespacePermissions);
 
-    private (Target? Server, string Path, string? Identity) Parse(string path)
+    private (Route? Route, string Path) Parse(string path)
     {
         var parts = NormalizePath(path);
         if (parts.Length == 0)
-            return (null, "/", null);
+            return (null, "/");
         var snapshot = CurrentRoutes;
         if (snapshot.Conflicts.Contains(parts[0]))
             throw new RemoteException("ServerIdentityConflict");
-        if (!snapshot.Names.TryGetValue(parts[0], out var route))
+        if (!snapshot.Names.TryGetValue(parts[0], out var route) || !route.Current)
             throw new RemoteException("NotFound");
-        return (route.Server, parts.Length == 1 ? "/" : "/" + string.Join('/', parts.Skip(1)), route.Identity);
+        return (route, RelativePath(parts));
     }
+
+    private static string RelativePath(string[] parts) => parts.Length <= 1 ? "/" : "/" + string.Join('/', parts.Skip(1));
 
     private static string[] NormalizePath(string path)
     {

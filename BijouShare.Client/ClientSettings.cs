@@ -429,8 +429,12 @@ public sealed partial class ClientSettings
             var hidden = owner?.HiddenChildren.Add(removed.TrustedServerId!) == true;
             Servers.RemoveAt(index);
             var previous = JoinedVpns;
+            var previousSharing = Sharing;
             if (!Servers.Any(s => s.TrustedServerId == removed.TrustedServerId))
+            {
                 JoinedVpns = previous.Where(v => v.ServerId != removed.TrustedServerId).ToList();
+                Sharing = Sharing.Forget(removed.TrustedServerId!);
+            }
             try
             {
                 if (SettingsPath is not null)
@@ -439,6 +443,7 @@ public sealed partial class ClientSettings
             catch
             {
                 JoinedVpns = previous;
+                Sharing = previousSharing;
                 if (hidden) owner!.HiddenChildren.Remove(removed.TrustedServerId!);
                 Servers.Insert(index, removed);
                 throw;
@@ -550,6 +555,7 @@ public sealed partial class ClientSettings
         if (Performance == null) throw new InvalidDataException("Missing performance settings.");
         Performance.Validate();
         ValidateNetworkListeners();
+        Sharing.Validate();
         ValidatePrinters();
         if (Servers is null || Servers.Count > 64 || Servers.Any(server => server is null))
             throw new InvalidDataException("Configure at most 64 non-null servers.");

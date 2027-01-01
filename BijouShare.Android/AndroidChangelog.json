@@ -1,5 +1,55 @@
 [
   {
+    "version": "3.1.6",
+    "changes": [
+      "Canceling the trusted device picker keeps your previous Data Drop acceptance setting.",
+      "Changing the destination or turning off receiving cancels unfinished deliveries to the old location. Expired requests no longer leave approval notifications behind."
+    ]
+  },
+  {
+    "version": "3.1.5",
+    "changes": [
+      "Tap a completed Data Drop notification to open the saved file in its usual app. Each file gets its own notification, including files with the same name.",
+      "Requests that still need approval continue to open the Data Drop screen.",
+      "Fixed a layout issue that hid the Set up device button on new installations."
+    ]
+  },
+  {
+    "version": "3.1.4",
+    "changes": [
+      "Compatible with the new server-local listener for services published by Windows devices. Your existing Android listeners and permissions stay the same."
+    ]
+  },
+  {
+    "version": "3.1.3",
+    "changes": [
+      "Server and device folders now use the first 8 characters of the fingerprint in BijouShare and the Android file picker. Saved connections keep their full fingerprints."
+    ]
+  },
+  {
+    "version": "3.1.2",
+    "changes": [
+      "Find shared files under the device that hosts them, alongside the server at the top of each drive. Requires an updated server.",
+      "Both BijouShare and the Android file picker show a fingerprint suffix on folder names."
+    ]
+  },
+  {
+    "version": "3.1.1",
+    "changes": [
+      "Data Drop sends each selection once, continues after declined or unsupported files and reports individual results.",
+      "Accept a group of incoming files from the same sender together.",
+      "Hosted files stay available during encryption key changes with an updated server. Changing Data Drop settings no longer restarts your shared folders."
+    ]
+  },
+  {
+    "version": "3.1.0",
+    "changes": [
+      "Send files to online devices through Data Drop from BijouShare or the Android Share menu.",
+      "Choose Downloads or another destination before enabling receiving. Review files individually or choose which senders to trust.",
+      "Offer read-only files or folders from the Android picker to a server. The server administrator chooses which items to share with groups."
+    ]
+  },
+  {
     "version": "3.0.7",
     "changes": [
       "BijouShare can now download signed Android updates from your connected servers. Review what changed before confirming installation in Android.",

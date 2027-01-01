@@ -94,6 +94,9 @@ public sealed record RelayFrame(byte[] Data, bool End = false)
 // The server derives group permissions from the authenticated device. RPCs cannot select an identity.
 public sealed record RpcRequest
 {
+    // Full identity of the selected filesystem namespace. Omitted by legacy clients.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FileRoot { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AcceptCompression { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -171,6 +174,10 @@ public sealed record RpcRequest
     public long OutcomeId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool RecoveryAttempt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PublisherVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid DropCommand { get; init; }
     [JsonIgnore]
     public bool TracksOutcome => Operation is "Open" or "Write" or "Flush" or "Resize" or "Allocate" or "Attributes"
         or "Times" or "Move" or "Lock" or "Unlock" or "Cleanup" or "Close";
@@ -261,6 +268,17 @@ public sealed record RpcRequest
 
     public void Validate()
     {
+        if (FileRoot != null)
+        {
+            ServerIdentityNaming.ValidateId(FileRoot);
+            if (Operation is "Ping" or "ListNetworkServices") throw new ArgumentException("Unexpected file root.");
+        }
+        if (Operation?.StartsWith("Drop", StringComparison.Ordinal) == true)
+        {
+            PeerProtocol.CheckDrop(this);
+            return;
+        }
+        if (DropCommand != Guid.Empty || PublisherVersion != 0) throw new ArgumentException("Invalid sharing fields.");
         if (AcceptCompression || FileCompression && Operation != "Read" ||
             BypassReadCache && (Operation != "Read" || ArchiveReadAhead) ||
             BrotliLength != 0 && (Operation != "Write" || !FilePayload.ValidSizes(DataCount, BrotliLength)) ||
@@ -375,8 +393,12 @@ public sealed record RpcResponse
     public bool ArchiveReadAhead { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SupportsNetworkServices { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsFileRoots { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NetworkServiceDescriptor[]? NetworkServices { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PublishedFileRoot[]? PublishedRoots { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public NetworkServiceAccess NetworkAccess { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

@@ -119,6 +119,7 @@ internal static class ClientSetupSelfTests
         var cli = ClientCommandLine.Parse(["--data-dir", Path.GetFullPath("artifacts"), "--probe", pinnedLink]);
         check(cli.Link?.InviteCode == code && cli.Link.TrustedServerId == fingerprint && cli.Link.ToStringWithInvite() == pinnedLink &&
             cli.Command == ClientCommand.Probe, "Probe and local activation retain the full server trust anchor carried by an invite");
+        Invalid("wad://host:7443/" + fingerprint[..ServerIdentityNaming.FolderIdLength]);
         Invalid("wad://host:7443/" + fingerprint[..16]);
         Invalid("wad://host:7443/" + fingerprint.ToUpperInvariant());
         try

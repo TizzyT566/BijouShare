@@ -304,6 +304,10 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
         }
         Confirm-Check ($files.Where({ $_.FileName -match '\.(msi|sys)$' }).Count -eq 0) 'The automatic client update contains no driver installer or driver'
         Confirm-Check ($files.Where({ $_.FileName -match '(\.apk|AndroidUpdate\.sig)$' }).Count -eq 0) 'The Android update is only packaged on the server'
+        $sender = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead((Join-Path $published 'BijouShare.SendTo.exe')))
+        try {
+            Confirm-Check ($sender.PEHeaders.PEHeader.Subsystem -eq 'WindowsGui') 'Explorer Send To runs without a console window'
+        } finally { $sender.Dispose() }
         Confirm-Check ((Get-FileHash -LiteralPath (Join-Path $published 'wintun.dll')).Hash -eq
             'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE' -and
             (Test-Path -LiteralPath (Join-Path $published 'Wintun-LICENSE.txt') -PathType Leaf)) 'Pinned AMD64 Wintun and license'

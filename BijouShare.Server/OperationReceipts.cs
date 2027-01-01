@@ -7,7 +7,7 @@ namespace BijouShare.Server;
 internal sealed class OperationReceipts
 {
     private const int Capacity = 128;
-    private readonly Dictionary<long, (long Revision, RpcResponse Result)> recent = new();
+    private readonly Dictionary<long, (long Revision, string? FileRoot, RpcResponse Result)> recent = new();
     private readonly Queue<long> order = new();
     private readonly object gate = new();
     private long discardedThrough;
@@ -23,7 +23,7 @@ internal sealed class OperationReceipts
         {
             if (recent.TryGetValue(id, out var receipt))
             {
-                if (request.Operation != "GetOutcome" && !request.RecoveryAttempt)
+                if (request.FileRoot != receipt.FileRoot || request.Operation != "GetOutcome" && !request.RecoveryAttempt)
                     return RpcResponse.Fail("InvalidParameter");
                 return receipt.Revision == revision ? receipt.Result : RpcResponse.Fail("OutcomeUnknown");
             }
@@ -53,16 +53,16 @@ internal sealed class OperationReceipts
             order.Enqueue(id);
             // Record the attempt before touching the filesystem. An unexpected exception must
             // never look like proof that an append, rename or delete did not take place.
-            recent.Add(id, (revision, RpcResponse.Fail("OutcomeUnknown")));
+            recent.Add(id, (revision, request.FileRoot, RpcResponse.Fail("OutcomeUnknown")));
             try
             {
                 var result = execute();
-                recent[id] = (revision, result);
+                recent[id] = (revision, request.FileRoot, result);
                 return result;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
-                recent[id] = (revision, RpcResponse.Fail(FileService.ErrorCode(ex)));
+                recent[id] = (revision, request.FileRoot, RpcResponse.Fail(FileService.ErrorCode(ex)));
                 throw;
             }
         }

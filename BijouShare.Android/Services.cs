@@ -69,6 +69,7 @@ internal static class Services
     public static void Apply(Context context, bool resumeVpn = true)
     {
         var data = Phone.Client.Current;
+        DataDrops.Apply(context, data);
         foreach (var stale in Ports.Keys.Except(data.Listeners)) Ports.TryRemove(stale, out _);
         foreach (var stale in Tunnels.Keys.Except(data.Networks)) Tunnels.TryRemove(stale, out _);
         var relay = new Intent(context, typeof(PortService));

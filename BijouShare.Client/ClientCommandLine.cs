@@ -123,11 +123,11 @@ internal sealed class ClientCommandLine
 
           --server HOST [--port 7443] [--name DEVICE] [--mount N:\]
               Create/reuse this device identity, add/update a server, and connect.
-              The primary drive contains folders such as N:\ServerName_First16IdCharacters\Share.
-              Each server supplies its current display name when the client connects.
+              Server and device folders appear side by side, e.g. N:\Archive_838cff90\Team.
+              The suffix uses the first eight characters of the server or device fingerprint.
               New devices need a valid invite when invite-only enrollment is enabled.
               Otherwise a connection link can request manual approval on the server's Devices page.
-              Approved servers appear under the shared drive; subsequent starts reuse this configuration.
+              Subsequent starts reuse this configuration.
           --probe [--server HOST] [--port 7443]
               Report approval status and authorized shares for every configured server without mounting.
           --server-id FULL-FINGERPRINT

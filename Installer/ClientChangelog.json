@@ -1,5 +1,84 @@
 [
   {
+    "version": "3.1.6",
+    "changes": [
+      {
+        "title": "See which files still need attention",
+        "description": "Data Drop shows how many files are queued, pending and delivered. After a partial transfer, only files without a delivery confirmation stay selected. Check with the recipient before retrying."
+      },
+      {
+        "title": "Change receiving settings without interrupting sends",
+        "description": "Outgoing transfers continue when you change your destination folder or turn off receiving. Files waiting to start return to manual review if you remove trust for the sender."
+      }
+    ]
+  },
+  {
+    "version": "3.1.5",
+    "changes": [
+      {
+        "title": "Send files in the background",
+        "description": "Using Send to in File Explorer no longer opens a Command Prompt window. Data Drop notifications still appear in the corner of your screen, without a warning triangle."
+      }
+    ]
+  },
+  {
+    "version": "3.1.4",
+    "changes": [
+      {
+        "title": "Use a published service on the server PC",
+        "description": "A server administrator can now give apps on that PC access to a service you publish. The optional listener uses 127.0.0.1 and supports TCP, UDP or both. Other BijouShare devices still need their group permissions."
+      }
+    ]
+  },
+  {
+    "version": "3.1.3",
+    "changes": [
+      {
+        "title": "Shorter folder names",
+        "description": "Server and device folders now end with the first 8 characters of their fingerprint. Update saved paths and shortcuts to these folders. Existing connections and access permissions are unchanged."
+      }
+    ]
+  },
+  {
+    "version": "3.1.2",
+    "changes": [
+      {
+        "title": "Find files by device",
+        "description": "With an updated server, each device sharing files has its own folder at the top of the drive, alongside the server. Update shortcuts to client-hosted files to use their new paths."
+      }
+    ]
+  },
+  {
+    "version": "3.1.1",
+    "changes": [
+      {
+        "title": "Keep shared items connected",
+        "description": "With an updated server, client-hosted files and services reconnect during routine key changes. Open files and TCP streams can survive brief interruptions. Changing Data Drop settings no longer restarts your published shares."
+      },
+      {
+        "title": "Send multiple files reliably",
+        "description": "Send to and the client console keep going when a file is skipped or declined and report which files were delivered. Review incoming files together by sender. Interrupted acknowledgements can be retried without delivering the same file twice."
+      }
+    ]
+  },
+  {
+    "version": "3.1.0",
+    "changes": [
+      {
+        "title": "Send files with Data Drop",
+        "description": "Send files from the client console or File Explorer’s Send to menu. Online recipients appear when both devices have access to the same Data Drop."
+      },
+      {
+        "title": "Choose who can send you files",
+        "description": "Receiving starts off. Confirm Downloads or another folder, then approve each file, trust selected devices by fingerprint or accept from everyone with access."
+      },
+      {
+        "title": "Share from this PC",
+        "description": "Offer read-only files, folders and drives, TCP or UDP services, and printers to your server. A server administrator publishes each item and manages access through groups. Keep the client running while sharing."
+      }
+    ]
+  },
+  {
     "version": "3.0.7",
     "changes": [
       {

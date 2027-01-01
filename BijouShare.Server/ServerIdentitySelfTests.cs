@@ -30,7 +30,7 @@ internal static class ServerIdentitySelfTests
         var reloaded = new StateStore(options);
         check(firstId == ServerIdentityNaming.Id(Convert.FromBase64String(firstPublic), kemPublic) &&
             reloaded.ServerId == firstId && reloaded.ServerPublicKey == firstPublic && reloaded.ServerName == "DarkArchives" &&
-            reloaded.ServerFolderName == "DarkArchives_" + firstId[..16] &&
+            reloaded.ServerFolderName == "DarkArchives_" + firstId[..8] &&
             reloaded.VerifyAdmin("admin", "Server-identity-test-password-42!"),
             "Administrator initialization persists the chosen name and the fingerprint of both server identity keys");
         reloaded.InitializeAdmin("admin", "Server-identity-reset-password-42!");
@@ -42,7 +42,7 @@ internal static class ServerIdentitySelfTests
         check(renamed.ServerId == firstId && renamed.ServerName == "DarkArchives-2" && renamed.ServerPublicKey == firstPublic &&
             renamed.Read(state => state.ProtectedServerPrivateKey.SequenceEqual(firstPrivate) && state.ProtectedServerMlKemSeed.SequenceEqual(kemSeed)) &&
             renamed.ServerId == ServerIdentityNaming.Id(Convert.FromBase64String(firstPublic), kemPublic) &&
-            renamed.ServerFolderName == "DarkArchives-2_" + renamed.ServerId[..16],
+            renamed.ServerFolderName == "DarkArchives-2_" + renamed.ServerId[..8],
             "An administrator rename updates the folder label while retaining the fingerprint and both private keys");
         foreach (var invalid in new[] { "", " name", "name ", "Dark_Archives", "Dark.Archives", "Dark Archives", "Dark/Archives", "é", "a\n", new string('a', 101) })
             Reject(() => StateStore.ValidateServerName(invalid));

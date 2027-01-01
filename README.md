@@ -20,20 +20,41 @@ The BijouShare **2.0.14** consoles are shown below with sample devices and share
 
 ## Features
 
+### Data Drop
+
+Send files to other devices without mounting a shared folder. In the server console, add a **Data Drop** under **Shares**. In **Groups**, allow **Send and receive files** for the groups that should participate. Devices can belong to different groups as long as both have access to the same drop. An explicit deny wins.
+
+1. On the receiving device, choose **Downloads** or another destination and enable receiving. Each file needs approval by default. To accept automatically, trust specific sender fingerprints on that server or choose all senders with access.
+2. On Windows, choose files in **Data Drop** or right-click them in Explorer and use **Send to**. On Android, use **Share → BijouShare Data Drop** or open **Data Drop & sharing** in the app. Sending works with receiving turned off.
+3. Select an online recipient. The server relays the file over two encrypted connections and checks both devices’ access throughout the transfer. The server can read the contents. There is no offline mailbox. Keep both clients online until delivery finishes. When sending multiple files, a declined or unreadable item does not cancel the remaining files. Check the summary before retrying.
+
+### Share from a client
+
+- In [Windows **Shared by me**](docs/windows-sharing.md), offer a local file, folder, drive, TCP or UDP service, or supported printer. [Android **Share from this device**](docs/android.md#share-files-from-android) offers the files and folder trees Android allows you to select, including accessible removable storage.
+- In the server console, open **Shares**, add **From a device**, verify the publishing device’s fingerprint, and choose an offered item. Review group permissions, including **All (built-in)**, before enabling it. The server relays requests to the connected publisher. The publisher needs no inbound port.
+- Client-hosted files are read-only for every group. Services use send and receive permissions, and printers use print permission. Publish only to a server you trust. Its administrator controls which devices can use the item. Withdraw it from the publishing client to stop serving it.
+
+### Server applications
+
+Use [**Administration → Applications**](docs/applications.md) to start local programs with the Windows server, monitor exits, configure restart arguments, and stop or restart a program. A stop can last indefinitely, until a timer expires, until server restart, or until another supervised program runs. The server reports duplicate instances and can stop eligible duplicates if you enable that option.
+
+The server verifies the approved SHA3-256 hash before launch. Keep the executable, dependencies, and configuration outside writable shares. The hash covers the executable alone. Programs run under the server account and the installed service has no interactive desktop. Device connections cannot control applications.
+
 ### Windows drives and file operations
 
 - **Share a file, folder, or entire drive.** Give each share a display name and enable or disable it from the server console.
 - **Use fixed drive letters in Explorer and Windows apps.** Client setup starts with zero drives. Choose a letter and a name for each drive, then add its servers. Rename a drive in File Explorer or on its tab in the client console. Existing drives keep the name BijouShare until you rename them.
-- **Browse several servers on one drive.** Each server gets a folder named `ServerName_First16FingerprintCharacters`, with its shares underneath.
+- **Browse files by host.** Each drive lists servers and devices sharing files side by side. Folders use `Name_First8FingerprintCharacters` on Windows and Android.
 - **Manage files in place.** Browse and copy files, create folders, edit or resize files, rename items, and delete them according to the device’s permissions. Applications can also read and set supported attributes and timestamps.
 - **Coordinate simultaneous access.** Multiple readers can open a file. The server allows one writable handle per file, honors Windows sharing flags, and supports byte-range locks.
 
 ### Network services
 
 - **Share a TCP or UDP endpoint.** In the server console, open **Shares → Add share → Network service**. Enter a name, the destination host and port as seen from the server, and **TCP**, **UDP**, or **Both**. Network services appear in the client console, separate from File Explorer. Check the destination carefully. The relay connects from the server and can reach private services, including its own admin console, even if a hostname starts resolving to a local address later.
+- **Use a client-published service on the server PC.** Under **Shares**, add a network service **From a device** or edit an existing one. In **Advanced settings**, turn on **Listen on this server**. Keep the device’s original port or choose a free one. Any user or app on the server PC can then connect to `127.0.0.1` on that port. See [server listener settings](docs/windows-sharing.md#use-a-published-service-on-the-server-pc).
 - **Grant each direction separately.** In **Groups**, add a rule for the service. **Send** allows the client to send to the destination. **Receive** allows the destination to reply or send data to the client. Request-and-response services usually need both. Explicit denies take precedence across groups, including Administrator. A rule on the built-in **All** share can grant these directions for current and future services.
 - **Choose a local port per service.** In the client console, open **Network services**, enter an unused local port, and select **Start listener**. Point your app at `127.0.0.1` on that port. For example, a TCP service exported on port 8080 can listen locally on 18080. With **Both**, the same local port must be available for both protocols. Choose **Stop listener** to release the port or change it.
-- **Keep listeners private across sign-ins.** Enabled services and port choices are saved in your Windows profile. Before opening a port, the installed client service uses Windows Filtering Platform rules to restrict that port to your account’s security identifier (SID). Apps running as your account can use the listener. Windows blocks other accounts’ TCP connections and UDP traffic, including replies. If Windows cannot apply the rules, the port stays closed.
+- **Keep Windows client listeners private across sign-ins.** Enabled services and port choices are saved in your Windows profile. Before opening a port, the installed client service uses Windows Filtering Platform rules to restrict that port to your account’s security identifier (SID). Apps running as your account can use the listener. Windows blocks other accounts’ TCP connections and UDP traffic, including replies. If Windows cannot apply the rules, the port stays closed.
 - **Stream an RTSP camera or NVR.** Share the camera's RTSP port over TCP with **Send** and **Receive**. Choose **RTSP over TCP** (interleaved RTP) in your player so control, audio and video travel on one connection. For a listener on 18554, use `rtsp://127.0.0.1:18554/` followed by the camera's usual stream path. A single shared port cannot forward dynamically negotiated RTP or RTCP ports. A server that only supports separate UDP media needs a different setup.
 - **Monitor connections.** Click a running listener's address to copy it. Each listener shows its connections, reconnects in progress, successful resumes and any datagrams dropped by its local queue. Counts reset when the listener restarts. After an interruption, TCP resumes at the last complete delivery. UDP keeps its target-facing source port, but packets in flight can be lost.
 - **Use UDP with local apps.** Each UDP app registers its local endpoint by sending a datagram to the listener. For receive-only access, its registration datagram stays on the client.
@@ -157,7 +178,7 @@ flowchart LR
     S -->|Print permission| Q["Server printer and driver"]
 ```
 
-**Version 3.0.7** adds Android updates to the server installer alongside Windows client updates. Install the new Android APK over the current app once to get future updates through BijouShare. Disk and RAM caching, per-share compression and adaptive prefetching remain off by default. The offline x64 client installer includes Dokan, and signed client updates delivered by connected servers leave the installed driver alone.
+**Version 3.1.6** tracks multi-file Data Drops in the Windows console and keeps unconfirmed files selected for review. The server refreshes published share status automatically. Android clears stale approval notifications and keeps your settings if you cancel the trusted device picker. If upgrading from before 3.1.3, update saved paths and shortcuts to use the eight-character fingerprint suffix. The server installer carries both Windows and Android client updates. The offline x64 client installer includes Dokan, and signed client updates delivered by connected servers leave the installed driver alone.
 
 **Use 2.9.0 or later on both endpoints for live stream recovery.** Earlier versions can still connect, but both ends must negotiate relay resumption to keep streams open during key rotation. Saved VPN joins from 2.8.3 and 2.8.4 carry over. When upgrading from an earlier version, join each VPN once to save it for future restarts and updates. The existing v7 file and network protocol remains compatible. Back up server state before upgrading. Servers with VPNs or VPN rules use schema 11, which earlier releases cannot load. Upgrading from 2.8.0 clears the old VPN port rules and keeps the shares. VPNs covered by a previous deny are switched off for review. Recreate the desired VPN rules in Groups before re-enabling those shares. Printer discovery requires support for the new raster protocol. There is no legacy print fallback. Existing device keys, server fingerprints, links and enrollments stay valid. Plan for a server restart and reopen active files after upgrading.
 
@@ -171,9 +192,11 @@ Both handshake and manual enrollment limits count the observed IPv4 address or I
 
 **Access and concurrent use.** Devices inherit access through their groups. The server checks the applicable share and path rules for each operation. On non-VPN shares an explicit deny overrides an allow, including a grant from the permanent **Administrator** group. The server service also needs the Windows permissions required for the operation. Multiple readers can open a file, and the server allows one writable handle at a time, subject to Windows sharing flags.
 
-**Drive layout and reconnection.** Each server appears as a folder named after the server and the first 16 characters of its fingerprint, for example `N:\North-Archive_838cff90d76c4ed0\Projects`. After wake, the client keeps the folder visible briefly while it reconnects. If the server stays offline, the client hides its folder and keeps the drive mounted. The folder returns automatically when the server reconnects. Open files remain usable when the original file session resumes.
+**Drive layout and reconnection.** Windows Explorer, the Android app and the Android file picker show a folder for each server and each device with visible file shares. For example, `N:\North-Archive_838cff90\Projects` and `N:\Work PC_a52c299e\Photos` sit on the same drive. The suffix is the first eight characters of the host’s fingerprint. When two servers expose the same device, a `(via ServerName_id)` suffix distinguishes their routes. The server still relays access and applies its own permissions.
 
-**Network service transport.** Each local TCP connection or UDP peer gets a dedicated authenticated connection to the same BijouShare server port. The client selects a share by ID. The server looks up the configured destination, checks the device’s permissions, and opens a socket to that endpoint. UDP datagrams keep their message boundaries across the encrypted TCP connection. Encryption between the server and the destination depends on the service’s own protocol. Removing access closes the affected connections. During key changes or brief outages, the client has nine seconds to reauthenticate and resume. The server holds the original target socket for up to twelve seconds while detached. A long outage, server restart, expired ticket or closed target requires the application to reconnect. Profiles with zero drives can connect using **Network services → Connect a server**.
+After wake, the client keeps the folder visible briefly while it reconnects. If the server stays offline, the client hides its folder and keeps the drive mounted. The folder returns automatically when the server reconnects. Open files remain usable when the original file session resumes.
+
+**Network service transport.** Each client TCP connection or UDP peer gets a dedicated authenticated connection to the same BijouShare server port. The client selects a share by ID. The server looks up the configured destination, checks the device’s permissions, and opens a socket to that endpoint for server-hosted services. For a client-published service, the publishing device opens the destination socket. A server app can also reach that device through an optional IPv4 loopback listener. UDP datagrams keep their message boundaries across the encrypted TCP connection. Encryption on the final hop to the destination depends on the service’s own protocol. Removing access closes the affected connections. During key changes or brief outages, the client has nine seconds to reauthenticate and resume. The server holds the original target socket for up to twelve seconds while detached. A long outage, server restart, expired ticket or closed target requires the application to reconnect. Profiles with zero drives can connect using **Network services → Connect a server**.
 
 **VPN transport.** Each joined VPN uses an authenticated v7 TCP connection for DHCP, router services, broadcasts, pings and regular traffic. Eligible unicast UDP packets up to 1,280 bytes including the inner IP header can travel independently over encrypted UDP, so a lost game update need not delay the next one. The server decrypts each packet, applies the same lease and port rules, and re-encrypts it for the recipient. Each client proves UDP reachability separately. If those checks lapse for 1.25 seconds, new traffic falls back to encrypted TCP while checks continue. Packets in flight can be lost. The adapter stays up across brief outages and key renewals when the lease stays the same.
 
@@ -205,11 +228,11 @@ The service verifies the release signature and package digest before staging and
 
 ## Setup
 
-1. **Install the server.** On the host PC, run `BijouShare.Server-3.0.7-win-x64-Setup.exe` and approve elevation. Enter a server name, a hostname or IP address clients can reach, a console administrator name and a password of at least 14 characters. Omit the scheme, port and path from the address. Choose the Windows service account separately. After installation, open **BijouShare Server** from the system tray and sign in with the console credentials.
+1. **Install the server.** On the host PC, run `BijouShare.Server-3.1.6-win-x64-Setup.exe` and approve elevation. Enter a server name, a hostname or IP address clients can reach, a console administrator name and a password of at least 14 characters. Omit the scheme, port and path from the address. Choose the Windows service account separately. After installation, open **BijouShare Server** from the system tray and sign in with the console credentials.
 2. **Publish a share.** Choose **Shares → Add share**, name the share, and enter its local path. Give the server's Windows account (by default, **LOCAL SERVICE**) the NTFS access it needs there. Under **Groups**, add a group and set its permissions for that share. [Changing the server service account](#changing-the-server-service-account)
 3. **Invite the client.** Under **Invites → Create invite**, select the group and set the use limit and expiration. Check the address in the generated link. You can change it for this invite alone. Send the complete link privately. It contains the server fingerprint and a code that approves the device.
-4. **Install the client.** Run `BijouShare.Client-3.0.7-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
-5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and browse to the server folder and share.
+4. **Install the client.** Run `BijouShare.Client-3.1.6-win-x64-Setup.exe` and approve elevation. Open **BijouShare Client** from the system tray or Start menu and choose a device name. Select **Add drive**, choose an unused letter, and enter a drive name.
+5. **Open the share.** Select that drive in the client sidebar, paste the invite under **Connect a server**, and click **Connect**. Once the status reads **Connected**, open the drive in File Explorer and open the folder for the server or device that hosts the share.
 
 For manual approval, open **Settings → Device enrollment**, turn off **Invite only**, and save. In step 3, send the connection link from **Overview → Connect a client → Copy link**. After the client connects, open **Devices**, choose its groups, and approve it. Turning **Invite only** back on pauses manual approval, including requests already waiting. Upgrades preserve your existing enrollment setting.
 
@@ -219,7 +242,7 @@ To change ports, open **Settings → Listening ports** on the server. The file s
 
 ### Link a child server
 
-1. Install 3.0.7 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
+1. Install 3.1.6 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
 2. On the parent, open **Federation → Invite a child server**. Enter the parent hostname reachable from the child, select the groups to export, then enter the child’s LAN and/or public address as reachable from clients. Both addresses are optional if you enable the relay. Use each server’s file service port.
 3. Create a single-use invitation and deliver it privately to the child operator. On the child, paste it under **Federation → Connect to a parent**. Confirm the full parent fingerprint with its owner. Leave Administrator trust off unless you intend to delegate full control.
 4. If approval is required, verify the child fingerprint on the parent before clicking **Approve**. On the child, open **Groups**, expand a group marked **Parent**, and add a rule for a child share. Alternatively, add an adopted device to a local group under **Devices**.
@@ -258,7 +281,7 @@ Unattended upgrades and repairs keep the current account. A fresh unattended ins
 To enter local administrator credentials without upgrading, finish active transfers and run this from the folder containing Server Setup.
 
 ```powershell
-.\BijouShare.Server-3.0.7-win-x64-Setup.exe /serviceaccount
+.\BijouShare.Server-3.1.6-win-x64-Setup.exe /serviceaccount
 ```
 
 Approve elevation and enter the Windows username and password. Setup suggests the built-in Administrator when it is enabled, including when it has been renamed. You can enter another local administrator. Setup checks that Windows permits a service logon, changes the account, restarts the server, and reports when it is running. The web console has its own administrator login.

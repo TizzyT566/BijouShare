@@ -1,5 +1,7 @@
 **/bin/
 **/obj/
+**/.nuget/packages/
+/.codex-attachments/
 .vs/
 .firecrawl/
 artifacts/

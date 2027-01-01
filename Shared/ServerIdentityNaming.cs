@@ -5,6 +5,8 @@ namespace BijouShare.Shared;
 public static class ServerIdentityNaming
 {
     public const int MaxNameLength = 100;
+    // For display only. Routes and trust decisions always use the complete fingerprint.
+    public const int FolderIdLength = 8;
     public static string ValidateName(string? name)
     {
         if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength ||
@@ -21,5 +23,7 @@ public static class ServerIdentityNaming
     }
     public static string Id(byte[] ecdhSpki, byte[] mlKemPublic) => DeviceIdentity.Id(ecdhSpki, mlKemPublic);
 
-    public static string FolderName(string name, string serverId) => ValidateName(name) + "_" + ValidateId(serverId)[..16];
+    public static string FolderId(string fingerprint) => ValidateId(fingerprint)[..FolderIdLength];
+
+    public static string FolderName(string name, string serverId) => ValidateName(name) + "_" + FolderId(serverId);
 }

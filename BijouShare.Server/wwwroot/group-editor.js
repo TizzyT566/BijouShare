@@ -34,6 +34,7 @@ function targetName(target) {
 
 const networkDirections = [{name: 'Send to service', value: 1}, {name: 'Receive from service', value: 2}];
 const printPermissions = [{name: 'Print documents', value: 1}];
+const dropPermissions = [{name: 'Send and receive files', value: 1}];
 function directionText(mask) {
   return networkDirections.filter(direction => mask & direction.value).map(direction => direction.name).join(', ') || 'None';
 }
@@ -43,6 +44,7 @@ function ruleSummary(rule, editing) {
     <div><small>Allow</small> ${escapeHtml(permissionText(scope.allow))}</div><div><small>Deny</small> ${escapeHtml(permissionText(scope.deny))}</div></li>`).join('') : '';
   const networkRule = share.kind === 'network' || share.isAggregate ? `<li><strong>${share.isAggregate ? 'Every network service' : 'Network service'}</strong><div><small>Allow</small> ${directionText(rule.networkAllow)}</div><div><small>Deny</small> ${directionText(rule.networkDeny)}</div></li>` : '';
   const printerRule = share.kind === 'printer' || share.isAggregate ? `<li><strong>${share.isAggregate ? 'Every shared printer' : 'Printer'}</strong><div><small>Allow</small> ${rule.printAllow ? 'Print documents' : 'None'}</div><div><small>Deny</small> ${rule.printDeny ? 'Print documents' : 'None'}</div></li>` : '';
+  const dropRule = share.kind === 'drop' || share.isAggregate ? `<li><strong>${share.isAggregate ? 'Every Data Drop' : 'Data Drop'}</strong><div><small>Allow</small> ${rule.dropAllow ? 'Send and receive' : 'None'}</div><div><small>Deny</small> ${rule.dropDeny ? 'Send and receive' : 'None'}</div></li>` : '';
   const vpnRules = (rule.vpnRules ?? []).map(row => `<li>
     <div><strong>${escapeHtml(row.name)}</strong>${share.isAggregate ? '<small>Every VPN</small>' : ''}</div>
     <div><strong>${protocolLabel(row.protocol)}</strong> · <small>Source</small> ${escapeHtml(row.sourcePort ?? 'Any')} → <small>Destination</small> ${escapeHtml(row.destinationPort ?? 'Any')}</div>
@@ -50,7 +52,7 @@ function ruleSummary(rule, editing) {
   return `<section class="group-rule" aria-label="${escapeHtml(targetName(share))} permissions">
     <div class="group-rule-heading"><h3>${icon(shareIcon(share.kind))}${escapeHtml(targetName(share))}${share.enabled ? '' : '<span class="pill off">Disabled</span>'}</h3>
     <div class="group-actions">${groupButton('edit-rule', 'Edit rule', {ruleId: rule.id, disabled: editing})}${groupButton('delete-rule', 'Delete rule', {ruleId: rule.id, disabled: editing})}</div></div>
-    <ul class="group-path-list">${fileRules}${networkRule}${printerRule}${vpnRules}</ul></section>`;
+    <ul class="group-path-list">${fileRules}${networkRule}${printerRule}${dropRule}${vpnRules}</ul></section>`;
 }
 
 function newVpnRow() {
@@ -114,12 +116,13 @@ function ruleOptions(items, id) {
   return items.map(item => `<option value="${escapeHtml(item.id)}"${item.id === id ? ' selected' : ''}>${escapeHtml(targetName(item))}${item.enabled === false ? ' (disabled)' : ''}</option>`).join('');
 }
 
-function permissionMatrix(scope, kind = 'file') {
-  const split = Math.ceil(state.permissions.length / 2);
-  const columns = kind === 'file' ? [state.permissions.slice(0, split), state.permissions.slice(split)]
-    : [kind === 'network' ? networkDirections : printPermissions];
+function permissionMatrix(scope, kind = 'file', readOnly = false) {
+  const rights = readOnly ? state.permissions.filter(item => item.value & 643) : state.permissions;
+  const split = Math.ceil(rights.length / 2);
+  const columns = kind === 'file' ? [rights.slice(0, split), rights.slice(split)]
+    : [kind === 'network' ? networkDirections : kind === 'drop' ? dropPermissions : printPermissions];
   return `<div class="group-matrix">${columns.map(permissions =>
-    `<table><caption class="sr-only">${({file: 'Path', network: 'Network', printer: 'Printer'})[kind]} permissions</caption><thead><tr><th scope="col">Permission</th><th scope="col">Allow</th><th scope="col">Deny</th></tr></thead><tbody>${permissions.map(permission => {
+    `<table><caption class="sr-only">${({file: 'Path', network: 'Network', printer: 'Printer', drop: 'Data Drop'})[kind]} permissions</caption><thead><tr><th scope="col">Permission</th><th scope="col">Allow</th><th scope="col">Deny</th></tr></thead><tbody>${permissions.map(permission => {
       const label = escapeHtml(permissionLabels[permission.name] ?? permission.name);
       return `<tr><th scope="row">${label}</th>${['allow', 'deny'].map(mask => `<td><input type="checkbox" name="${mask}" data-${kind}-permission value="${permission.value}" aria-label="${mask === 'allow' ? 'Allow' : 'Deny'} ${label}"${scope[mask] & permission.value ? ' checked' : ''}></td>`).join('')}</tr>`;
     }).join('')}</tbody></table>`).join('')}</div>`;
@@ -131,16 +134,18 @@ function ruleForm(groupId, edit) {
   const target = shares.find(share => share.id === edit.shareId);
   const invalidTarget = !target, aggregate = target?.isAggregate;
   const network = target?.kind === 'network', printer = target?.kind === 'printer', vpn = target?.kind === 'vpn';
+  const drop = target?.kind === 'drop', readOnly = target?.publisher && target.kind === 'filesystem';
   return `<form class="group-rule-form" data-group-form="rule" aria-label="${edit.existing ? 'Edit' : 'Add'} permission rule">
     <div class="group-rule-fields"><label>Share<select name="ruleShare" required>${invalidTarget ? '<option value="">Choose a share</option>' : ''}${ruleOptions(shares, edit.shareId)}</select></label></div>
-    ${network || printer || vpn ? '' : `<div class="group-scope-editor"><div class="group-scope-nav"><h3>Paths</h3><div class="group-scope-list" role="group" aria-label="Permission paths">${edit.scopes.map((item, index) =>
+    ${network || printer || vpn || drop ? '' : `<div class="group-scope-editor"><div class="group-scope-nav"><h3>Paths</h3><div class="group-scope-list" role="group" aria-label="Permission paths">${edit.scopes.map((item, index) =>
       `<button type="button" data-group-action="scope" data-scope-index="${index}" aria-pressed="${index === edit.index}"><strong>${escapeHtml(item.path || (aggregate ? 'Every file share root' : 'Share root'))}</strong><small>${item.inherit ? 'Includes descendants' : 'This path only'}</small></button>`).join('')}</div>${aggregate ? '' : groupButton('add-path', `${icon('plus')}Add path`)}</div>
     <div class="group-scope-fields"><div class="group-scope-heading">${aggregate ? '' : `<label>Relative path<input name="rulePath" value="${escapeHtml(scope.path)}" maxlength="2048" placeholder="Share root" spellcheck="false"></label>`}
     ${edit.scopes.length > 1 ? groupButton('remove-path', 'Remove path') : ''}</div><p class="hint">${aggregate ? 'These file permissions apply to every current and future file system share.' : 'Leave empty for the share root. Separate folders with /.'}</p>
     <label class="check"><input type="checkbox" name="descendants"${scope.inherit ? ' checked' : ''}>Include files and folders below this path</label>
-    <div class="group-presets" role="group" aria-label="Replace path permissions"><span>Presets</span>${[['read','Read only'],['write','Read and write'],['full','Full control'],['clear','Clear']].map(([value, label]) =>
+    <div class="group-presets" role="group" aria-label="Replace path permissions"><span>Presets</span>${[['read','Read only'],['write','Read and write'],['full','Full control'],['clear','Clear']].filter(([v]) => !readOnly || v === 'read' || v === 'clear').map(([value, label]) =>
       `<button type="button" data-group-action="preset" data-preset-value="${value}"${value === 'write' ? ' title="Includes creating and editing. Excludes delete and rename."' : ''}>${label}</button>`).join('')}</div>
-    ${permissionMatrix(scope)}</div></div>`}
+    ${permissionMatrix(scope, 'file', readOnly)}</div></div>`}
+    ${drop || aggregate ? `<div class="network-permissions"><h3>${aggregate ? 'All Data Drops' : 'Data Drop permissions'}</h3>${permissionMatrix(edit.drop, 'drop')}<p class="hint">Members can send files to devices that have enabled receiving in the same Data Drop.</p></div>` : ''}
     ${network || aggregate ? `<div class="network-permissions"><h3>${aggregate ? 'All network services' : 'Network permissions'}</h3>${aggregate ? '<p class="hint">These directions apply to every current and future network service independently of file permissions.</p>' : ''}${permissionMatrix(edit.network, 'network')}</div>` : ''}
     ${printer || aggregate ? `<div class="network-permissions"><h3>${aggregate ? 'All shared printers' : 'Printer permissions'}</h3>${permissionMatrix(edit.printer, 'printer')}</div>` : ''}
     ${vpn || aggregate ? vpnEditor(edit, target) : ''}
@@ -252,6 +257,7 @@ function startRule(key, rule) {
     shareId: rule?.shareId ?? (available.length === 1 && !available[0].isAggregate ? available[0].id : ''),
     allVpnRules: target?.isAggregate ? ports : [], vpnRules: target?.kind === 'vpn' ? ports : null,
     network: {allow: rule?.networkAllow ?? 0, deny: rule?.networkDeny ?? 0},
+    drop: {allow: Number(Boolean(rule?.dropAllow)), deny: Number(Boolean(rule?.dropDeny))},
     printer: {allow: Number(Boolean(rule?.printAllow)), deny: Number(Boolean(rule?.printDeny))}, scopes, index: 0};
 }
 
@@ -390,6 +396,7 @@ groupsContent.addEventListener('input', event => {
     case 'deny': {
       const bit = Number(input.value);
       const permissions = input.hasAttribute('data-network-permission') ? edit.network :
+        input.hasAttribute('data-drop-permission') ? edit.drop :
         input.hasAttribute('data-printer-permission') ? edit.printer : scope;
       permissions[input.name] = input.checked ? permissions[input.name] | bit : permissions[input.name] & ~bit;
       if (input.checked) {
@@ -435,8 +442,13 @@ groupsContent.addEventListener('submit', async event => {
       const file = target.kind === 'filesystem' || target.isAggregate ? {...first, additionalScopes} : {path: '', inherit: false, allow: 0, deny: 0, additionalScopes: []};
       const directions = target.kind === 'network' || target.isAggregate ? edit.network : {allow: 0, deny: 0};
       const print = target.kind === 'printer' || target.isAggregate;
+      const drop = target.kind === 'drop' || target.isAggregate;
+      if (target.publisher && target.kind === 'filesystem') {
+        for (const scope of [file, ...file.additionalScopes]) { scope.allow &= 643; scope.deny &= 643; }
+      }
       await api(`/rules/${edit.id}`, 'PUT', {id: edit.id, groupId: key, shareId: edit.shareId, ...file,
         networkAllow: directions.allow, networkDeny: directions.deny,
+        dropAllow: drop && Boolean(edit.drop.allow), dropDeny: drop && Boolean(edit.drop.deny),
         vpnRules: vpnPayload(edit, target),
         printAllow: print && Boolean(edit.printer.allow), printDeny: print && Boolean(edit.printer.deny)});
       message = 'Permissions saved.';

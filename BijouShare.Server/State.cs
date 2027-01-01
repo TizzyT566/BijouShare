@@ -35,6 +35,8 @@ public sealed record AccessRule(Guid Id, Guid GroupId, Guid ShareId, string Path
     public NetworkServiceAccess NetworkDeny { get; init; }
     public bool PrintAllow { get; init; }
     public bool PrintDeny { get; init; }
+    public bool DropAllow { get; init; }
+    public bool DropDeny { get; init; }
     public VpnPortRule[] VpnRules { get; init; } = [];
     public AccessScope[] AdditionalScopes { get; init; } = [];
     internal bool AppliesToShare(Guid id) => ShareId == id || ShareId == StateStore.AllSharesId;
@@ -105,6 +107,7 @@ public sealed class ServerState
     public List<NetworkServiceShare> NetworkServices { get; set; } = [];
     public List<PrinterShare> Printers { get; set; } = [];
     public List<VpnShare> Vpns { get; set; } = [];
+    public List<PeerShare> PeerShares { get; set; } = [];
     public List<AccessRule> Rules { get; set; } = [];
     public List<Device> Devices { get; set; } = [];
     public List<PendingDevice> PendingDevices { get; set; } = [];
@@ -134,6 +137,8 @@ public sealed partial class StateStore
     }
     internal CryptoSessionRegistry Sessions { get; }
     internal HotReadCache ReadCache { get; } = new();
+    private readonly Lazy<PublisherHub> publishers = new(() => new PublisherHub());
+    internal PublisherHub Publishers => publishers.Value;
 
     private readonly TimeProvider enrollmentClock;
     private DateTime EnrollmentNow => enrollmentClock.GetUtcNow().UtcDateTime;
@@ -387,6 +392,7 @@ public sealed partial class StateStore
             return "";
         if (shareId == AllSharesId)
             throw new ArgumentException("Choose an individual share to assign permissions to a named path.");
+        if (state.PeerShares.Any(x => x.Id == shareId && x.Source is { Kind: "File", Directory: true })) return relative;
         var share = state.Shares.SingleOrDefault(x => x.Id == shareId) ?? throw new ArgumentException("Unknown share.");
         if (File.Exists(share.LocalPath))
             throw new ArgumentException("A file share has only its root permission path.");
@@ -399,7 +405,8 @@ public sealed partial class StateStore
     }
     public Permission Permissions(Device device, Guid shareId, string relative) => Read(s =>
     {
-        if (!device.Enabled || !s.Shares.Any(share => share.Id == shareId && share.Enabled))
+        if (!device.Enabled || !s.Shares.Any(share => share.Id == shareId && share.Enabled) &&
+            !s.PeerShares.Any(x => x.Id == shareId && x.Enabled && x.Source?.Kind == "File"))
             return Permission.None;
         var allow = Administrator(s, device) ? Permission.FullControl : Permission.None;
         var deny = Permission.None;
@@ -615,6 +622,9 @@ public sealed partial class StateStore
             if (index < 0)
                 throw new ArgumentException("Only a blocked device can be removed. Refresh the device list.");
             var removed = s.Devices[index];
+            var withdrawn = s.PeerShares.Where(p => p.DeviceId == id).Select(p => p.Id).ToHashSet();
+            s.Rules.RemoveAll(r => withdrawn.Contains(r.ShareId));
+            s.PeerShares.RemoveAll(p => p.DeviceId == id);
             s.Federation.Devices.Remove(id);
             s.Federation.Active.Remove(id);
             s.Devices.RemoveAt(index);
@@ -802,9 +812,10 @@ public sealed partial class StateStore
         }
         foreach (var name in s.Groups.Select(x => x.Name).Concat(s.Shares.Select(x => x.Name)))
             ValidateName(name);
+        ValidatePeerShares(s);
         Unique(s.Groups.Select(x => x.Id), "group ID");
         Unique(s.Shares.Select(x => x.Id).Concat(s.NetworkServices.Select(x => x.Id)).Concat(s.Printers.Select(x => x.Id))
-            .Concat(s.Vpns.Select(x => x.Id)), "share ID");
+            .Concat(s.Vpns.Select(x => x.Id)).Concat(s.PeerShares.Select(x => x.Id)), "share ID");
         Unique(s.Rules.Select(x => x.Id), "rule ID");
         Unique(s.Rules.Select(x => (x.GroupId, x.ShareId)), "group/share permission assignment; edit the existing assignment to add a path");
         Unique(s.Devices.Select(x => x.Id).Concat(s.PendingDevices.Select(x => x.Id)), "device ID");
@@ -812,7 +823,7 @@ public sealed partial class StateStore
         if (!s.Groups.Any(group => group.Id == AdministratorGroupId && group.Name == AdministratorGroupName))
             throw new ArgumentException("The built-in Administrator group cannot be removed or renamed.");
         Unique(s.Shares.Select(x => x.Name).Concat(s.NetworkServices.Select(x => x.Name)).Concat(s.Printers.Select(x => x.Name))
-            .Concat(s.Vpns.Select(x => x.Name)), "share name", StringComparer.OrdinalIgnoreCase);
+            .Concat(s.Vpns.Select(x => x.Name)).Concat(s.PeerShares.Select(x => x.Name)), "share name", StringComparer.OrdinalIgnoreCase);
         Unique(s.Devices.Select(x => x.ClientPublicKey).Concat(s.PendingDevices.Select(x => x.ClientPublicKey)), "device ECDH key", StringComparer.Ordinal);
         Unique(s.Devices.Select(x => x.ClientMlKemPublicKey).Concat(s.PendingDevices.Select(x => x.ClientMlKemPublicKey)), "device ML-KEM key", StringComparer.Ordinal);
         if (s.Admin is { } admin)
@@ -843,13 +854,15 @@ public sealed partial class StateStore
         foreach (var rule in s.Rules)
         {
             var allShares = !legacyShares && rule.ShareId == AllSharesId;
-            var network = s.NetworkServices.Any(share => share.Id == rule.ShareId);
-            var printer = s.Printers.Any(share => share.Id == rule.ShareId);
+            var peer = s.PeerShares.Find(x => x.Id == rule.ShareId);
+            var drop = peer is { Source: null };
+            var network = s.NetworkServices.Any(share => share.Id == rule.ShareId) || peer?.Source?.Kind == "Network";
+            var printer = s.Printers.Any(share => share.Id == rule.ShareId) || peer?.Source?.Kind == "Printer";
             var vpn = s.Vpns.Any(share => share.Id == rule.ShareId);
             if (rule.GroupId == AdministratorGroupId)
                 throw new ArgumentException("Administrator already has automatic full control on every share.");
             if (rule.Id == Guid.Empty || rule.AdditionalScopes is null ||
-                s.Groups.All(x => x.Id != rule.GroupId) || (!allShares && !network && !printer && !vpn && s.Shares.All(x => x.Id != rule.ShareId)))
+                s.Groups.All(x => x.Id != rule.GroupId) || (!allShares && peer == null && !network && !printer && !vpn && s.Shares.All(x => x.Id != rule.ShareId)))
                 throw new ArgumentException("Invalid group permission rule.");
             if (((rule.NetworkAllow | rule.NetworkDeny) & ~NetworkServiceAccess.Both) != 0 || (rule.NetworkAllow & rule.NetworkDeny) != 0 ||
                 (!allShares && !network && (rule.NetworkAllow | rule.NetworkDeny) != NetworkServiceAccess.None))
@@ -857,7 +870,9 @@ public sealed partial class StateStore
             if ((rule.PrintAllow && rule.PrintDeny) || (!allShares && !printer && (rule.PrintAllow || rule.PrintDeny)))
                 throw new ArgumentException("Print permission can be allowed or denied on a printer or the built-in All share.");
             ValidateVpnRules(rule.VpnRules, vpn, allShares);
-            if ((network || printer || vpn) && (rule.Path != "" || rule.AdditionalScopes.Length != 0 || rule.Inherit || (rule.Allow | rule.Deny) != Permission.None))
+            if (rule.DropAllow && rule.DropDeny || !allShares && !drop && (rule.DropAllow || rule.DropDeny))
+                throw new ArgumentException("Choose either allow or deny for a Data Drop.");
+            if ((network || printer || vpn || drop) && (rule.Path != "" || rule.AdditionalScopes.Length != 0 || rule.Inherit || (rule.Allow | rule.Deny) != Permission.None))
                 throw new ArgumentException("Only file shares support permission paths and file access rights.");
             var inherited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

@@ -20,15 +20,20 @@ public static partial class AdminApi
     public sealed record InviteCreation(string Name, Guid[] GroupIds, int? MaxUses, DateTimeOffset? ExpiresUtc);
     private sealed record ShareSummary(Guid Id, string Name, string? LocalPath, bool Enabled, bool IsAggregate,
         string Kind = "filesystem", string? Host = null, int? Port = null, NetworkServiceProtocol? Protocol = null,
-        string? QueueName = null, string? Subnet = null, bool Compression = false, bool Prefetch = false);
+        string? QueueName = null, string? Subnet = null, bool Compression = false, bool Prefetch = false,
+        string? Publisher = null, bool Online = false, int? ListenerPort = null, string? ListenerStatus = null);
+    public sealed record PeerSelection(string Name, bool Enabled, Guid? DeviceId = null, Guid? EnrollmentId = null,
+        Guid? SourceId = null, int? ListenerPort = null);
     public sealed record PermissionRuleUpdate(Guid Id, Guid GroupId, Guid ShareId, string Path,
         Permission Allow, Permission Deny, bool Inherit, AccessScope[]? AdditionalScopes = null,
         NetworkServiceAccess? NetworkAllow = null, NetworkServiceAccess? NetworkDeny = null,
-        bool? PrintAllow = null, bool? PrintDeny = null, VpnPortRule[]? VpnRules = null);
+        bool? PrintAllow = null, bool? PrintDeny = null, VpnPortRule[]? VpnRules = null,
+        bool? DropAllow = null, bool? DropDeny = null);
     public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword, string LinkHost);
     public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(System.Security.Cryptography.SHA3_256.HashData(admin.Hash));
     public static void MapAdminApi(this WebApplication app)
     {
+        var listeners = app.Services.GetRequiredService<PublishedServiceListeners>();
         app.MapGet("/api/session", (HttpContext context, IAntiforgery antiforgery, StateStore store) => Results.Ok(new
         {
             version = typeof(AdminApi).Assembly.GetName().Version!.ToString(3),
@@ -89,6 +94,7 @@ public static partial class AdminApi
         }).RequireRateLimiting("login");
         var api = app.MapGroup("/api").RequireAuthorization();
         MapFederation(api);
+        MapApplications(api);
         api.MapPost("/server/name", (ServerNameUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "RenameServer", update.Name, () => { store.RenameServer(update.Name); return true; }));
         api.MapPost("/server/link-host", (LinkHostUpdate update, StateStore store, AuditLog audit, HttpContext context) =>
@@ -145,11 +151,41 @@ public static partial class AdminApi
             var traffic = transfers.Snapshot(store);
             return Results.Ok(new { traffic.Aggregate, traffic.Devices, vpns = server.VpnOverview() });
         });
+        static object Offers(ServerState s, StateStore store) =>
+            s.Devices.SelectMany(d => store.Publishers.Offered(d)
+                .Where(item => !s.PeerShares.Any(p => p.EnrollmentId == d.EnrollmentId && p.DeviceId == d.Id && p.Source?.Id == item.Id))
+                .Select(item => new { deviceId = d.Id, d.EnrollmentId, device = d.Name, fingerprint = d.PublicIdentity,
+                    sourceId = item.Id, item.Name, item.Kind, item.Directory, item.Protocol, item.Port })).ToArray();
+
+        ShareSummary[] Shares(ServerState s, StateStore store) =>
+            s.Shares.Select(share => new ShareSummary(share.Id, share.Name, share.LocalPath, share.Enabled, false,
+                    Compression: share.Compression, Prefetch: share.Prefetch))
+                .Concat(s.NetworkServices.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
+                    "network", share.Host, share.Port, share.Protocol, Compression: share.Compression)))
+                .Concat(s.Printers.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
+                    "printer", QueueName: share.QueueName, Compression: share.Compression)))
+                .Concat(s.Vpns.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
+                    "vpn", Subnet: share.Subnet, Compression: share.Compression)))
+                .Concat(s.PeerShares.Select(p => new ShareSummary(p.Id, p.Name, null, p.Enabled, false,
+                    p.Source?.Kind switch { "File" => "filesystem", "Printer" => "printer", "Network" => "network", _ => "drop" },
+                    Port: p.Source?.Port, Protocol: p.Source?.Protocol,
+                    Publisher: p.Source == null ? null : (s.Devices.Find(d => d.Id == p.DeviceId && d.EnrollmentId == p.EnrollmentId)?.Name ??
+                        "Unavailable device") + " / " + p.Source.Name, Online: store.Online(s, p),
+                    ListenerPort: p.ListenerPort, ListenerStatus: listeners.Status(s, p))))
+                .Prepend(new(StateStore.AllSharesId, StateStore.AllSharesName, null, true, true, "all")).ToArray();
+
+        // Polling for device publications and listener status doesn't need rules, invites or activity.
+        api.MapGet("/share-directory", (StateStore store) => store.Read(s => Results.Ok(new
+        {
+            offers = Offers(s, store),
+            shares = Shares(s, store)
+        })));
         api.MapGet("/state", (StateStore store, AuditLog audit, ServerOptions options, WebPortListener web, HttpContext context, bool? summary) => store.Read(s => Results.Ok(new
         {
             s.ServerName,
             linkHost = s.LinkHost ?? Environment.MachineName,
             s.ServerId,
+            ServerIdentityNaming.FolderIdLength,
             s.InviteOnly,
             s.PendingLifetimeMinutes,
             s.MaxPendingPerAddress,
@@ -173,15 +209,8 @@ public static partial class AdminApi
                 group.Name,
                 isAdministrator = group.Id == StateStore.AdministratorGroupId
             }),
-            shares = s.Shares.Select(share => new ShareSummary(share.Id, share.Name, share.LocalPath, share.Enabled, false,
-                    Compression: share.Compression, Prefetch: share.Prefetch))
-                .Concat(s.NetworkServices.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "network", share.Host, share.Port, share.Protocol, Compression: share.Compression)))
-                .Concat(s.Printers.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "printer", QueueName: share.QueueName, Compression: share.Compression)))
-                .Concat(s.Vpns.Select(share => new ShareSummary(share.Id, share.Name, null, share.Enabled, false,
-                    "vpn", Subnet: share.Subnet, Compression: share.Compression)))
-                .Prepend(new(StateStore.AllSharesId, StateStore.AllSharesName, null, true, true, "all")),
+            offers = Offers(s, store),
+            shares = Shares(s, store),
             s.Rules,
             devices = s.Devices.Select(d => new
             {
@@ -265,6 +294,27 @@ public static partial class AdminApi
             Save(context, audit, "RevokeInvite", id.ToString(), () => { store.RevokeInvite(id); return true; }));
         api.MapDelete("/invites/{id:guid}/record", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "RemoveInvite", id.ToString(), () => store.RemoveInviteRecord(id)));
+        api.MapPut("/peer-shares/{id:guid}", (Guid id, PeerSelection selection, StateStore store, AuditLog audit, HttpContext context) =>
+            Save(context, audit, "PeerShare", selection.ListenerPort is { } port ? $"{selection.Name} · 127.0.0.1:{port}" : selection.Name,
+                () => listeners.Save(id, s =>
+            {
+                var existing = s.PeerShares.Find(x => x.Id == id);
+                PeerShare item;
+                if (selection.DeviceId == null && selection.EnrollmentId == null && selection.SourceId == null)
+                    item = existing == null ? new(id, selection.Name, selection.Enabled) :
+                        existing with { Name = selection.Name, Enabled = selection.Enabled };
+                else
+                {
+                    var device = s.Devices.Find(d => d.Id == selection.DeviceId && d.EnrollmentId == selection.EnrollmentId && d.Enabled);
+                    var source = device == null ? null : store.Publishers.Offered(device).SingleOrDefault(x => x.Id == selection.SourceId);
+                    if (existing != null || device == null || source == null)
+                        throw new ArgumentException("Choose an available device share. Refresh the list and try again.");
+                    item = new(id, selection.Name, selection.Enabled, device.Id, device.EnrollmentId, source);
+                }
+                item = item with { ListenerPort = selection.ListenerPort };
+                Upsert(s.PeerShares, item, x => x.Id == id);
+                return item;
+            })));
         api.MapPut("/shares/{id:guid}", (Guid id, ExportShare share, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "Share", share.Name, () => store.Update(s =>
             {
@@ -318,7 +368,7 @@ public static partial class AdminApi
                 });
             }));
         api.MapDelete("/shares/{id:guid}", (Guid id, StateStore store, AuditLog audit, HttpContext context) =>
-            Save(context, audit, "DeleteShare", id.ToString(), () => store.Update(s =>
+            Save(context, audit, "DeleteShare", id.ToString(), () => listeners.Save(id, s =>
             {
                 if (id == StateStore.AllSharesId)
                     throw new ArgumentException("The built-in All share cannot be deleted.");
@@ -326,8 +376,9 @@ public static partial class AdminApi
                 s.NetworkServices.RemoveAll(x => x.Id == id);
                 s.Printers.RemoveAll(x => x.Id == id);
                 s.Vpns.RemoveAll(x => x.Id == id);
+                s.PeerShares.RemoveAll(x => x.Id == id);
                 s.Rules.RemoveAll(x => x.ShareId == id);
-                return true;
+                return null;
             })));
         api.MapPut("/rules/{id:guid}", (Guid id, PermissionRuleUpdate rule, StateStore store, AuditLog audit, HttpContext context) =>
             Save(context, audit, "PermissionRule", rule.Path, () => store.Update(s =>
@@ -349,6 +400,8 @@ public static partial class AdminApi
                     NetworkDeny = rule.NetworkDeny ?? (existing?.ShareId == rule.ShareId ? existing.NetworkDeny : NetworkServiceAccess.None),
                     PrintAllow = rule.PrintAllow ?? (existing?.ShareId == rule.ShareId && existing.PrintAllow),
                     PrintDeny = rule.PrintDeny ?? (existing?.ShareId == rule.ShareId && existing.PrintDeny),
+                    DropAllow = rule.DropAllow ?? (existing?.ShareId == rule.ShareId && existing.DropAllow),
+                    DropDeny = rule.DropDeny ?? (existing?.ShareId == rule.ShareId && existing.DropDeny),
                     VpnRules = rule.VpnRules ?? existing?.VpnRules ?? [],
                     AdditionalScopes = scopes.Select(scope =>
                     {

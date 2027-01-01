@@ -13,6 +13,7 @@ public sealed partial class MainActivity
         var heading = Heading("Overview");
         ActionButton(heading, "Connect", () => ConnectServer(), true, icon: Icons.bs_plus);
         UpdateNotice();
+        SharingShortcut(data);
         if (data.Servers.Length == 0)
         {
             Empty(Icons.drives, "No servers yet", data.Drives.Length == 0
@@ -26,7 +27,7 @@ public sealed partial class MainActivity
         var actions = Card(5, 6);
         var top = Stack(actions, true);
         if (data.Servers.Length > 0)
-            Shortcut(top, Icons.bs_folder, "Browse files", () => BrowseServers(data));
+            Shortcut(top, Icons.bs_folder, "Browse files", BrowseLocations);
         else
             Shortcut(top, Icons.drives, "View drives", () => Navigate(Tab.Drives));
         Shortcut(top, Icons.bs_plus, "Add drive", () => NewDrive());
@@ -108,15 +109,16 @@ public sealed partial class MainActivity
         Tappable(cell, title, action);
     }
 
-    private void OpenServer(Site site) => Navigate(Tab.Drives, new Document(site.Drive, site.Id));
-
-    private void BrowseServers(Profile data)
+    private void BrowseLocations()
     {
-        if (data.Servers.Length == 1) { OpenServer(data.Servers[0]); return; }
-        var names = data.Drives.ToDictionary(d => d.Id, d => d.Name);
-        var options = data.Servers.Select(s => $"{names[s.Drive]}  /  {data.ServerLabel(s)}").ToArray();
+        var drives = Phone.Client.Current.Drives;
+        var locations = drives.SelectMany(d => Phone.Client.Locations(d.Id, includePending: true)
+            .Select(l => (Label: $"{d.Name}  /  {l.Name}", l.Document))).ToArray();
+        if (locations.Length == 0) { Navigate(Tab.Drives); return; }
+        if (locations.Length == 1) { Navigate(Tab.Drives, locations[0].Document); return; }
         new AlertDialog.Builder(this)!.SetTitle("Browse files")!
-            .SetItems(options, (_, e) => Guard(() => OpenServer(data.Servers[e.Which])))!
+            .SetItems(locations.Select(l => l.Label).ToArray(), (_, e) =>
+                Guard(() => Navigate(Tab.Drives, locations[e.Which].Document)))!
             .SetNegativeButton("Cancel", (_, _) => { })!.Show();
     }
 }

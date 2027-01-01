@@ -2,6 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
 let state, csrf = '', busy = false, selectedRemoval = null, toastTimer;
+const shortServerId = id => id.slice(0, state?.folderIdLength ?? 8);
 let stateSequence = 0, polling = false, activeView = '', stateSignature, letterSignature, pendingSignature;
 let transferChart, stopTransfers;
 const driveViews = new Map();
@@ -145,6 +146,7 @@ function selectView(id, remember = true, reviewUpdate = false) {
   networkServiceView.show(id === 'network-services');
   vpnView.show(id === 'vpns');
   printerView.show(id === 'printers');
+  sharingView.show(id);
   $('#update-review').hidden = id === 'settings' || !state.pendingUpdate;
   if (!$('#update-review').hidden) $('#update-ready').textContent = 'BijouShare ' + state.pendingUpdate + ' is ready';
   if (id === 'settings' && (changed || reviewUpdate)) void refreshUpdates(reviewUpdate);
@@ -232,7 +234,7 @@ function renderDrive(view, drive, servers) {
     const [label, detail, style] = server.connected
       ? ['Connected', '', 'connected']
       : (descriptions[server.error] || descriptions.Waiting);
-    const origin = server.parentId ? `Linked through ${server.parentName || server.parentId.slice(0, 16)}` : `${server.host}:${server.port}`;
+    const origin = server.parentId ? `Linked through ${server.parentName || shortServerId(server.parentId)}` : `${server.host}:${server.port}`;
     const endpointAttributes = `data-host="${escapeHtml(server.host)}" data-port="${server.port}"`;
     const folder = server.folderName ? `<div class="folder"><span class="bi bi-folder" aria-hidden="true"></span>
       <code>${escapeHtml(drive.mountPoint)}${escapeHtml(server.folderName)}\\</code>
@@ -316,6 +318,7 @@ function render(next) {
     networkServiceView.show(false);
     vpnView.show(false);
     printerView.show(false);
+    sharingView.show(null);
     if (!previous || previous.setupComplete) {
       $('#setup-name').value = state.deviceName;
       $('#setup-name').focus();

@@ -1,6 +1,6 @@
 # BijouShare client protocol and security guide
 
-**Target: BijouShare 3.0.7 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over TCP with optional encrypted UDP for VPN game traffic. Clients can implement file access, network services, printing and VPNs independently. All four use the same device identity, server pin, handshake and encrypted record layer.
+**Target: BijouShare 3.1.6 · wire version 7 · raster print version 2 · VPN version 1.** This guide describes how to implement a client against the server in this repository. The protocol runs over TCP with optional encrypted UDP for VPN game traffic. File access, network services, printing, VPNs, Data Drop and publishing use the same device identity, server pin, handshake and encrypted record layer.
 
 For the smallest useful client, implement these steps in order.
 
@@ -57,7 +57,7 @@ wad://host:port/full-server-fingerprint#invite-code
 - Treat external links as untrusted input. Before DNS resolution or connection, show the host, port, complete fingerprint, target drive if applicable and whether an invite is present. Require explicit confirmation of that exact link. A changed invite invalidates earlier confirmation even if every visible field matches. The Windows client holds at most eight such links in memory for ten minutes, discarding the oldest when full. Pasting a link and pressing **Connect** is an explicit action.
 - Verify the fingerprint through a trusted channel. Anyone who can replace the entire link can substitute another server and pin. Store the expected full fingerprint before connecting. Check it on **every** connection, even after a DNS, address, port or server name change. Never let a new link silently replace an existing pin. A mismatched identity requires a deliberate new trust decision.
 - Keep keys, pins, per-user grants, queued jobs and any pending invite private to the local account. The Windows client uses `%USERPROFILE%\.bijoushare`, restricted file access and current-user DPAPI for secrets, including the P-256 PKCS#8 private key and ML-KEM seed. Use equivalent OS protections elsewhere. After authenticated success, save the verified identity keys and discard the matching pending invite. Protect concurrent updates so an old connection cannot clear a newer invitation.
-- The Windows mount displays `ServerName_` followed by the first 16 hex digits of `serverId`. Use the full fingerprint for security, storage and cache isolation. Changing a name preserves the identity. For a new device identity generate **both** keys again. The server rejects reuse of either public key under a conflicting identity. An internal device GUID cannot replace the full fingerprint.
+- Windows and Android display `ServerName_` followed by the first eight hex digits of `serverId`. Use the full fingerprint for security, storage and cache isolation. Changing a name preserves the identity. For a new device identity generate **both** keys again. The server rejects reuse of either public key under a conflicting identity. An internal device GUID cannot replace the full fingerprint.
 
 ## Hybrid authentication and encrypted records
 
@@ -389,7 +389,15 @@ Check package name, version, version code, supported Android version and current
 
 ## File namespace, authorization and operations
 
-Use virtual server-relative paths such as `/Team/Project/a.txt`. Strip the local drive and server folder. The server accepts slash or backslash separators. The server root `/` lists exports and is read-only. Either a directory, drive or individual file may be an export. The built-in All permission target never produces an extra folder. A real share named All is independent.
+Use paths relative to the selected host, such as `/Team/Project/a.txt`. Strip the local drive and host folder. The server accepts slash or backslash separators. Each root `/` lists exports and is read-only. Either a directory, drive or individual file may be an export. The built-in All permission target never produces an extra folder. A real share named All is independent.
+
+### Server and device folders
+
+1. Check `supportsFileRoots` in the encrypted Ready response on each connection. Keep the authenticated server and its full pin as the route. Device-hosted files still travel through that server.
+2. Send `Ping` or `ListNetworkServices` without a file root. Each response includes a complete `publishedRoots` array of `{name,fingerprint}` objects. Each represents one active publisher with at least one visible filesystem share. Replace the previous list after a successful refresh. An empty list withdraws all device folders on that route. Invalidate handles and cached listings for withdrawn publishers.
+3. At the drive root, put each device alongside the server. Starting with 3.1.3, render `Name_first8hex` for both. The display change leaves document IDs, network requests and existing trust pins unchanged. Follow [the shared device naming rules](../Shared/PeerProtocol.cs) for path separators, control characters, bidirectional overrides and reserved Windows names. Use the current enrolled name and retain the full identity through renames. Reserve server names and qualify duplicate device folders with ` (via ServerName_first8hex)`. Keep separate grants and routes even when two servers advertise the same device.
+4. For file operations including `List`, send `fileRoot` with the full 64-character lowercase fingerprint of the server for its own exports or of the device for its read-only exports. For example, to list `Work PC_a52c299e` send `operation: "List"`, `path: "/"` and the complete publishing fingerprint as `fileRoot`. Retain it on handle operations, deferred closes, recovery, `AbandonOpen` and `GetOutcome`. Never move across roots. Keep the server and publisher fingerprints in cache and document keys. The server enforces access for each request and keeps the backing path private.
+5. Without `supportsFileRoots`, omit `fileRoot` for the server and use the legacy combined listing. Reject operations on saved device paths and handles until the server supports separate roots again. Never retry a failed device lookup in the server namespace.
 
 Limit paths and destinations to 2,048 UTF-16 code units, components to 255. Reject traversal, interior empty components, UNC and device paths, drive prefixes, alternate streams, Windows reserved names, invalid characters and trailing spaces or periods. Treat names received from the server as untrusted components, including before joining them to a local extraction destination.
 
@@ -406,7 +414,7 @@ Use the exact operation names below. Omitted request fields default to zero, fal
 
 | `operation` | Inputs and behavior | Successful response |
 |---|---|---|
-| `Ping`, `Space` | No arguments. Space counts distinct visible volumes. | Empty success or `freeBytes` and `totalBytes`, signed 64-bit |
+| `Ping`, `Space` | Ping has no arguments. Space counts distinct visible volumes once per server. | `publishedRoots` on Ping when supported. Space returns `freeBytes` and `totalBytes`, signed 64-bit |
 | `Stat`, `Security` | `path` or file `handle`. Require ReadAttributes or ReadPermissions respectively. | `entry` or `permissions` |
 | `List` | Directory `path` or `handle`, `offset`, `count`, optional `searchPattern` and `basicDirectoryInfo`. Requires ListDirectory. | `entries` or `items`, `length` as next offset, `more` |
 | `Open` | `path`, `access`, `share`, `mode`, `directory`, `attributes`, `writeThrough`, optional `archiveReadAhead` and `deleteOnClose`. Create folders with `directory:true` and `mode:"CreateNew"`. | `handle`, `entry`, `existed`, optional `archiveReadAhead`. Virtual root has an empty handle. Use `Stat` for authoritative size and timestamps. |
@@ -623,6 +631,55 @@ Require exactly `20 + 8N` manifest bytes. Use checked 64-bit arithmetic for `P =
 
 One device may submit one print job at a time, with four concurrent jobs across the server. A five-minute server deadline also applies, subject to earlier transport expiry. Before commit, transient failures such as `PrinterBusy`, `PrinterUnavailable` or an interrupted upload can be retried from the beginning on a fresh authenticated connection with backoff. Refresh stale capabilities. Surface `ResolutionUnavailable`, `PrintBudgetExceeded`, `InvalidPrintDocument`, `AccessDenied` and `Unsupported` for corrective action. After a commit may have been sent, a lost final acknowledgement or process restart means **outcome unknown**. Never automatically replay this job. A `PrintFailed` result can follow partial output. Ask the user to check the queue and printer.
 
+## Data Drop
+
+Version 3.1.0 adds optional binary RPCs to the authenticated file connection. Use ordinary request IDs, defaults for unused fields and no outcome IDs. The server terminates each encrypted connection and is trusted with file contents. Each transfer sends a single file. There is no offline delivery, filesystem mount or automatic execution. See [message types and validation](../Shared/PeerProtocol.cs), [client](../BijouShare.Client/PeerClient.cs) and [server](../BijouShare.Server/DataDrops.cs).
+
+| Operation | Request | Successful reply |
+|---|---|---|
+| `DropPoll` | Set `directory` true only when receiving is configured and enabled. Start at `offset=0`. | Binary data contains UTF-8 JSON `{peers, incoming}`. When `more` is true advance by the number of peers, up to 256 per page. Offers repeat across pages. |
+| `DropCreate` | `handle` is the drop ID. `destination` is the full recipient fingerprint, `path` a single safe filename, `length` between 0 and 1 TiB. | `handle` is the transfer ID for all subsequent operations. |
+| `DropWait` | Sender checks the transfer ID. | `more` means waiting for acceptance. `existed` means the receiver finished. This last status consumes the transfer. |
+| `DropAccept` | The recipient accepts one transfer. | Verify that `length` agrees with the offer before writing. |
+| `DropPut` | Sender supplies a sequential `offset` and binary data of exactly min(262144, bytes left) after acceptance. | If `more` is true the buffer was full. Retry that exact block later. Otherwise advance. |
+| `DropRead` | Receiver supplies the next sequential `offset`. | If `more` is true no bytes are ready. Poll later at the same offset. Otherwise verify and write the full block. |
+| `DropFinish` | Receiver confirms it saved all bytes, including a zero-length file, after flushing and committing the destination. | Sender can now collect the final status with `DropWait`. |
+| `DropCancel` | Either party cancels or declines. | The server discards an unfinished offer and its buffered blocks. Once `DropFinish` succeeds, a late cancellation leaves the final status available to the sender. |
+
+A peer contains `dropId`, `dropName`, `fingerprint` and `name`. An incoming offer contains `id`, `sender` (a peer), `fileName` and `size`. Deduplicate by transfer ID. Show names for convenience and use the server pin and full sender fingerprint for trust decisions. Receiving defaults off. Confirm each offer unless the user explicitly opted into automatic acceptance. Reject path components, alternate streams, Windows device names and invalid sizes. Create a new file without overwriting existing content, clean up incomplete files and never infer success from a disconnect.
+
+Renew presence more frequently than 25 seconds. Poll with receiving disabled to withdraw immediately and cancel unfinished inbound transfers. Lack of progress for two minutes expires a transfer. File blocks wait in RAM, up to four per transfer and 32 MiB across the server. Each participant needs access to the same enabled drop. Explicit denies take precedence and the server rechecks both enrollments as the transfer advances. Treat a lost reply as ambiguous. A recipient may already have saved the file.
+
+### Recovering Data Drop requests since 3.1.1
+
+When the peer descriptor includes `retrySupported: true`, give each logical create, accept, put, read, wait and finish request a fresh nonempty GUID in `dropCommand`. If the connection breaks before the reply arrives, authenticate again and retry the same operation, fields and bytes with the original GUID and `recoveryAttempt: true`. Transport request IDs still follow the new socket's sequence. A normal response asking the caller to wait completes the command. Use a fresh command ID for the next poll.
+
+The server checks enrollment and permissions again on recovery. It can return a previously created offer, confirm an accepted write or return the last read block without advancing the offset twice. The next read offset or finish acknowledges the prior block. Final receipts are bounded to 512 and expire after 60 seconds. If a receipt is unavailable, do not create a replacement offer automatically. A file may already have been saved. A batch consists of independent offers and each result should be reported separately.
+
+Keep the local save result separate from the sender's receipt. If the recipient committed a file and lost the final reply, keep the file and report its actual saved name. On the sending side, exclude confirmed deliveries from any retry selection. Ask the user to check unconfirmed files with the recipient first.
+
+## Publishing resources from a client
+
+A publisher opens an extra authenticated binary connection to the selected server. Only the device resolves its local path, queue or destination address. The server administrator chooses individual offers, which are tied to the original enrollment and opaque source ID. The consuming device uses ordinary file, network and printer operations against the server-assigned share ID. Relay connections are encrypted separately on each hop.
+
+Starting in 3.1.4, a server administrator can also enable an IPv4 loopback listener on a published network service. A local app on the server PC uses the configured port. For each TCP connection or UDP sender, the server requests a bidirectional `ConnectNetwork` attachment over the existing authenticated publisher connection. The same ticket and renewal rules apply. Only the server administrator can configure the listener. The publisher advertises its original port and protocols as usual. Remote clients still use their own device identity and the access granted by their groups.
+
+1. Send `OpenPublisher` as request 1 with a binary UTF-8 JSON array of 1–64 [PublishedShare](../Shared/PeerProtocol.cs) descriptors. Each carries a stable, nonempty GUID `id`, a `name` and a `kind`. A `File` sets `directory` for a tree. A `Network` specifies `protocol` and `port`. A `Printer` includes a printer descriptor with the same ID and name and valid resolution options. A new control connection replaces the previous publication for this enrollment.
+2. After acknowledgement, receive commands as RPC responses with a binary UTF-8 JSON `{id, request}` payload. Reply with an RPC response echoing the nested request ID. Commands are serial. Answer `Ping` with an empty success. Reject unknown sources and operations. The publication owns all file handles. Release them on withdrawal or when resumption fails.
+3. For a file source the only operations are `Stat`, `List`, `Open`, `Read` and `Close`. An empty path refers to the exported root. Resolve forward-slash-separated names underneath that root and reject links, traversal and aliases. Return normal entries, directory pages, private handle IDs or binary read data. Clients enforce read-only access locally even when the server grants wider rights.
+4. For `ConnectNetwork` and `ConnectPrinter`, acknowledge the command and start an outbound auxiliary connection authenticated as the same device. Send `AttachPublisher` as request 1 with the command’s one-use ticket in `handle`. Check the reply's `handle` against the chosen source ID before touching that resource. A service connects to the locally configured endpoint, sends a ready response with request ID 1, then runs the server side of the relay protocol with the granted access. Version 3.1.1 supports resuming the same service socket after a short interruption, as described below.
+5. A printer receives a raster v2 request for its source ID, exact-length uncompressed relay frames and a final end frame. Revalidate the manifest, DPI and complete job before submission to the selected local queue. Reply with request ID 1 on success. Never accept remote spooler commands or arbitrary document formats.
+
+See [publisher hub](../BijouShare.Server/PublisherHub.cs), [file proxy](../BijouShare.Server/PublishedFiles.cs) and the [two-device checks](../tests/AndroidProtocol/PeerChecks.cs). Server application supervision belongs exclusively to the local administrator console. There is no device RPC to launch, inspect or stop an executable.
+
+### Publisher recovery in 3.1.1
+
+Send `publisherVersion: 1` on `OpenPublisher`. A nonempty response `handle` is the publication ticket. Hold it in memory. After a transport interruption, use a fresh authenticated connection and submit the same catalog bytes, version and ticket in `handle`. The server allows a 12-second reattachment interval for the same enrollment and catalog. It never grants additional time or operations to the retired cryptographic generation. A successful response must echo the ticket. Stop on revocation or identity mismatch. On a failed resume, discard handles and create a new publication only while the user still wants to share.
+
+Keep the last control command and its reply through a reattachment. If the outstanding command is repeated, check its entire contents and replay the reply without opening the resource twice. The next command acknowledges the previous one. While waiting for a command, a deliberate withdrawal can send a response with request ID zero, the publication ticket in `handle` and error `PublisherClosed`. A broken transport eventually expires even if that message is lost.
+
+For `ConnectNetwork` with `relayVersion: 1`, preserve the local socket and relay counters through reconnection. The consumer resumes with its own relay ticket as usual. The publisher sends `AttachPublisher` on a new authenticated connection with request ID 1, the original network command handle, relay version 1 and `relayReceived`. The server pairs the two authenticated endpoints, checks current permissions, and returns the source ID in `handle`, the original network command handle in `relayTicket` and the other endpoint's delivery count in `relayReceived`. Apply that acknowledgement before replaying outstanding TCP records. UDP counts stay zero and datagrams are never replayed. Print jobs do not use this mechanism. See the [forced renewal test](../tests/AndroidProtocol/PublisherRenewalChecks.cs).
+
 ## VPN shares
 
 VPN version 1 is an optional extension of wire v7. It uses a separate, mutually authenticated connection for each membership. Neither side needs a mounted drive. The server terminates encryption, routes packets between members, and encrypts each outgoing copy with the target transport's keys. There is no direct route to the host LAN, the internet, other VPNs, or the server's own interfaces.
@@ -713,7 +770,7 @@ See [wire and packet validation](../Shared/VpnProtocol.cs), [policy](../BijouSha
 
 The file and network protocol remains v7. Do not infer optional features from the application version or from a successful handshake. The following changes since 2.3.1 affect what a compatible client should expect.
 
-| Area | Behavior in 3.0.7 |
+| Area | Behavior in 3.1.6 |
 |---|---|
 | Link handling and connection limits | Opening a WAD link prompts for review. The server limits incomplete handshakes, cryptographic work and established sockets independently. The manual queue expires requests per source. |
 | Identity and accounting | Names can collide or change. Authenticated activity records carry the full device fingerprint alongside the label. Administrator actions and unverified attempts do not establish a device identity. The server retains daily UTC logs for one calendar month by default, configurable in days or months. A client should assume accessed paths, times, failures and transfer summaries can be logged. |

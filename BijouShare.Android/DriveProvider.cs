@@ -64,7 +64,7 @@ public sealed class DriveProvider : DocumentsProvider
         return cursor;
     });
 
-    private ICursor Rows(string[]? projection, IReadOnlyList<Item> items)
+    private MatrixCursor Rows(string[]? projection, IReadOnlyList<Item> items)
     {
         var fields = projection ?? Columns;
         var cursor = new MatrixCursor(fields, items.Count);
@@ -107,7 +107,30 @@ public sealed class DriveProvider : DocumentsProvider
         Call(() => Rows(projection, [Phone.Files.Stat(Document.Parse(documentId)).GetAwaiter().GetResult()]));
 
     public override ICursor QueryChildDocuments(string? parentDocumentId, string[]? projection, string? sortOrder) =>
-        Call(() => Rows(projection, Phone.Files.List(Document.Parse(parentDocumentId)).GetAwaiter().GetResult()));
+        Call(() =>
+        {
+            var parent = Document.Parse(parentDocumentId);
+            var files = Phone.Files;
+            var list = files.List(parent);
+            if (parent.Site != null || list.IsCompleted || Task.WhenAny(list, Task.Delay(800)).GetAwaiter().GetResult() == list)
+                return Rows(projection, list.GetAwaiter().GetResult());
+
+            // Don't hold a picker thread for an offline server. Return the
+            // connected locations now and refresh as discovery completes.
+            var partial = Rows(projection, files.Locations(parent.Drive));
+            var extras = new Bundle();
+            extras.PutBoolean(DocumentsContract.ExtraLoading, true);
+            partial.Extras = extras;
+            _ = FinishDiscovery(list);
+            return partial;
+        });
+
+    private static async Task FinishDiscovery(Task<List<Item>> list)
+    {
+        try { await list; }
+        catch (Exception) { /* A drive or connection can disappear during discovery. */ }
+        Phone.NotifyFiles();
+    }
 
     public override bool IsChildDocument(string? parentDocumentId, string? documentId)
     {

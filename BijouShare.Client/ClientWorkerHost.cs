@@ -38,8 +38,11 @@ internal static class ClientWorkerHost
                     _ = OpenReviewAsync(access, host.Lifetime.ApplicationStopping);
             };
         if (tray is not null)
+        {
+            host.Services.GetRequiredService<LocalSharing>().Notify += tray.ShowNotice;
             host.Services.GetRequiredService<DriveConnections>().InviteRequired += (drive, address) =>
                 tray.ShowWarning(ClientTray.InviteRequiredNotice(drive, address));
+        }
 
         await host.StartAsync(cancellationToken);
         var address = host.Urls.Single();
