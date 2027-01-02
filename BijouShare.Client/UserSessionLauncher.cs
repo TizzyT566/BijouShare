@@ -20,6 +20,18 @@ internal sealed class UserSessionLauncher(ILogger<UserSessionLauncher> logger, b
             return Workers.TryGetValue(session, out var worker) && worker.Pid == pid && worker.Owner == owner;
     }
 
+    // A disconnected session can still have mounted drives. Also check for a
+    // new active session whose worker hasn't been started by the launcher yet.
+    internal static bool IsSoleUpdateSession(int session)
+    {
+        try
+        {
+            if (!GetActiveSessions().SetEquals([session])) return false;
+            lock (WorkerGate) return Workers.Count == 1 && Workers.ContainsKey(session);
+        }
+        catch (Win32Exception) { return false; }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await updates.Ready.WaitAsync(stoppingToken);

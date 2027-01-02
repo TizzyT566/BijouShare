@@ -21,6 +21,9 @@ internal static class ServerSetupSelfTests
             count++;
             Console.WriteLine("PASS: " + label);
         }
+        var vector = StateStore.AdminHash("Test λ漢-password123456", Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
+        Check(Convert.ToHexString(vector) == "226F9E1F8C4E7CCC08C4116733AA2678DFEE46E32F588F751EC74FEA2036533D",
+            "Administrator PBKDF2-HMAC-SHA3-256 matches the Windows UTF-8 credential vector");
         CheckStorageAcl(Check);
         await CheckTrayAsync(Check);
         await WebPortSelfTests.RunAsync(Check);

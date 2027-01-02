@@ -40,9 +40,15 @@ public static class HybridSelfTests
             return changed;
         }
 
-        HybridKem.EnsureSupported(); // Unsupported native providers must fail, rather than silently skip security checks.
+        HybridKem.EnsureSupported();
+#if BIJOU_WIN10
+        Check(HybridKem.IsSupported && HybridKem.ProviderName == "Bouncy Castle ML-KEM-768" &&
+            typeof(SHA3_256) == typeof(PortableSha3) && ReleaseSignature.IsSupported,
+            "The Windows 10 edition uses portable ML-KEM, SHA3 and update verification");
+#else
         Check(HybridKem.IsSupported && HybridKem.ProviderName == "Windows CNG",
             "The hybrid suite uses an available native Windows ML-KEM provider");
+#endif
         try
         {
             using var recipient = HybridKem.Generate();
@@ -58,7 +64,7 @@ public static class HybridSelfTests
             var recovered = Keep(recipient.Decapsulate(first.Ciphertext));
             Check(first.Ciphertext.Length == HybridKem.CiphertextSize && first.Secret.Length == HybridKem.SharedSecretSize &&
                 KeyAgreement.Equals(first.Secret, recovered),
-                "Native ML-KEM encapsulation and decapsulation establish the same secret");
+                "ML-KEM encapsulation and decapsulation establish the same secret");
             var second = HybridKem.Encapsulate(publicKey);
             Keep(second.Secret);
             Check(!first.Ciphertext.SequenceEqual(second.Ciphertext) && !KeyAgreement.Equals(first.Secret, second.Secret),
@@ -68,7 +74,7 @@ public static class HybridSelfTests
             foreach (var length in new[] { 0, HybridKem.PublicKeySize - 1, HybridKem.PublicKeySize + 1 })
                 Reject(() => HybridKem.Encapsulate(new byte[length]), "ML-KEM rejects a public key with an invalid length");
             Reject(() => HybridKem.Encapsulate(Enumerable.Repeat((byte)0xff, HybridKem.PublicKeySize).ToArray()),
-                "The native provider rejects noncanonical ML-KEM public-key coefficients");
+                "The provider rejects noncanonical ML-KEM public-key coefficients");
             foreach (var length in new[] { 0, HybridKem.CiphertextSize - 1, HybridKem.CiphertextSize + 1 })
                 Reject(() => recipient.Decapsulate(new byte[length]), "ML-KEM rejects a ciphertext with an invalid length");
 

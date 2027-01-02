@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
-    [Parameter(Mandatory)][string]$PublishDirectory
+    [Parameter(Mandatory)][string]$PublishDirectory,
+    [Parameter(Mandatory)][ValidateSet('win10','win11')][string]$WindowsEdition
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -208,6 +209,44 @@ function Test-ServerServiceActions($Installer, [string]$Package, [hashtable]$Con
     }
 }
 
+function Test-WindowsGuard($Installer, [string]$Package, [string]$Condition) {
+    # Ask Windows Installer itself to evaluate the compiled guard. OpenPackage
+    # ignores the local installation state and never executes an install action.
+    $level = Invoke-MsiMember $Installer UILevel $null GetProperty
+    $session = $null
+    try {
+        $null = Invoke-MsiMember $Installer UILevel @(2) SetProperty
+        $session = Invoke-MsiMember $Installer OpenPackage @($Package, 1)
+        foreach ($mode in 'New','Upgrade','Repair','Remove','Retire') {
+            $remove = $mode -in 'Remove','Retire'
+            $values = @{
+                Installed = $(if ($mode -in 'New','Upgrade') { '' } else { '1' })
+                WIX_UPGRADE_DETECTED = $(if ($mode -eq 'Upgrade') { '1' } else { '' })
+                REMOVE = $(if ($mode -eq 'Remove') { 'ALL' } else { '' })
+                REINSTALL = $(if ($mode -eq 'Repair') { 'ALL' } else { '' })
+                UPGRADINGPRODUCTCODE = $(if ($mode -eq 'Retire') { '1' } else { '' })
+            }
+            foreach ($item in $values.GetEnumerator()) {
+                $null = Invoke-MsiMember $session Property @($item.Key, $item.Value) SetProperty
+            }
+            foreach ($arch in 'AMD64','ARM64','x86','') {
+                $null = Invoke-MsiMember $session Property @('BIJOU_WINDOWS_ARCH', $arch) SetProperty
+                foreach ($build in '','10240','17762','17763','19045','20348','22000','22631','26100','26200') {
+                    $null = Invoke-MsiMember $session Property @('BIJOU_WINDOWS_BUILD', $build) SetProperty
+                    $editionMatches = if ($WindowsEdition -eq 'win10') { $build -in '17763','19045','20348' }
+                                      else { $build -in '26100','26200' }
+                    $expected = $remove -or ($arch -eq 'AMD64' -and $editionMatches)
+                    $result = Invoke-MsiMember $session EvaluateCondition @($Condition)
+                    Confirm-Check ($result -eq [int]$expected) "$WindowsEdition MSI $mode build $build architecture $arch"
+                }
+            }
+        }
+    } finally {
+        if ($null -ne $session) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($session) }
+        $null = Invoke-MsiMember $Installer UILevel @($level) SetProperty
+    }
+}
+
 function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) {
     $properties = @{}
     foreach ($row in Read-MsiTable $Database Property @('Property','Value')) { $properties[$row.Property] = $row.Value }
@@ -254,6 +293,18 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
     Confirm-Check ($sequence.ContainsKey('RemoveExistingProducts') -and $sequence.StopServices -lt $sequence.RemoveFiles -and $sequence.InstallFiles -lt $sequence.InstallServices -and $sequence.InstallServices -lt $sequence.StartServices) "$Role service and upgrade sequencing"
     $registry = @(Read-MsiTable $Database Registry @('Root','Key','Name','Value'))
     $guards = @(Read-MsiTable $Database LaunchCondition @('Condition','Description'))
+    $editionGuard = @($guards | Where-Object Condition -cmatch 'BIJOU_WINDOWS_BUILD')
+    Confirm-Check ($editionGuard.Count -eq 1 -and $sequence.AppSearch -lt $sequence.LaunchConditions) "$Role detects Windows before checking the edition"
+    $searches = @(Read-MsiTable $Database AppSearch @('Property','Signature_'))
+    $locators = @(Read-MsiTable $Database RegLocator @('Signature_','Root','Key','Name','Type'))
+    foreach ($property in 'BIJOU_WINDOWS_BUILD','BIJOU_WINDOWS_ARCH') {
+        $entry = @($searches | Where-Object Property -ceq $property)
+        $locator = @($locators | Where-Object Signature_ -eq $entry[0].Signature_)
+        $valueName = if ($property -eq 'BIJOU_WINDOWS_BUILD') { 'CurrentBuildNumber' } else { 'PROCESSOR_ARCHITECTURE' }
+        Confirm-Check ($entry.Count -eq 1 -and $locator.Count -eq 1 -and $locator[0].Root -eq 2 -and
+            $locator[0].Type -eq 18 -and $locator[0].Name -eq $valueName) "$Role $property uses the native machine registry"
+    }
+    Test-WindowsGuard $installer (Join-Path $Scratch 'package.msi') $editionGuard[0].Condition
     Confirm-Check ($guards.Where({ $_.Condition -match 'Privileged' }).Count -gt 0) "$Role direct MSI elevation"
     Confirm-Check ($guards.Where({ $_.Condition -match 'NOT WIX_DOWNGRADE_DETECTED' }).Count -gt 0) "$Role blocks downgrades"
     Confirm-Check ($guards.Where({ $_.Condition -match 'NOT EXISTING_SERVICE' }).Count -gt 0) "$Role protects an existing service installed outside MSI"
@@ -297,6 +348,18 @@ function Test-Msi($Database, [string]$Role, [string]$Version, [string]$Scratch) 
     $files = @(Read-MsiTable $Database File @('File','Component_','FileName','FileSize'))
     foreach ($media in Read-MsiTable $Database Media @('Cabinet')) { Expand-MsiCabinet $Database $media.Cabinet $Scratch }
     $published = Join-Path $PublishDirectory $Role
+    # MSI parity with dotnet publish alone misses linked files omitted from both.
+    $webRoot = Join-Path $published 'wwwroot'
+    $index = Get-Content -Raw -LiteralPath (Join-Path $webRoot 'index.html')
+    $assets = [regex]::Matches($index, '(?:src|href)="/([\w./-]+\.(?:js|css|svg))"')
+    foreach ($asset in $assets) {
+        $assetName = $asset.Groups[1].Value
+        Confirm-Check ((Get-Item -LiteralPath (Join-Path $webRoot $assetName)).Length -gt 0) "$Role console asset $assetName"
+    }
+    Confirm-Check ((Get-Item -LiteralPath (Join-Path $webRoot 'console-icons.svg')).Length -gt 0) "$Role console icon sprite"
+    foreach ($resource in 'BouncyCastle.Cryptography.dll','ThirdParty/BouncyCastle/LICENSE.md') {
+        Confirm-Check ((Test-Path -LiteralPath (Join-Path $published $resource) -PathType Leaf) -eq ($WindowsEdition -eq 'win10')) "$Role $WindowsEdition cryptography dependency $resource"
+    }
     if ($Role -eq 'Client') {
         $notices = Join-Path $published 'ThirdParty\Dokan'
         foreach ($leaf in 'Dokan-NOTICE.txt','DokanNet-MIT.txt','license.mit.txt','license.lgpl.txt','GPL-3.0.txt','dokany-2.3.1.1000.zip') {
@@ -361,7 +424,7 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $metadata = @{}
 try {
     foreach ($role in @('Server','Client')) {
-        $file = (Get-Item -LiteralPath (Join-Path $PackageDirectory "BijouShare.$role-$version-win-x64-Setup.exe")).FullName
+        $file = (Get-Item -LiteralPath (Join-Path $PackageDirectory "BijouShare.$role-$version-$WindowsEdition-x64-Setup.exe")).FullName
         $wrapper = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
         $wrapperVersion = [version]::new($wrapper.FileMajorPart, $wrapper.FileMinorPart, $wrapper.FileBuildPart)
         Confirm-Check ($wrapperVersion.ToString() -eq $version) "$role setup executable has the published file version"
@@ -373,6 +436,7 @@ try {
         $architecture = [Reflection.ImageFileMachine]::I386
         $assembly.ManifestModule.GetPEKind([ref]$machine, [ref]$architecture)
         Confirm-Check ($architecture -eq [Reflection.ImageFileMachine]::AMD64) "$role bootstrapper is x64"
+        [PackageInspection]::CheckWindowsEdition($assembly, $WindowsEdition)
         [PackageInspection]::CheckPostInstall($assembly, $role)
         [PackageInspection]::CheckStorageDiagnostics($assembly, $role)
         [PackageInspection]::CheckConsoleOwner($assembly, $role)
@@ -406,16 +470,17 @@ try {
         finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) }
     }
     Confirm-Check ($metadata.Client.UpgradeCode -ne $metadata.Server.UpgradeCode -and $metadata.Client.ProductCode -ne $metadata.Server.ProductCode) 'Each role has an independent Windows Installer upgrade family'
-    $bundled = Join-Path $PublishDirectory 'Server/ClientUpdate.msi'
+    $stem = if ($WindowsEdition -eq 'win10') { 'ClientUpdate.win10' } else { 'ClientUpdate' }
+    $bundled = Join-Path $PublishDirectory "Server/$stem.msi"
     $clientKey = Join-Path $PublishDirectory 'Client/ClientUpdate.pub'
     $serverKey = Join-Path $PublishDirectory 'Server/ClientUpdate.pub'
     Confirm-Check ((Get-FileHash -LiteralPath $clientKey).Hash -eq (Get-FileHash -LiteralPath $serverKey).Hash) 'Both installations pin the release key'
     Confirm-Check ((Get-FileHash -LiteralPath $bundled).Hash -eq (Get-FileHash -LiteralPath (Join-Path $scratch 'Client/package.msi')).Hash) 'Server ships the exact client MSI'
     $verifier = [Security.Cryptography.MLDsa]::ImportMLDsaPublicKey([Security.Cryptography.MLDsaAlgorithm]::MLDsa65, [IO.File]::ReadAllBytes($clientKey))
     try {
-        foreach ($target in 'Client','Android') {
-            $bytes = [IO.File]::ReadAllBytes((Join-Path $PublishDirectory "Server/${target}Update.sig"))
-            if ($target -eq 'Android') {
+        foreach ($target in 'ClientUpdate','ClientUpdate.win10','AndroidUpdate') {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $PublishDirectory "Server/$target.sig"))
+            if ($target -eq 'AndroidUpdate') {
                 $size = 54
                 $magic = 'BSAU0001'
                 $path = Join-Path $PublishDirectory 'Server/AndroidUpdate.apk'
@@ -424,8 +489,8 @@ try {
                     [int]$project.Project.PropertyGroup.ApplicationVersion) 'Signed Android version code'
             } else {
                 $size = 50
-                $magic = 'BSCU0001'
-                $path = $bundled
+                $magic = if ($target -eq 'ClientUpdate.win10') { 'BSCU0010' } else { 'BSCU0001' }
+                $path = Join-Path $PublishDirectory "Server/$target.msi"
             }
             Confirm-Check ($bytes.Length -eq $size + 3309 -and [Text.Encoding]::ASCII.GetString($bytes, 0, 8) -ceq $magic) "$target release header"
             Confirm-Check ($verifier.VerifyData([byte[]]$bytes[0..($size-1)], [byte[]]$bytes[$size..($bytes.Length-1)], [byte[]]@())) "Valid $target release signature"
@@ -440,11 +505,17 @@ try {
     } finally { $verifier.Dispose() }
     # Read the actual staged MSI through the same signature, file lock and read-only
     # database path used by the client. This never runs the installer.
+    if ($WindowsEdition -eq 'win10') {
+        $null = [Reflection.Assembly]::LoadFrom((Join-Path $PublishDirectory 'Client/BouncyCastle.Cryptography.dll'))
+    }
     $app = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PublishDirectory 'Client/BijouShare.Client.dll')))
     $cacheType = $app.GetType('BijouShare.Client.ClientUpdateCache', $true)
     $flags = [Reflection.BindingFlags]'NonPublic, Public, Instance'
+    $pending = [IO.Directory]::CreateDirectory((Join-Path $scratch 'PendingUpdate')).FullName
+    Copy-Item -LiteralPath $bundled -Destination (Join-Path $pending 'ClientUpdate.msi')
+    Copy-Item -LiteralPath (Join-Path $PublishDirectory "Server/$stem.sig") -Destination (Join-Path $pending 'ClientUpdate.sig')
     $cache = [Activator]::CreateInstance($cacheType, $flags, $null,
-        @([IO.Path]::GetDirectoryName($bundled), [IO.File]::ReadAllBytes($clientKey)), $null)
+        @($pending, [IO.File]::ReadAllBytes($clientKey)), $null)
     $readChanges = $cacheType.GetMethod('ReadChangelog', $flags)
     $changes = $readChanges.Invoke($cache, @([Version]'0.0.0', [Version]$version))
     $expected = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ClientChangelog.json') -Raw | ConvertFrom-Json
@@ -459,8 +530,17 @@ try {
         }
     }
     Write-Output "Verified the embedded changelog for $($changes.Length) releases."
-    Write-Output "Verified signed Windows and Android updates in the server installer."
-    Write-Output "Verified client and server installers $version, tray startup, completion messages, and unattended options."
+    # A valid release signed by the same key for the other OS must still fail.
+    $other = if ($WindowsEdition -eq 'win10') { 'ClientUpdate' } else { 'ClientUpdate.win10' }
+    foreach ($ext in 'msi','sig') {
+        Copy-Item -LiteralPath (Join-Path $PublishDirectory "Server/$other.$ext") -Destination (Join-Path $pending "ClientUpdate.$ext") -Force
+    }
+    $rejected = $false
+    try { $null = $cacheType.GetMethod('Pending', $flags).Invoke($cache, @([Version]'0.0.0')) }
+    catch { if ($_.Exception.GetBaseException() -isnot [IO.InvalidDataException]) { throw }; $rejected = $true }
+    Confirm-Check $rejected 'The installed client refuses a correctly signed update for the other edition'
+    Write-Output "Verified both signed Windows updates and the Android update in the $WindowsEdition server installer."
+    Write-Output "Verified $WindowsEdition client and server installers $version, OS guards, tray startup, completion messages, and unattended options."
 } finally {
     $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
     $parent = [IO.Path]::GetDirectoryName($scratch)

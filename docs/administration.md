@@ -1,0 +1,61 @@
+# Server administration
+
+[Enrollment](#device-enrollment-and-invites) · [Access rules](#groups-and-permissions) · [Federation](#server-federation) · [Applications](#server-applications) · [Monitoring](#administration-and-deployment)
+
+For setup, unattended deployment and Windows account permissions, see [Installation](installation.md).
+
+In either Windows console, press **Ctrl+K** or select **Search pages** to find a page by name. The client also lists drives by name and letter. Use the arrow keys to move through results, **Enter** to open one and **Esc** to return.
+
+## Device enrollment and invites
+
+- **Connect with a Web Attached Data (WAD) link.** Open a `wad://` link from a webpage and review it in the client console. Check the host, port, full fingerprint, target drive and whether an invite is included. Compare the fingerprint with one supplied by the administrator through a trusted channel. **Connect** saves the server and starts the connection. **Dismiss** discards the link. Pasting a link directly into the console still takes one **Connect** click. The client holds up to eight unconfirmed links in memory for ten minutes and drops the oldest when full. A confirmed link cannot change a saved fingerprint. Treat files on the drive as remote content. BijouShare does not add a Windows Mark of the Web to them.
+- **Approve devices manually.** Review a pending device’s name, fingerprint, and first and last contact times. Choose its groups when approving it. To remove a blocked device or rejected request, expand its name in **Devices** and select **Forget device**. This clears the block and discards any previous group memberships. The device must enroll again under the current enrollment policy.
+- **Manage the manual approval queue.** Under **Settings > Device enrollment**, set the lifetime in minutes (default 1,440) and pending requests per address (default 1). A request expires from its first submission, even if the device retries. A new request from a full address replaces its oldest pending request. Lowering either setting applies immediately. Explicit blocks stay in force. There is no global queue limit.
+- **Issue several invites at once.** Assign groups to each invite, choose a use limit or unlimited uses, and set an expiration or let it run indefinitely. Copy the code when it is issued. In **Invites**, select **Remove** beside a **Used up** or **Revoked** invite to clear its record. To retire a code that still has uses remaining, select **Revoke** first. Devices already enrolled keep their groups.
+- **Require an invite for new devices.** New servers start in invite-only mode. A new device needs a valid invite to enroll. The client explains a rejection in its console and sends a tray notification. Previously approved devices can reconnect with their existing identity.
+- **Manage access after enrollment.** Change a device’s groups, disable it, or re-enable it. The server checks the current authorization on file requests, including requests on existing connections.
+
+## Groups and permissions
+
+- **Assign access through groups.** A device can belong to several groups. Devices with no groups have no share access. Manage memberships from **Devices** and edit share permissions directly from **Groups**.
+- **Set permissions for current and future shares.** In **Groups**, choose **All (built-in)** to cover every current and future share. Access applies only while a share is enabled. Select **Include files and folders below this path** to cover its contents as well. VPNs use an allowlist. For other shares, explicit denies take precedence. The built-in target adds no folder in Explorer. A physical share named **All** remains individually selectable and appears at its usual path.
+- **Scope rules by path.** Apply a rule to a whole share, one file or folder, or a folder and its descendants. The server combines matching grants across groups, and explicit denies take precedence.
+- **Separate editing from deletion.** Control listing, reading and writing data, creating files and folders, renaming, deleting, reading and changing attributes, and reading permissions. The **Read and write** preset lets devices create and edit while leaving rename and delete as separate choices.
+- **Grant administrator access explicitly.** The permanent **Administrator** group grants full control on enabled shares, including newly added ones. For shares other than VPNs, matching denies from another group still apply. Membership requires manual assignment and is unavailable through invites.
+- **Respect Windows storage permissions.** File operations run as the server’s Windows account. The server checks the actual Windows file behind each authorized path and rejects paths that leave the share. It excludes private BijouShare data, client profiles, junctions, symbolic links, reparse points, and files with multiple hard links. This includes hard links within one share. Use an ordinary copy if you need to share such a file. Hidden entries do not count toward listing offsets. Requests for unknown and unauthorized shares receive the same denial.
+
+## Server federation
+
+A parent server can introduce approved devices to multiple independent child servers. Each child has one parent and can also enroll its own devices. A child cannot have children of its own. The child receives names, public device keys and group memberships within the scope you choose. Private keys, administrator credentials, shares, rules and management rights stay on their original server.
+
+- **Assign access on the child.** Inherited groups are read-only. Give them permissions on the child’s files, network services, printers or VPNs. The built-in **All** rule covers only that server. Parent administrators have no automatic privileges on the child. The child owner can explicitly grant them full control. The usual local deny rules still apply.
+- **Keep access during outages.** The child stores the last confirmed directory on disk without an expiration time. Previously discovered clients can connect directly while the parent is down. If the parent blocks a device, removes a membership or narrows the exported groups, the next successful synchronization withdraws the affected inherited rights. Independent child-local groups remain. To stop all access immediately, block the device on the child itself.
+- **Prefer a direct connection.** Each accessible child appears alongside the parent on the same drive under its own name and fingerprint. The client tries the configured child addresses first. If they are unreachable, it can relay through the parent using a separate encrypted session with the child. The parent can see endpoints, identities, traffic volume and timing. It forwards encrypted payloads. A relay needs both servers online. Relayed VPNs use the encrypted TCP path.
+- **Control relay use.** The parent can turn off relaying or set an aggregate bandwidth limit per child. The client console shows which route is active. Disconnecting a child hides it on that drive. Use **Restore linked servers** on the parent card to discover it again.
+
+### Link a child server
+
+1. Install 3.1.18 on the parent, child and clients. Finish setup on each server with its own identity. Back up server data before upgrading. Saving federation settings moves server state to schema 12.
+2. On the parent, open **Federation → Invite a child server**. Enter the parent hostname reachable from the child, select the groups to export, then enter the child’s LAN and/or public address as reachable from clients. Both addresses are optional if you enable the relay. Use each server’s file service port.
+3. Create a single-use invitation and deliver it privately to the child operator. On the child, paste it under **Federation → Connect to a parent**. Confirm the full parent fingerprint with its owner. Leave Administrator trust off unless you intend to delegate full control.
+4. If approval is required, verify the child fingerprint on the parent before clicking **Approve**. On the child, open **Groups**, expand a group marked **Parent**, and add a rule for a child share. Alternatively, add an adopted device to a local group under **Devices**.
+5. Clients already connected to the parent discover eligible children automatically. No additional device invitation is needed. Local ports, printers and VPNs still require their usual client actions. When the parent is offline, new clients cannot discover a child through it.
+
+Suspending a link stops discovery and relaying. Revoking it requires a new invitation to pair again. An offline child cannot learn of a change until it contacts the parent. Disconnecting a parent on the child withdraws inherited access locally.
+
+## Server applications
+
+Use [**Administration → Applications**](applications.md) to start local programs with the Windows server, monitor exits, configure restart arguments, and stop or restart a program. A stop can last indefinitely, until a timer expires, until server restart, or until another supervised program runs. The server reports duplicate instances and can stop eligible duplicates if you enable that option.
+
+The server verifies the approved SHA3-256 hash before launch. Keep the executable, dependencies, and configuration outside writable shares. The hash covers the executable alone. Programs run under the server account and the installed service has no interactive desktop. Device connections cannot control applications.
+
+## Administration and deployment
+
+- **Manage both services from a browser.** System tray icons open the client and server consoles. Each client drive has its own tab showing mount status, connected servers, fingerprints, and connection errors, with a manual refresh option.
+- **Control access to management.** The client console listens on loopback and requires the signed-in user’s access token for management requests. The server console listens only on `127.0.0.1`. Only the Windows account recorded at installation and local Windows administrators can open it, including during first setup. The BijouShare administrator password and sign-in rate limit still apply.
+- **Review activity and diagnose failures.** **Activity** shows the latest 200 events. Choose a UTC date for older records in pages of 200. Events are grouped by the full authenticated device fingerprint, including across name changes. Clear **Group by fingerprint** for a timeline. Legacy records, administrators and unverified sign-ins have no device fingerprint. The log includes file transfer summaries, changes, relay byte counts, print outcomes and access failures.
+- **Set activity retention.** Under **Settings > Activity retention**, choose a number of calendar months or days. The default is one calendar month. The server keeps daily JSONL files under `%ProgramData%\BijouShare\Server\audit` by default. It removes complete UTC days older than the cutoff at startup, daily and when you save a shorter period. Archive any older logs you need before upgrading or shortening retention. Cumulative transfer totals are independent of this setting.
+- **Monitor file transfers.** Open **Transfers** on the client for activity across this Windows user’s drives. The server **Overview** shows combined traffic, connected devices and a chart for each enrolled device. Each graph plots one minute of read, write, and combined speeds in one-second intervals. The separate byte counters persist across restarts. Reads measure file data sent to a client and writes measure file data received from it. Folder listings, protocol overhead, and reads served entirely from a local cache are excluded.
+- **Change listening ports at runtime.** Administrators can change the file-service port and, on a directly managed web endpoint, the console port. The browser waits for the new web address and then redirects. Existing file connections can finish on the old file port.
+- **Install interactively or unattended.** Separate x64 installers register each role as an automatic Windows service. They support silent setup, unattended setup with progress, repair, and uninstall. Client Setup installs the bundled Dokan driver and runtime offline when needed.
+- **Check connectivity from the command line.** The client’s `--probe` command reports enrollment status and lists authorized shares without mounting a drive.

@@ -1,9 +1,10 @@
 .transfer-chart {
   min-width: 0;
   container-type: inline-size;
+  font-variant-numeric: tabular-nums;
   background: var(--ui-panel);
   border: 1px solid var(--ui-line);
-  border-radius: 10px;
+  border-radius: 11px;
   color: var(--ui-text);
 }
 .transfer-chart > :is(h2, h3) {
@@ -11,7 +12,7 @@
   padding: 15px 18px 0;
   overflow-wrap: anywhere;
   color: var(--ui-text);
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1.3;
   font-weight: 600;
   letter-spacing: -.02em;
@@ -20,7 +21,7 @@
   display: grid;
   align-items: center;
   grid-template-columns: minmax(0, 1fr) minmax(255px, 32%);
-  gap: 24px;
+  gap: 20px;
   padding: 12px 18px 16px;
 }
 .transfer-axis {
@@ -28,7 +29,7 @@
   justify-content: space-between;
   gap: 8px;
   color: var(--ui-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
 }
@@ -36,19 +37,19 @@
   box-sizing: border-box;
   display: block;
   width: 100%;
-  height: 120px;
+  height: 102px;
   margin: 3px 0;
-  border: 1px solid #4a4a4d;
-  background-color: #131315;
-  background-image: linear-gradient(to right, #353538 1px, transparent 1px),
-                    linear-gradient(to top, #353538 1px, transparent 1px);
+  border: 1px solid var(--ui-line);
+  color: #579ffc;
+  background-image: linear-gradient(to right, #283445 1px, transparent 1px),
+                    linear-gradient(to top, #2c3848 1px, transparent 1px);
   background-size: calc(100% / 12) 100%, 100% 25%;
 }
-.transfer-area { fill: #ffffff10; }
-.transfer-line { fill: none; vector-effect: non-scaling-stroke; }
-.transfer-line.transfer-total { stroke: #9d9da0; stroke-width: 2.8; }
-.transfer-line.transfer-read { stroke: #fafafa; stroke-width: 1.7; stroke-dasharray: 8 4; }
-.transfer-line.transfer-write { stroke: #d1d1d3; stroke-width: 2; stroke-dasharray: 1 5; stroke-linecap: round; }
+.transfer-read { color: #62a6ff; }
+.transfer-write { color: #b39aff; }
+.transfer-total { color: #edf4ff; }
+.transfer-line { fill: none; vector-effect: non-scaling-stroke; stroke: currentColor; stroke-linejoin: round; stroke-width: 2; }
+.transfer-line.transfer-total { stroke-width: 1.6; stroke-dasharray: 4 4; }
 .transfer-values {
   border-collapse: collapse;
   table-layout: auto;
@@ -78,17 +79,45 @@
   width: 18px;
   margin-right: 7px;
   vertical-align: .25em;
-  border-top: 2px solid #9d9da0;
+  border-top: 3px solid;
+  border-radius: 1px;
 }
-.transfer-swatch.transfer-read { border-top: 2px dashed #fafafa; }
-.transfer-swatch.transfer-write { border-top: 2px dotted #d1d1d3; }
+.transfer-swatch.transfer-total { border-top: 2px dashed; }
+.transfer-summary > h2 { padding-top: 17px; font-size: 16px; }
+.transfer-summary .transfer-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.transfer-summary .transfer-history svg { height: clamp(128px, 21cqi, 214px); }
+.transfer-summary .transfer-values { grid-row: 1; }
+.transfer-summary .transfer-values thead {
+  position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;
+}
+.transfer-summary .transfer-values tbody { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.transfer-summary .transfer-values tr { display: grid; align-content: start; gap: 2px; border: none; padding-inline: 12px; }
+.transfer-summary .transfer-values tr + tr { border-left: 1px solid var(--ui-line); }
+.transfer-summary .transfer-values tr:first-child { padding-left: 0; }
+.transfer-summary .transfer-values :is(td, th) { padding: 0; text-align: left; }
+.transfer-summary .transfer-values tbody th { color: #c3cee1; font-weight: 520; font-size: 12.5px; }
+.transfer-summary .transfer-values td:nth-child(2) {
+  color: var(--ui-text); font-size: clamp(15px, 3.1cqi, 21px); font-weight: 620; letter-spacing: -.025em;
+}
+.transfer-summary .transfer-values td:last-child { color: var(--ui-muted); font-size: 11.5px; font-weight: 420; }
+.transfer-summary .transfer-values td:last-child::after { content: " B"; }
+@container (max-width: 510px) {
+  .transfer-summary .transfer-values tbody { display: table-row-group; }
+  .transfer-summary .transfer-values thead { position: static; clip-path: none; width: auto; height: auto; }
+  .transfer-summary .transfer-values tr { display: table-row; }
+  .transfer-summary .transfer-values tr + tr { border-left: 0; border-top: 1px solid var(--ui-line); }
+  .transfer-summary .transfer-values td:nth-child(n) { font-size: 12px; text-align: right; padding: 6px 0 6px 5px; }
+  .transfer-summary .transfer-values td:last-child::after { content: none; }
+}
 @container (max-width: 620px) {
   .transfer-body { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .transfer-history svg { height: 92px; }
-  .transfer-values :is(th, td) { padding-block: 5px; }
+  .transfer-chart:not(.transfer-summary) .transfer-values :is(th, td) { padding-block: 5px; }
 }
 @media (forced-colors: active) {
   .transfer-line { stroke: CanvasText !important; }
+  .transfer-line.transfer-write { stroke-dasharray: 1 5; stroke-linecap: round; }
   .transfer-area { fill: none; }
   .transfer-swatch { border-color: CanvasText !important; }
+  .transfer-swatch.transfer-write { border-top-style: dotted; }
 }

@@ -24,6 +24,7 @@ internal sealed partial class PeerChecks
     private readonly PublishedShare files = new(Guid.NewGuid(), "Device folder", "File") { Directory = true };
     private readonly PublishedShare privateFiles = new(Guid.NewGuid(), "Unassigned folder", "File") { Directory = true };
     private readonly PublishedShare network = new(Guid.NewGuid(), "Device echo", "Network") { Port = 4000, Protocol = NetworkServiceProtocol.Both };
+    private readonly PublishedShare plainNetwork = new(Guid.NewGuid(), "Device without listener", "Network") { Port = 4001, Protocol = NetworkServiceProtocol.Tcp };
     private readonly PublishedShare printer;
     private readonly Guid networkId, printerId;
     private readonly IPEndPoint serverListener;
@@ -58,7 +59,7 @@ internal sealed partial class PeerChecks
                 ["id"] = Guid.NewGuid(), ["groupId"] = owner["groupIds"]![0]!.DeepClone(), ["shareId"] = id,
                 ["path"] = "", ["allow"] = source == files ? "FullControl" : "None", ["deny"] = "None",
                 ["inherit"] = source == files, ["dropAllow"] = source == null,
-                ["printAllow"] = source == printer, ["networkAllow"] = source == network ? "Both" : "None"
+                ["printAllow"] = source == printer, ["networkAllow"] = source?.Kind == "Network" ? "Both" : "None"
             });
             return id;
         }
@@ -66,6 +67,7 @@ internal sealed partial class PeerChecks
         Add(files);
         Add(privateFiles);
         networkId = Add(network);
+        Add(plainNetwork);
         printerId = Add(printer);
     }
 
@@ -142,7 +144,14 @@ internal sealed partial class PeerChecks
             var folder = entry with { Name = "Device folder", Attributes = FileAttributes.Directory, Length = 0 };
             var printed = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var publish = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var publisher = PeerClient.PublishAsync(peer.For(other).AuxiliaryAsync, [files, privateFiles, network, printer],
+            int refuseNextHandshake = 0, tcpOpens = 0;
+            Task<(TcpClient, SecureTransport)> ConnectAsync(CancellationToken ct)
+            {
+                if (Interlocked.Exchange(ref refuseNextHandshake, 0) != 0)
+                    throw new SocketException((int)SocketError.ConnectionReset);
+                return peer.For(other).AuxiliaryAsync(ct);
+            }
+            var publisher = PeerClient.PublishAsync(ConnectAsync, [files, privateFiles, network, plainNetwork, printer],
                 (source, r, _) => Task.FromResult<RpcResponse>(source != files.Id && source != privateFiles.Id ? throw new IOException() : r.Operation switch
                 {
                     "Stat" => new() { Entry = r.Path == "" ? folder : entry },
@@ -154,6 +163,7 @@ internal sealed partial class PeerChecks
                 }), publish.Token, async (source, protocol, ct) =>
                 {
                     if (source != network.Id) throw new IOException();
+                    if (protocol == NetworkServiceProtocol.Tcp) Interlocked.Increment(ref tcpOpens);
                     var socket = protocol == NetworkServiceProtocol.Tcp ? new Socket(SocketType.Stream, ProtocolType.Tcp) :
                         new Socket(SocketType.Dgram, ProtocolType.Udp);
                     await socket.ConnectAsync(address, ct);
@@ -173,6 +183,11 @@ internal sealed partial class PeerChecks
                     await Task.Delay(80, token);
                     await phone.RefreshAsync(id, token);
                 } while (!phone.Catalogs[id].Services.Any(s => s.Id == networkId));
+                var services = phone.Catalogs[id].Services;
+                check(services.Single(s => s.Id == networkId).Port == serverListener.Port && serverListener.Port != network.Port,
+                    "A published service advertises the server listener port to clients");
+                check(services.Single(s => s.Name == plainNetwork.Name).Port == plainNetwork.Port,
+                    "A published service without a server listener advertises its original port");
                 async Task<RpcResponse> Call(RpcRequest r) => (await sender.CallAsync(r, token: token)).Response;
                 var roots = await Call(new() { Operation = "List", Path = "/" });
                 check(roots.Entries!.Any(e => e.Name == files.Name) && roots.Entries!.All(e => e.Name != "Lab Drop"),
@@ -196,8 +211,13 @@ internal sealed partial class PeerChecks
                 using var relay = new PortRelay(phone, new(id, networkId, network.Name, network.Protocol, local.Port), _ => { });
                 relay.Start();
                 CheckServerBindings(check);
+                Interlocked.Exchange(ref refuseNextHandshake, 1);
                 await CheckEchoAsync(serverListener, "server loopback listener", listener, datagrams, check, token);
+                check(refuseNextHandshake == 0 && tcpOpens == 1,
+                    "A reset publisher handshake is retried before opening the target exactly once");
                 await CheckEchoAsync(local, "client listener", listener, datagrams, check, token);
+                await CheckHttpAsync(serverListener, "server loopback listener", listener, check, token);
+                await CheckHttpAsync(local, "client listener", listener, check, token);
                 var (socket, wire) = await phone.For(id).AuxiliaryAsync(token);
                 using (socket)
                 using (wire)

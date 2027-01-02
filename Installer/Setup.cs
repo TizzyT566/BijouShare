@@ -81,6 +81,14 @@ namespace BijouShare.Installer
                         return 1603;
                     }
                 }
+                // Check before asking for credentials, staging files or installing Dokan.
+                string platformIssue = WindowsEdition.Check(operation);
+                if (platformIssue != null)
+                {
+                    if (unattended) Console.Error.WriteLine(platformIssue);
+                    else Show(platformIssue, MessageBoxIcon.Error);
+                    return 1633; // ERROR_INSTALL_PLATFORM_UNSUPPORTED
+                }
 #if SERVER
                 // Serialize credential validation, its temporary logon right, and service
                 // changes across sessions, including the interval before MSI takes its lock.
@@ -137,7 +145,7 @@ namespace BijouShare.Installer
                 }
 #else
                 string issue;
-                int prerequisite = DokanPrerequisite.Ensure(operation, DokanPrerequisite.NativeDriverMachine,
+                int prerequisite = DokanPrerequisite.Ensure(operation, WindowsEdition.NativeMachine,
                     DokanPrerequisite.Problem, () => RunPackage(null, true, false, null,
                         "BijouShare.Dokan.x64.msi", DokanPrerequisite.Verify), out issue);
                 if (issue != null)
@@ -350,6 +358,69 @@ namespace BijouShare.Installer
         }
     }
 
+    internal static class WindowsEdition
+    {
+        internal static string Check(string operation)
+        {
+            // Allow removing the old package after an in-place Windows upgrade.
+            if (operation == "/uninstall") return null;
+            // The MSI reads the same native registry view. ProductName can still
+            // report Windows 10 on Windows 11, and VersionNT does not identify a build.
+            int build;
+            if (!Int32.TryParse(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "CurrentBuildNumber", null) as string, NumberStyles.None, CultureInfo.InvariantCulture, out build))
+                return "Setup could not determine the Windows build. Check Windows Update and run setup again.";
+            return Problem(build, NativeMachine(), ProviderAvailable);
+        }
+
+        internal static string Problem(int build, ushort machine, Func<string, bool> provider)
+        {
+            if (machine != 0x8664) return "BijouShare requires x64 Windows on an Intel or AMD processor.";
+#if BIJOU_WIN10
+            if (build < 17763 || build >= 22000)
+                return "This installer requires Windows 10 version 1809 or later, or Windows Server 2019 or 2022. " +
+                    "For Windows 11 or Windows Server 2025, use the Windows 11 installer.";
+#else
+            if (build < 22000)
+                return "This is the Windows 11 installer. For Windows 10 or Windows Server 2019 or 2022, use the Windows 10 installer.";
+            if (build < 26100)
+                return "Update to Windows 11 version 24H2 or later before installing BijouShare.";
+            if (!provider("SHA3-256") || !provider("ML-KEM"))
+                return "This Windows build lacks the native SHA3-256 or ML-KEM support BijouShare requires. " +
+                    "Install the latest cumulative update for Windows 11 or Windows Server 2025, restart Windows and try again.";
+#endif
+            return null;
+        }
+
+        internal static ushort NativeMachine()
+        {
+            ushort process, native;
+            // A win-x64 program emulated on Windows on Arm is not a native x64 system.
+            try { if (IsWow64Process2(new IntPtr(-1), out process, out native)) return native; }
+            catch (EntryPointNotFoundException) { } // Predates all supported Windows builds.
+            return 0;
+        }
+
+        private static bool ProviderAvailable(string algorithm)
+        {
+            IntPtr provider;
+            if (BCryptOpenAlgorithmProvider(out provider, algorithm, null, 0) != 0) return false;
+            BCryptCloseAlgorithmProvider(provider, 0);
+            return true;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+
+        [DllImport("bcrypt.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int BCryptOpenAlgorithmProvider(out IntPtr provider, string algorithm, string implementation, int flags);
+
+        [DllImport("bcrypt.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int BCryptCloseAlgorithmProvider(IntPtr provider, int flags);
+    }
+
 #if SERVER
     internal static class ServerTrayStartup
     {
@@ -480,7 +551,7 @@ namespace BijouShare.Installer
                     if (service == null || !Object.Equals(service.GetValue("Type"), 2) || start < 0 || start > 3)
                         return "The Dokany filesystem driver is missing or disabled.";
                     string driver = ResolveDriverPath(service.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string);
-                    if (driver == null || !VersionMatches(driver) || !MatchesMachine(driver, NativeDriverMachine()))
+                    if (driver == null || !VersionMatches(driver) || !MatchesMachine(driver, WindowsEdition.NativeMachine()))
                         return "The registered Dokany driver is missing or incompatible.";
                 }
                 return null;
@@ -514,15 +585,6 @@ namespace BijouShare.Installer
             return version.FileMajorPart == 2 && version.FileMinorPart >= 3;
         }
 
-        internal static ushort NativeDriverMachine()
-        {
-            ushort process, native;
-            // A win-x64 application on Windows on Arm still needs an Arm64 kernel driver.
-            try { if (IsWow64Process2(new IntPtr(-1), out process, out native)) return native; }
-            catch (EntryPointNotFoundException) { } // Older x64 Windows did not support x64-on-Arm emulation.
-            return 0x8664;
-        }
-
         private static bool MatchesMachine(string path, ushort machine)
         {
             using (var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
@@ -537,7 +599,6 @@ namespace BijouShare.Installer
             }
         }
 
-        [DllImport("kernel32.dll")] private static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
     }
 
 #endif

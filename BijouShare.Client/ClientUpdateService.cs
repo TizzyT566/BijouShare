@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
@@ -93,7 +94,28 @@ internal sealed class ClientUpdateCache(string directory, byte[] publicKey)
 
 internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, IHostApplicationLifetime lifetime) : BackgroundService
 {
-    internal static string PipeName(int pid) => $"BijouShare.Client.Update.v1.{pid}";
+    internal enum Request : byte { Stage = 1, Install = 2 }
+    internal enum InstallReply : byte { Refused, Accepted, AdministratorRequired }
+    internal static string PipeName(int pid) => $"BijouShare.Client.Update.v2.{pid}";
+
+    // An early install request contains only the version reviewed by the user.
+    // The service selects and verifies the staged package independently.
+    internal static byte[] InstallRequest(Version version)
+    {
+        var request = new byte[5];
+        request[0] = (byte)Request.Install;
+        request[1] = checked((byte)version.Major);
+        request[2] = checked((byte)version.Minor);
+        BinaryPrimitives.WriteUInt16BigEndian(request.AsSpan(3), checked((ushort)version.Build));
+        return request;
+    }
+
+    internal static Version ReadVersion(ReadOnlySpan<byte> request) =>
+        new(request[0], request[1], BinaryPrimitives.ReadUInt16BigEndian(request[2..]));
+
+    internal static InstallReply ReviewInstall(bool enabled, Version reviewed, Version? pending, bool soleSession) =>
+        !enabled || reviewed != pending ? InstallReply.Refused :
+        soleSession ? InstallReply.Accepted : InstallReply.AdministratorRequired;
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task Ready => ready.Task;
     private static bool Expected(Exception e) => e is IOException or UnauthorizedAccessException or CryptographicException or
@@ -154,12 +176,16 @@ internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, I
         }
     }
 
-    private static async Task ReceiveAsync(ClientUpdateCache cache, NamedPipeServerStream pipe, CancellationToken stop)
+    private async Task ReceiveAsync(ClientUpdateCache cache, NamedPipeServerStream pipe, CancellationToken stop)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        var manifest = new byte[ClientRelease.ManifestSize];
-        await pipe.ReadExactlyAsync(manifest, deadline.Token);
+        var header = new byte[1];
+        await pipe.ReadExactlyAsync(header, deadline.Token);
+        var request = (Request)header[0];
+        if (request is not (Request.Stage or Request.Install)) return;
+        var body = new byte[request == Request.Install ? 4 : ClientRelease.ManifestSize];
+        await pipe.ReadExactlyAsync(body, deadline.Token);
         if (!ElevatedDriveRestoreService.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) || pid <= 0) return;
         using var worker = Process.GetProcessById(pid);
         if (!ElevatedDriveRestoreService.IsInstalledWorker(worker.SafeHandle) || worker.SessionId == 0) return;
@@ -171,7 +197,22 @@ internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, I
         });
         if (owner == null || worker.HasExited || !UserSessionLauncher.IsLaunchedWorker(worker.SessionId, pid, owner)) return;
 
-        var release = ClientRelease.Verify(manifest, ClientRelease.InstalledKey());
+        if (request == Request.Install)
+        {
+            var reviewed = ReadVersion(body);
+            var reply = ReviewInstall(UpdatePolicy.Enabled, reviewed, UpdatePolicy.Pending,
+                UserSessionLauncher.IsSoleUpdateSession(worker.SessionId));
+            await pipe.WriteAsync(new byte[] { (byte)reply }, deadline.Token);
+            if (reply == InstallReply.Accepted)
+            {
+                // This is a timing request for this session only. Do not persist it
+                // across a service restart or write the administrator's policy.
+                await ApplyAsync(cache, newBoot: false, stop, reviewed);
+            }
+            return;
+        }
+
+        var release = ClientRelease.Verify(body, ClientRelease.InstalledKey());
         var floor = UpdatePolicy.Pending ?? ClientRelease.Current;
         if (!UpdatePolicy.Enabled || release.Version <= floor)
         {
@@ -180,7 +221,7 @@ internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, I
         }
         deadline.CancelAfter(TimeSpan.FromMinutes(15));
         await pipe.WriteAsync(new byte[] { 1 }, deadline.Token);
-        await cache.StageAsync(manifest, pipe, floor, () => UpdatePolicy.Enabled, deadline.Token);
+        await cache.StageAsync(body, pipe, floor, () => UpdatePolicy.Enabled, deadline.Token);
         UpdatePolicy.Write("Pending", release.Version.ToString());
         UpdatePolicy.Write("Status", "");
         await pipe.WriteAsync(new byte[] { 2 }, deadline.Token);
@@ -189,10 +230,10 @@ internal sealed class ClientUpdateService(ILogger<ClientUpdateService> logger, I
     internal static bool ShouldInstall(bool enabled, bool newBoot, string? request, Version version) =>
         enabled && (newBoot || request == version.ToString());
 
-    private async Task ApplyAsync(ClientUpdateCache cache, bool newBoot, CancellationToken stop)
+    private async Task ApplyAsync(ClientUpdateCache cache, bool newBoot, CancellationToken stop, Version? reviewed = null)
     {
-        var requested = UpdatePolicy.Read("InstallNow") as string;
-        UpdatePolicy.Write("InstallNow", "");
+        var requested = reviewed?.ToString() ?? UpdatePolicy.Read("InstallNow") as string;
+        if (reviewed == null) UpdatePolicy.Write("InstallNow", "");
         ClientRelease? pending;
         try { pending = cache.Pending(ClientRelease.Current); }
         catch (Exception e) when (Expected(e))

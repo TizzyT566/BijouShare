@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111112">
+  <meta name="theme-color" content="#0b0e13">
   <title>BijouShare · Client</title>
   <link rel="icon" href="/bijou-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/console.css">
   <link rel="stylesheet" href="/client.css">
   <link rel="stylesheet" href="/sharing.css">
   <link rel="stylesheet" href="/transfer-monitor.css">
+  <script src="/console.js" defer></script>
   <script src="/transfer-monitor.js" defer></script>
   <script src="/network-services.js" defer></script>
   <script src="/vpns.js" defer></script>
@@ -29,20 +30,24 @@
 
   <main id="setup" class="welcome" hidden>
     <div class="setup-card">
-      <div class="setup-visual">
-        <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>BijouShare<small>Client console<span data-version></span></small></span></div>
-      </div>
       <div class="setup-fields">
-        <h1>Set up BijouShare</h1>
-        <p class="muted">Choose the name server administrators will see when you connect.</p>
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>BijouShare</div>
+        <h1>Set up your Windows client</h1>
+        <p class="muted">Give this PC a name others will recognize when you connect to a server or send files.</p>
         <p id="setup-links" class="notice" hidden>Finish setup to review your pending server link. Connecting requires your confirmation.</p>
         <form id="setup-form">
           <label for="setup-name">Device name</label>
           <input id="setup-name" name="deviceName" maxlength="100" required autocomplete="off" aria-describedby="name-help">
-          <p id="name-help" class="hint">You can change this later in Device settings.</p>
+          <p id="name-help" class="hint">You can change the name in Device settings. Your fingerprint stays the same.</p>
           <button id="finish-setup" type="submit" class="primary">Finish setup <span class="bi bi-arrow" aria-hidden="true"></span></button>
           <p id="setup-error" class="error" role="alert"></p>
         </form>
+      </div>
+      <div class="setup-next">
+        <h2>After setup</h2>
+        <div class="item"><span class="ui-tile blue"><span class="bi bi-drives" aria-hidden="true"></span></span><div><h3>Add a drive</h3><p class="muted">Choose a name and a free drive letter.</p></div></div>
+        <div class="item"><span class="ui-tile violet"><span class="bi bi-link" aria-hidden="true"></span></span><div><h3>Connect a server</h3><p class="muted">Use a link from your server administrator.</p></div></div>
+        <div class="item"><span class="ui-tile mint"><span class="bi bi-folder" aria-hidden="true"></span></span><div><h3>Open File Explorer</h3><p class="muted">Browse the folders shared with you.</p></div></div>
       </div>
     </div>
   </main>
@@ -50,100 +55,116 @@
   <div id="dashboard" class="shell" hidden>
     <a href="#content" class="skip">Skip to content</a>
     <aside class="rail">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>BijouShare<small>Client console<span data-version></span></small></span></div>
-      <p class="rail-label drive-label">Your drives</p>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span>BijouShare</div>
       <div id="sidebar-tabs" role="tablist" aria-orientation="vertical" aria-label="Client management">
+        <p class="rail-label drive-label" role="presentation">Your drives</p>
         <div id="drive-tabs" role="presentation"></div>
         <button type="button" role="tab" id="tab-add" aria-controls="add" aria-selected="false" tabindex="-1"><span class="bi bi-plus" aria-hidden="true"></span>Add drive</button>
-        <div class="rail-divider" role="presentation"></div>
+        <p class="rail-label" role="presentation">Connections</p>
         <button type="button" role="tab" id="tab-network-services" aria-controls="network-services" aria-selected="false" tabindex="-1"><span class="bi bi-network" aria-hidden="true"></span>Network services</button>
         <button type="button" role="tab" id="tab-vpns" aria-controls="vpns" aria-selected="false" tabindex="-1"><span class="bi bi-shield" aria-hidden="true"></span>VPNs</button>
         <button type="button" role="tab" id="tab-printers" aria-controls="printers" aria-selected="false" tabindex="-1"><span class="bi bi-printer" aria-hidden="true"></span>Printers</button>
-        <div class="rail-divider" role="presentation"></div>
-        <button type="button" role="tab" id="tab-publishing" aria-controls="publishing" aria-selected="false" tabindex="-1"><span class="bi bi-folder" aria-hidden="true"></span>Shared by me</button>
-        <button type="button" role="tab" id="tab-data-drop" aria-controls="data-drop" aria-selected="false" tabindex="-1"><span class="bi bi-drop" aria-hidden="true"></span>Data Drop</button>
+        <p class="rail-label" role="presentation">Workspace</p>
+        <button type="button" role="tab" id="tab-publishing" aria-controls="publishing" aria-selected="false" tabindex="-1"><span class="bi bi-share" aria-hidden="true"></span>Shared by me</button>
+        <button type="button" role="tab" id="tab-data-drop" aria-label="Data Drop" aria-controls="data-drop" aria-selected="false" tabindex="-1"><span class="bi bi-drop" aria-hidden="true"></span>Data Drop<span id="drop-count" class="ui-badge blue" aria-hidden="true" hidden></span></button>
         <button type="button" role="tab" id="tab-transfers" aria-controls="transfers" aria-selected="false" tabindex="-1"><span class="bi bi-activity" aria-hidden="true"></span>Transfers</button>
         <button type="button" role="tab" id="tab-settings" aria-controls="settings" aria-selected="false" tabindex="-1"><span class="bi bi-settings" aria-hidden="true"></span>Device settings</button>
       </div>
-      <div class="profile">
-        <span class="profile-icon"><span class="bi bi-monitor" aria-hidden="true"></span></span>
-        <div><small>This device</small><strong id="sidebar-name"></strong></div>
+      <div class="rail-foot">
+        <div class="rail-version"><span class="bi bi-shield" aria-hidden="true"></span><span>Client<span data-version></span></span></div>
+        <button type="button" class="profile" data-view="settings" title="Device settings">
+          <span class="ui-tile violet"><span class="bi bi-monitor" aria-hidden="true"></span></span>
+          <span><strong id="sidebar-name"></strong><small>This device</small></span>
+          <span class="bi bi-chevron" aria-hidden="true"></span>
+        </button>
       </div>
     </aside>
 
     <main id="content" class="main" tabindex="-1">
       <header class="topbar">
-        <div class="crumb"><span>Client console</span><span class="bi bi-chevron" aria-hidden="true"></span><strong id="view-name"></strong></div>
-        <button id="refresh" type="button" hidden><span class="bi bi-refresh" aria-hidden="true"></span>Refresh connections</button>
+        <div class="crumb"><span><span class="bi bi-monitor" aria-hidden="true"></span> Client console</span><span class="bi bi-chevron" aria-hidden="true"></span><strong id="view-name"></strong></div>
+        <button id="refresh" type="button" class="quiet icon-button" title="Refresh connections" aria-label="Refresh connections" hidden><span class="bi bi-refresh" aria-hidden="true"></span></button>
       </header>
       <div class="workspace">
         <p id="refresh-error" class="error" role="alert"></p>
         <p id="service-notice" class="notice" role="status" hidden></p>
-        <div class="panel" id="drop-review" hidden><strong role="status"></strong><button id="drop-review-button" type="button">Review files</button></div>
-        <div id="update-review" class="panel" hidden>
+        <div class="review-bar" id="drop-review" hidden><span class="bi bi-drop" aria-hidden="true"></span><strong role="status"></strong><button id="drop-review-button" type="button">Review files</button></div>
+        <div id="update-review" class="review-bar" hidden><span class="bi bi-download" aria-hidden="true"></span>
           <strong id="update-ready" role="status"></strong>
           <button id="review-update" type="button">Review changes<span class="bi bi-chevron" aria-hidden="true"></span></button>
         </div>
-        <section id="link-review" class="panel" aria-label="Pending server links" hidden>
-          <div><h2 id="link-count" role="status"></h2><p id="link-next" class="server-name"></p></div>
+        <section id="link-review" class="review-bar" aria-label="Pending server links" hidden>
+          <span class="bi bi-link" aria-hidden="true"></span><div><h2 id="link-count" role="status"></h2><p id="link-next" class="server-name"></p></div>
           <button type="button" id="review-link">Review link</button>
         </section>
         <div id="drive-panels"></div>
 
         <section id="add" role="tabpanel" aria-labelledby="tab-add" hidden>
-          <div class="drive-hero">
-            <div class="hero-content"><h1 id="add-title">Add your first drive</h1>
-              <p class="hero-description">Bring server folders together under one drive letter in File Explorer.</p>
-            </div>
+          <div class="page-heading"><h1 id="add-title">Add your first drive</h1>
+            <p class="muted">Choose how the drive will appear in File Explorer.</p>
           </div>
-          <div class="panel configure">
-            <div class="section-title"><span class="tile"><span class="bi bi-drives" aria-hidden="true"></span></span><h2>Drive details</h2></div>
-            <form id="add-drive" class="action-form">
-              <div class="drive-fields">
+          <div class="split add-drive-grid">
+            <div class="panel">
+              <div class="section-title"><h2>Drive details</h2></div>
+              <form id="add-drive" class="panel-body">
                 <label>Drive name<input id="new-drive-name" name="name" maxlength="32" required autocomplete="off"></label>
                 <label>Drive letter<select id="new-letter" name="mountPoint" required></select></label>
-                <button id="add-drive-button" type="submit" class="primary"><span class="bi bi-plus" aria-hidden="true"></span>Add drive</button>
+                <p id="letter-help" class="hint" hidden>No drive letters are available. Free a letter in Windows to add a drive.</p>
+                <p id="drives-error" class="error" role="alert"></p>
+                <div class="form-actions"><button id="add-drive-button" type="submit" class="primary"><span class="bi bi-plus" aria-hidden="true"></span>Add drive</button></div>
+              </form>
+            </div>
+            <section class="panel">
+              <div class="section-title"><h2>File Explorer preview</h2><span class="muted">This PC</span></div>
+              <div class="panel-body">
+                <div class="item drive-preview"><span class="ui-tile blue"><span class="bi bi-drives" aria-hidden="true"></span></span><div><h3 id="drive-preview-name"></h3><p class="muted">BijouShare virtual drive</p></div></div>
+                <div class="notice"><span class="bi bi-link" aria-hidden="true"></span><div id="drive-preview-hint"></div></div>
               </div>
-              <p id="letter-help" class="hint" hidden>No drive letters are available. Free a letter in Windows to add a drive.</p>
-              <p id="drives-error" class="error" role="alert"></p>
-            </form>
+            </section>
           </div>
           <div id="pending" class="panel" hidden>
-            <div class="section-title"><span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span><div><h2>Servers without a drive</h2><p class="muted">Add a drive to browse shared files. Network services, printers and VPNs work without a drive.</p></div></div>
-            <ul id="pending-list"></ul><p id="pending-error" class="error" role="alert"></p>
+            <div class="section-title"><span class="ui-tile violet"><span class="bi bi-server" aria-hidden="true"></span></span><div><h2>Servers without a drive</h2><p class="muted">Add a drive to browse shared files. Network services, printers and VPNs work without a drive.</p></div></div>
+            <ul id="pending-list"></ul>
           </div>
         </section>
 
         <section id="network-services" role="tabpanel" aria-labelledby="tab-network-services" hidden>
-          <div class="page-heading"><h1>Network services</h1><p class="muted">Choose a local port, start a listener, then connect your app to that port on 127.0.0.1. Listeners start again after sign-in.</p></div>
-          <details class="network-connect">
-            <summary>Connect a server</summary>
-            <form id="network-connect-form">
-              <label>Connection or invite link<input name="uri" required placeholder="wad://server:7443/fingerprint#invite" autocomplete="off" spellcheck="false"></label>
-              <button type="submit" class="primary">Connect</button>
-              <p id="network-connect-error" class="error" role="alert"></p>
-            </form>
-          </details>
+          <div class="page-heading">
+            <div><h1>Network services</h1><p class="muted">Choose a local port for each service. Active listeners start again after sign-in.</p></div>
+            <details class="network-connect">
+              <summary><span class="bi bi-plus" aria-hidden="true"></span>Connect a server</summary>
+              <form id="network-connect-form" class="panel">
+                <label>Connection or invite link<textarea name="uri" rows="2" required placeholder="Paste a wad:// link" autocomplete="off" spellcheck="false"></textarea></label>
+                <button type="submit" class="primary">Connect</button>
+                <p id="network-connect-error" class="error" role="alert"></p>
+              </form>
+            </details>
+          </div>
           <p id="network-catalog-status" role="status" class="notice" hidden></p>
           <p id="network-empty" class="muted">Loading shared services…</p>
-          <div id="network-service-list"></div>
+          <section class="panel services-panel" hidden>
+            <div class="section-title"><h2>Available services</h2><span id="service-summary" class="ui-badge mint"></span></div>
+            <div class="service-columns" aria-hidden="true"><span>Service</span><span>Protocol</span><span>Local port</span><span>Local address</span></div>
+            <div id="network-service-list"></div>
+          </section>
+          <div class="notice"><span class="bi bi-lock" aria-hidden="true"></span><div><strong>Private to your Windows account</strong><p>Connect your app to the local address on 127.0.0.1. Other computers cannot reach these listeners.</p></div></div>
         </section>
 
         <section id="vpns" role="tabpanel" aria-labelledby="tab-vpns" hidden>
-          <div class="page-heading"><h1>VPNs</h1>
-            <p class="muted">The installed client reconnects joined VPNs when you sign in or the client restarts. Choose Leave to stop reconnecting. Open VPN status to see members and your active rules.</p>
+          <div class="page-heading">
+            <div><h1>VPNs</h1><p class="muted">Joined networks reconnect at sign-in and when the client restarts. Choose Leave to stop reconnecting.</p></div>
+            <details class="network-connect">
+              <summary><span class="bi bi-plus" aria-hidden="true"></span>Connect a server</summary>
+              <form id="vpn-connect-form" class="panel">
+                <label>Connection or invite link<textarea name="uri" rows="2" required placeholder="Paste a wad:// link" autocomplete="off" spellcheck="false"></textarea></label>
+                <button type="submit" class="primary">Connect</button>
+                <p class="error" role="alert"></p>
+              </form>
+            </details>
           </div>
-          <div class="notice vpn-notice"><strong>Applies to this PC</strong>
-            <p>Join connects this PC immediately. All Windows accounts can use the VPN. Other members can see your device name, fingerprint and VPN IP, and may reach services allowed by your firewall and the server’s port rules.</p>
+          <div class="notice vpn-notice"><span class="bi bi-shield" aria-hidden="true"></span><div><strong>VPN access applies to this PC</strong>
+            <p>Join connects this PC immediately. All Windows accounts can use the VPN. Other members can see your device name, fingerprint and VPN IP, and may reach services allowed by your firewall and the server’s port rules.</p></div>
           </div>
-          <details class="network-connect">
-            <summary>Connect a server</summary>
-            <form id="vpn-connect-form">
-              <label>Connection or invite link<input name="uri" required placeholder="wad://server:7443/fingerprint#invite" autocomplete="off" spellcheck="false"></label>
-              <button type="submit" class="primary">Connect</button>
-              <p class="error" role="alert"></p>
-            </form>
-          </details>
           <p id="vpn-error" class="error" role="alert"></p>
           <p id="vpn-warning" role="status" class="notice" hidden></p>
           <p id="vpn-empty" class="muted">Checking for VPNs…</p>
@@ -151,58 +172,66 @@
         </section>
 
         <section id="printers" role="tabpanel" aria-labelledby="tab-printers" hidden>
-          <div class="page-heading"><h1>Printers</h1><p class="muted">Add a shared printer to use it from the Print dialog in your Windows apps. Windows may ask for administrator approval.</p>
-            <p class="muted">Choose a resolution supported by the server printer. Automatic uses the Windows job’s DPI when supported, or the printer’s default. Changes apply to new jobs.</p>
+          <div class="page-heading">
+            <div><h1>Printers</h1><p class="muted">Add printers to the Windows Print dialog for your account. Windows may ask for administrator approval.</p></div>
+            <details class="network-connect">
+              <summary><span class="bi bi-plus" aria-hidden="true"></span>Connect a server</summary>
+              <form id="printer-connect-form" class="panel">
+                <label>Connection or invite link<textarea name="uri" rows="2" required placeholder="Paste a wad:// link" autocomplete="off" spellcheck="false"></textarea></label>
+                <button type="submit" class="primary">Connect</button>
+                <p class="error" role="alert"></p>
+              </form>
+            </details>
           </div>
-          <details class="network-connect">
-            <summary>Connect a server</summary>
-            <form id="printer-connect-form">
-              <label>Connection or invite link<input name="uri" required placeholder="wad://server:7443/fingerprint#invite" autocomplete="off" spellcheck="false"></label>
-              <button type="submit" class="primary">Connect</button>
-              <p class="error" role="alert"></p>
-            </form>
-          </details>
           <p id="printer-warning" class="notice" role="status" hidden></p>
           <p id="printer-error" class="error" role="alert"></p>
           <p id="printer-empty" class="muted">Checking for shared printers…</p>
           <div id="printer-list"></div>
+          <div class="notice"><span class="bi bi-printer" aria-hidden="true"></span><div><strong>Automatic resolution</strong><p>Uses the print job’s DPI if the server printer supports it. Otherwise, the printer’s default applies. Changes apply to new jobs.</p></div></div>
         </section>
         <section id="publishing" role="tabpanel" aria-labelledby="tab-publishing" hidden>
           <div class="page-heading"><h1>Shared by me</h1>
-            <p class="muted">Publish items from this PC. The server administrator chooses which groups can use them while this client is online.</p>
+            <p class="muted">Choose what to share from this PC. The server administrator decides which groups can use each item.</p>
           </div>
           <p id="publish-status" class="notice" role="status" hidden></p>
-          <div class="panel peer-panel">
-            <h2>Publish an item</h2>
-            <form id="publish-form" autocomplete="off">
-              <div class="peer-fields">
-                <label>Server<select id="publish-server" required></select></label>
-                <label>Share type<select id="publish-kind">
-                  <option value="File">File, folder or drive</option><option value="Network">Network service</option><option value="Printer">Printer</option>
-                </select></label>
-                <label>Share name<input id="publish-name" required maxlength="80" placeholder="Name on the server"></label>
-              </div>
-              <div id="publish-file">
-                <label>Local path<input id="publish-path" placeholder="C:\Projects, D:\ or C:\Photos\Image.jpg" maxlength="2048" required></label>
-                <p class="hint">Read-only. Sharing a folder or drive includes its contents. Linked paths and your BijouShare profile are excluded.</p>
-              </div>
-              <div id="publish-network" hidden>
-                <div class="peer-fields">
-                  <label>Hostname or IP<input id="publish-host" placeholder="192.168.1.20" maxlength="253" disabled required></label>
-                  <label>Destination port<input id="publish-port" type="number" min="1" max="65535" disabled required></label>
-                  <label>Protocol<select id="publish-protocol"><option>TCP</option><option>UDP</option><option>Both</option></select></label>
-                </div>
-                <p class="hint">Approved devices can connect through this PC. The server administrator can also allow apps on the server to use this service.</p>
-              </div>
-              <div id="publish-printer" hidden>
-                <label>Local printer<select id="publish-queue" required disabled></select></label>
-                <p class="hint">Only supported hardware printers are listed. Approved print jobs go directly to the selected queue.</p>
-              </div>
-              <div class="peer-actions"><button type="submit" class="primary"><span class="bi bi-plus" aria-hidden="true"></span>Publish</button></div>
+          <div class="split publishing-grid">
+            <div class="panel peer-panel">
+              <div class="section-title"><h2>Shared items</h2><span id="publication-count" class="muted"></span></div>
+              <p id="publish-background" class="hint" role="status" hidden></p>
+              <div id="publish-list"></div>
               <p class="error" role="alert"></p>
-            </form>
+            </div>
+            <div class="panel peer-panel">
+              <div class="section-title"><h2>Publish an item</h2></div>
+              <form id="publish-form" autocomplete="off" class="panel-body">
+                <div class="peer-fields">
+                  <label>Server<select id="publish-server" required></select></label>
+                  <label>Share type<select id="publish-kind">
+                    <option value="File">File, folder or drive</option><option value="Network">Network service</option><option value="Printer">Printer</option>
+                  </select></label>
+                  <label>Share name<input id="publish-name" required maxlength="80" placeholder="Name on the server"></label>
+                </div>
+                <div id="publish-file">
+                  <label>Local path<input id="publish-path" placeholder="C:\Projects, D:\ or C:\Photos\Image.jpg" maxlength="2048" required></label>
+                  <p class="hint">Read-only. Sharing a folder or drive includes its contents. Linked paths and your BijouShare profile are excluded.</p>
+                </div>
+                <div id="publish-network" hidden>
+                  <div class="peer-fields">
+                    <label>Hostname or IP<input id="publish-host" placeholder="192.168.1.20" maxlength="253" disabled required></label>
+                    <label>Destination port<input id="publish-port" type="number" min="1" max="65535" disabled required></label>
+                    <label>Protocol<select id="publish-protocol"><option>TCP</option><option>UDP</option><option>Both</option></select></label>
+                  </div>
+                  <p class="hint">Approved devices can connect through this PC. The server administrator can also allow apps on the server to use this service.</p>
+                </div>
+                <div id="publish-printer" hidden>
+                  <label>Local printer<select id="publish-queue" required disabled></select></label>
+                  <p class="hint">Only supported hardware printers are listed. Approved print jobs go directly to the selected queue.</p>
+                </div>
+                <div class="peer-actions"><button type="submit" class="primary"><span class="bi bi-plus" aria-hidden="true"></span>Publish item</button></div>
+                <p class="error" role="alert"></p>
+              </form>
+            </div>
           </div>
-          <div class="panel peer-panel"><h2>Published items</h2><div id="publish-list"></div><p class="error" role="alert"></p></div>
         </section>
 
         <section id="data-drop" role="tabpanel" aria-labelledby="tab-data-drop" hidden>
@@ -211,46 +240,58 @@
           </div>
           <p id="drop-status" class="notice" role="status" hidden></p>
           <div class="panel peer-panel" id="drop-incoming" hidden>
-            <h2>Incoming files</h2><div id="drop-offers"></div><p class="error" role="alert"></p>
+            <div class="section-title"><h2><span class="bi bi-drop" aria-hidden="true"></span>Incoming files</h2></div><div id="drop-offers"></div><p class="error" role="alert"></p>
+          </div>
+          <div class="split drop-grid">
+            <div class="panel peer-panel">
+              <div class="section-title"><h2>Send files</h2><span id="recipient-count" class="ui-badge mint"></span></div>
+              <form id="drop-upload" class="panel-body">
+                <label>Recipient<select id="drop-target" aria-describedby="drop-target-info drop-fingerprint" required></select></label>
+                <div id="drop-recipient" hidden>
+                  <p id="drop-target-info" class="hint"></p>
+                  <code id="drop-fingerprint" class="peer-id"></code>
+                </div>
+                <label class="file-picker"><span class="bi bi-upload" aria-hidden="true"></span><span>Drop files here or browse</span>
+                  <span class="hint">Choose one or more files</span>
+                  <input id="drop-files" type="file" required multiple aria-label="Files" aria-describedby="drop-selection">
+                </label>
+                <div class="drop-selection" hidden>
+                  <span id="drop-selection" class="muted"></span>
+                  <button type="button" id="drop-clear" class="quiet">Clear selection</button>
+                </div>
+                <details id="drop-file-details" hidden>
+                  <summary>Selected files</summary>
+                  <ul id="drop-file-list"></ul>
+                </details>
+                <progress id="drop-progress" aria-label="Files processed" hidden></progress>
+                <div class="peer-actions">
+                  <button type="submit" class="primary" disabled>Send files<span class="bi bi-arrow" aria-hidden="true"></span></button>
+                  <button type="button" id="drop-cancel" hidden>Cancel</button>
+                  <span id="drop-sending" class="muted" role="status"></span>
+                </div>
+                <p class="error" role="alert"></p>
+              </form>
+            </div>
+            <div class="panel peer-panel">
+              <div class="section-title"><h2>Receiving</h2></div>
+              <form id="drop-settings" class="panel-body">
+                <label class="perf-option"><span>Receive files<span class="hint">Makes this device visible to members of your Data Drops.</span></span>
+                  <input id="drop-enable" type="checkbox" role="switch"></label>
+                <label>Destination folder<input id="drop-folder" maxlength="2048" autocomplete="off" placeholder="Downloads"></label>
+                <label>When a file arrives<select id="drop-policy">
+                  <option value="ask">Ask unless the device is trusted</option>
+                  <option value="all">Accept from everyone</option>
+                </select></label>
+                <p class="notice" hidden id="drop-all-warning">While receiving is enabled, all current and future members can send files without asking. This includes pending requests.</p>
+                <div class="peer-actions"><button type="submit" class="primary" disabled>Save settings</button></div><p class="error" role="alert"></p>
+              </form>
+            </div>
           </div>
           <div class="panel peer-panel">
-            <h2>Send files</h2>
-            <form id="drop-upload">
-              <label>Recipient<select id="drop-target" required></select></label>
-              <code id="drop-fingerprint" class="peer-id"></code>
-              <label>Files<input id="drop-files" type="file" required multiple aria-describedby="drop-selection"></label>
-              <div class="drop-selection" hidden>
-                <span id="drop-selection" class="muted"></span>
-                <button type="button" id="drop-clear" class="quiet">Clear selection</button>
-              </div>
-              <progress id="drop-progress" aria-label="Files processed" hidden></progress>
-              <div class="peer-actions">
-                <button type="submit" class="primary" disabled>Send files<span class="bi bi-arrow" aria-hidden="true"></span></button>
-                <button type="button" id="drop-cancel" hidden>Cancel</button>
-                <span id="drop-sending" class="muted" role="status"></span>
-              </div>
-              <p class="error" role="alert"></p>
-            </form>
-          </div>
-          <div class="panel peer-panel">
-            <h2>Receiving</h2>
-            <form id="drop-settings">
-              <label class="perf-option"><span>Receive files<span class="hint">Makes this device visible to members of your Data Drops.</span></span>
-                <input id="drop-enable" type="checkbox" role="switch"></label>
-              <label>Destination folder<input id="drop-folder" maxlength="2048" autocomplete="off" placeholder="Downloads"></label>
-              <label>When a file arrives<select id="drop-policy">
-                <option value="ask">Ask before accepting, except for trusted devices</option>
-                <option value="all">Automatically accept from every device</option>
-              </select></label>
-              <p class="notice" hidden id="drop-all-warning">While receiving is enabled, all current and future members can send files without asking. This includes pending requests.</p>
-              <div class="peer-actions"><button type="submit" class="primary" disabled>Save settings</button></div><p class="error" role="alert"></p>
-            </form>
-          </div>
-          <div class="panel peer-panel">
-            <h2>Trusted devices</h2><p id="drop-trust-hint" class="muted">Trust a fingerprint to accept files automatically from that device on its server.</p>
+            <div class="section-title"><h2>Trusted devices</h2></div><p id="drop-trust-hint" class="hint">Trust a fingerprint to accept files automatically from that device on its server.</p>
             <div id="drop-trust"></div><p class="error" role="alert"></p>
           </div>
-          <div class="panel peer-panel" id="drop-history" hidden><h2>Recent transfers</h2><div id="drop-recent"></div></div>
+          <div class="panel peer-panel" id="drop-history" hidden><div class="section-title"><h2>Recent transfers</h2></div><div id="drop-recent"></div></div>
         </section>
 
         <section id="transfers" role="tabpanel" aria-labelledby="tab-transfers" hidden>
@@ -260,11 +301,11 @@
         </section>
 
         <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
-          <div class="page-heading"><h1>Device settings</h1></div>
+          <div class="page-heading"><h1>Device settings</h1><p class="muted">Manage your device identity, file caching and client updates.</p></div>
           <div class="settings-grid">
             <div class="panel">
-              <div class="section-title"><span class="tile"><span class="bi bi-monitor" aria-hidden="true"></span></span><h2>Device name</h2></div>
-              <form id="device-form">
+              <div class="section-title"><span class="ui-tile blue"><span class="bi bi-monitor" aria-hidden="true"></span></span><h2>Device name</h2></div>
+              <form id="device-form" class="panel-body">
                 <label for="device-name">Name shown to administrators</label>
                 <input id="device-name" maxlength="100" required autocomplete="off" aria-describedby="rename-note">
                 <p id="rename-note" class="hint">Changing the name reconnects servers and closes open remote files.</p>
@@ -272,14 +313,16 @@
               </form>
             </div>
             <div class="panel fingerprint-panel">
-              <div class="section-title"><span class="tile"><span class="bi bi-fingerprint" aria-hidden="true"></span></span><h2>Device fingerprint</h2></div>
-              <p class="muted">Servers use this ID to recognize your device, even after a rename.</p>
-              <code id="device-id"></code>
-              <button type="button" id="copy-device-id"><span class="bi bi-copy" aria-hidden="true"></span>Copy fingerprint</button>
+              <div class="section-title"><span class="ui-tile violet"><span class="bi bi-fingerprint" aria-hidden="true"></span></span><h2>Device fingerprint</h2></div>
+              <div class="panel-body">
+                <p class="muted">Servers use this ID to recognize your device, even after a rename.</p>
+                <code id="device-id"></code>
+                <button type="button" id="copy-device-id"><span class="bi bi-copy" aria-hidden="true"></span>Copy fingerprint</button>
+              </div>
             </div>
             <div class="panel file-performance">
-              <div class="section-title"><span class="tile"><span class="bi bi-layers" aria-hidden="true"></span></span><h2>File performance</h2></div>
-              <form id="performance-form">
+              <div class="section-title"><span class="ui-tile mint"><span class="bi bi-layers" aria-hidden="true"></span></span><h2>File performance</h2></div>
+              <form id="performance-form" class="panel-body">
                 <label class="perf-option"><span><span id="disk-label">Encrypted disk cache</span>
                   <span class="hint" id="disk-hint">Reuse game and app files on later launches. The server checks for changes before reuse. Exiting the client clears the cache.</span></span>
                   <input type="checkbox" role="switch" id="disk-cache" aria-labelledby="disk-label" aria-describedby="disk-hint" aria-controls="cache-options"></label>
@@ -298,11 +341,15 @@
                   <input type="checkbox" role="switch" id="prefetch" aria-labelledby="prefetch-label" aria-describedby="prefetch-hint"></label>
                 <p id="performance-error" class="error" role="alert"></p>
                 <button type="submit" class="primary" disabled>Save file settings</button>
+                <div id="performance-conflict" class="notice" hidden>
+                  <p role="status">File settings changed in another window. Reload to discard your edits or save to replace the newer settings.</p>
+                  <button type="button" id="reload-performance">Reload settings</button>
+                </div>
               </form>
             </div>
             <section class="panel update-panel" aria-labelledby="update-title" tabindex="-1">
-              <div class="update-heading">
-                <h2 id="update-title">Automatic client updates</h2>
+              <div class="section-title update-heading">
+                <span class="ui-tile blue"><span class="bi bi-download" aria-hidden="true"></span></span><h2 id="update-title">Automatic client updates</h2>
                 <button type="button" id="update-toggle" role="switch" aria-label="Automatic client updates" aria-checked="true" disabled>On</button>
               </div>
               <p class="muted">Download signed updates from connected servers and install at the next Windows restart. Changing this setting requires administrator approval.</p>
@@ -317,7 +364,7 @@
                 <div id="release-history"></div>
               </section>
               <div id="update-actions" hidden>
-                <p id="install-impact">Save open files first. Installing now disconnects drives, VPNs and services for everyone on this PC.</p>
+                <p id="install-impact">Save files and finish transfers first. Installing now disconnects BijouShare for everyone on this PC. Windows may ask for administrator approval if another session is open or you started the client manually.</p>
                 <button type="button" id="update-install" class="primary" aria-describedby="install-impact" hidden>Install now</button>
               </div>
             </section>
@@ -329,38 +376,58 @@
 
   <template id="drive-template">
     <section role="tabpanel" class="drive-panel" hidden>
-      <div class="drive-hero">
-        <div class="hero-content"><h1 class="drive-title"></h1>
-          <div class="hero-meta"><span class="mount-state"><span class="mount-icon bi" aria-hidden="true"></span><span class="drive-status"></span></span><span class="count"></span></div>
-        </div>
+      <div class="page-heading">
+        <div><h1 class="drive-title"></h1><p class="muted drive-status"></p></div>
+        <button class="primary show-connect" type="button" aria-expanded="false"><span class="bi bi-plus" aria-hidden="true"></span>Connect a server</button>
       </div>
       <p class="drive-notice notice" role="status" hidden></p>
-      <div class="panel add-panel">
-        <div class="section-title"><span class="tile"><span class="bi bi-link" aria-hidden="true"></span></span><div><h2>Connect a server</h2><p class="muted">Use the connection or invite link from your server administrator.</p></div></div>
-        <form class="connect-form action-form">
-          <label><span class="sr-only">Connection or invite link</span><input name="uri" placeholder="wad://server:7443/fingerprint#invite" required autocomplete="off" spellcheck="false"></label>
-          <button type="submit" class="primary">Connect <span class="bi bi-arrow" aria-hidden="true"></span></button>
+      <div class="panel add-panel" hidden>
+        <div class="section-title"><span class="ui-tile blue"><span class="bi bi-link" aria-hidden="true"></span></span><h2>Connection details</h2></div>
+        <form class="connect-form panel-body">
+          <label>Connection or invite link<textarea rows="2" name="uri" placeholder="Paste a wad:// link" required autocomplete="off" spellcheck="false"></textarea></label>
+          <p class="hint">Use a link from a trusted source. BijouShare checks the server fingerprint before sending an invite.</p>
           <p class="link-target hint" hidden></p><p class="server-error error" role="alert"></p>
+          <div class="form-actions"><button type="button" class="cancel-connect quiet">Cancel</button><button type="submit" class="primary"><span class="bi bi-link" aria-hidden="true"></span>Connect</button></div>
         </form>
       </div>
-      <section class="server-section" aria-label="Servers on this drive">
-        <div class="list-heading"><h2>Servers on this drive</h2><span class="server-total"></span></div>
+      <div class="panel drive-settings">
+        <div class="drive-summary">
+          <div class="item"><span class="ui-tile blue"><span class="bi bi-drives" aria-hidden="true"></span></span><div><h2><span class="drive-name"></span> <code class="drive-path"></code></h2><p class="muted">Windows virtual drive</p></div></div>
+          <span class="mount-state ui-badge"></span>
+          <div class="drive-actions">
+            <button class="copy-drive" type="button"><span class="bi bi-copy" aria-hidden="true"></span>Copy drive path</button>
+            <button class="rename-drive" type="button" aria-expanded="false"><span class="bi bi-edit" aria-hidden="true"></span>Rename drive</button>
+            <button class="remove-drive quiet" type="button">Remove drive</button>
+          </div>
+          <small class="remove-help hint"></small>
+        </div>
+        <form class="rename-drive-form" hidden>
+          <label>Drive name<input name="name" maxlength="32" required autocomplete="off"></label>
+          <button type="submit" class="primary">Save name</button><button type="button" class="cancel-rename">Cancel</button>
+          <p class="rename-error error" role="alert"></p>
+        </form>
+        <p class="remove-drive-error error" role="alert"></p>
+        <div class="elevated-row" hidden>
+          <span class="ui-tile violet"><span class="bi bi-shield" aria-hidden="true"></span></span>
+          <div><h3>Allow elevated apps</h3><p class="elevated-status hint" role="status"></p></div>
+          <button class="elevated-access" type="button" hidden></button>
+        </div>
+        <p class="elevated-error error" role="alert"></p>
+      </div>
+      <section class="server-section panel" aria-label="Servers on this drive">
+        <div class="section-title"><h2>Servers on this drive</h2><span class="count ui-badge"></span></div>
         <div class="server-list" aria-live="polite"></div>
       </section>
-      <div class="drive-actions"><button class="rename-drive" type="button" aria-expanded="false">Rename drive</button><button class="elevated-access" type="button" hidden>Allow elevated apps</button><button class="remove-drive quiet" type="button">Remove drive</button><small class="remove-help hint"></small></div>
-      <p class="elevated-status hint" role="status" hidden></p>
-      <p class="elevated-error error" role="alert"></p>
-      <form class="rename-drive-form" hidden>
-        <label>Drive name<input name="name" maxlength="32" required autocomplete="off"></label>
-        <button type="submit" class="primary">Save name</button><button type="button" class="cancel-rename">Cancel</button>
-        <p class="rename-error error" role="alert"></p>
-      </form>
-      <p class="remove-drive-error error" role="alert"></p>
+      <div class="drive-shortcuts">
+        <button type="button" data-view="network-services"><span class="ui-tile blue"><span class="bi bi-network" aria-hidden="true"></span></span>Network services<span class="bi bi-chevron" aria-hidden="true"></span></button>
+        <button type="button" data-view="vpns"><span class="ui-tile mint"><span class="bi bi-shield" aria-hidden="true"></span></span>VPNs<span class="bi bi-chevron" aria-hidden="true"></span></button>
+        <button type="button" data-view="printers"><span class="ui-tile violet"><span class="bi bi-printer" aria-hidden="true"></span></span>Printers<span class="bi bi-chevron" aria-hidden="true"></span></button>
+      </div>
     </section>
   </template>
 
   <dialog id="link-dialog" aria-labelledby="link-title" aria-describedby="link-warning">
-    <span class="tile"><span class="bi bi-link" aria-hidden="true"></span></span>
+    <span class="ui-tile blue"><span class="bi bi-link" aria-hidden="true"></span></span>
     <h2 id="link-title">Connect to this server?</h2>
     <p id="link-warning" class="muted">Only connect if you trust the sender and recognize this fingerprint. BijouShare will share your device name and public identity with this server and reconnect automatically.</p>
     <dl>
@@ -379,11 +446,11 @@
   </dialog>
 
   <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-name remove-detail">
-    <span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span>
+    <span class="ui-tile amber"><span class="bi bi-server" aria-hidden="true"></span></span>
     <h2 id="remove-title">Disconnect this server?</h2><p id="remove-name" class="server-name"></p>
-    <p id="remove-detail" class="muted">Disconnecting removes the folder from this drive and closes its open files. The server keeps your device’s approval and groups.</p>
+    <p id="remove-detail" class="muted"></p>
     <p id="remove-error" class="error" role="alert"></p>
-    <div class="form-actions"><button id="cancel-remove" type="button">Cancel</button><button id="confirm-remove" type="button" class="primary">Disconnect server</button></div>
+    <div class="form-actions"><button id="cancel-remove" type="button">Cancel</button><button id="confirm-remove" type="button" class="destructive">Disconnect server</button></div>
   </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <dialog id="listener-error" aria-labelledby="listener-error-title" aria-describedby="listener-error-text">

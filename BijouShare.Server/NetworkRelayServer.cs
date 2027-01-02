@@ -13,6 +13,10 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
     private readonly Dictionary<Guid, Lease> leases = [];
     private const long GraceMs = 12_000;
 
+    // A transport handover is not activity on the application socket.
+    internal static long IdleRemaining(NetworkServiceProtocol protocol, long lastActive, long now) =>
+        Math.Max(0, (protocol == NetworkServiceProtocol.Tcp ? 7_200_000L : 120_000L) - (now - lastActive));
+
     private sealed class Lease(Device device, Guid share, NetworkServiceProtocol protocol, NetworkServiceTarget target,
         Socket socket, RelayChannel channel, Action check, IDisposable slot, SecureTransport owner)
     {
@@ -29,8 +33,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
         internal SecureTransport? Owner = owner;
         internal long DetachedAt;
         internal string? Closing;
-        internal bool Idle => Environment.TickCount64 - Channel.LastActive >=
-            (Protocol == NetworkServiceProtocol.Tcp ? 7_200_000 : 120_000);
+        internal bool Idle => IdleRemaining(Protocol, Channel.LastActive, Environment.TickCount64) == 0;
         internal bool Expired => Owner == null && Environment.TickCount64 - DetachedAt >= GraceMs;
     }
 
@@ -124,6 +127,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
                 }
                 finally
                 {
+                    if (result != "OK" && protocol == NetworkServiceProtocol.Tcp) RelaySockets.Abort(remote);
                     audit.WriteFrequent(device, "CloseNetworkService", id.ToString(), result,
                         $"{protocol} · To service {totals.Sent} bytes · To client {totals.Received} bytes");
                 }
@@ -252,6 +256,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
             {
                 // Only the active pump may dispose the channel and its retained
                 // frames. Interrupt both sockets so a blocked operation drains.
+                if (lease.Protocol == NetworkServiceProtocol.Tcp) RelaySockets.Abort(lease.Socket);
                 owner.Revoke(reason);
                 lease.Socket.Dispose();
             }
@@ -265,10 +270,7 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
         using (lease.Channel)
         {
             if (reason != "OK" && lease.Protocol == NetworkServiceProtocol.Tcp)
-            {
-                try { lease.Socket.LingerState = new LingerOption(true, 0); }
-                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
-            }
+                RelaySockets.Abort(lease.Socket);
             audit.WriteFrequent(lease.Device, "CloseNetworkService", lease.Share.ToString(), reason,
                 $"{lease.Protocol} · To service {lease.Channel.BytesReceived} bytes · To client {lease.Channel.BytesSent} bytes");
         }
@@ -336,11 +338,6 @@ internal sealed class NetworkRelayServer(StateStore store, AuditLog audit)
             }
             else if (first == outbound && !access.HasFlag(NetworkServiceAccess.Receive))
                 await Task.WhenAny(inbound, watcher).Unwrap();
-        }
-        catch
-        {
-            if (tcp) remote.LingerState = new LingerOption(true, 0);
-            throw;
         }
         finally
         {

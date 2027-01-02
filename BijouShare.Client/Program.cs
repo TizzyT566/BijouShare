@@ -10,6 +10,8 @@ try
 {
     if (args.Length > 0 && args[0] == "--send-drop")
         return await SendToTargets.SendAsync(args);
+    if (args is ["--publish-shares", var ownerSid])
+        return await BackgroundPublisher.RunAsync(ownerSid);
     if (SendToTargets.IsLauncher(Environment.ProcessPath))
         return 1;
     if (args.Length > 0 && args[0] == "--printer-queue")
@@ -24,6 +26,7 @@ try
         using var caller = System.Security.Principal.WindowsIdentity.GetCurrent();
         if (!caller.IsSystem || !MountAliasPipe.IsInstalledClient) return 1;
         WindowsPrinterQueue.Purge();
+        PublicationBroker.Purge();
         NetworkPortFilters.Purge();
         return 0;
     }
@@ -53,6 +56,7 @@ try
         service.Services.AddHostedService<VpnAdapterService>();
         service.Services.AddSingleton<ClientUpdateService>();
         service.Services.AddHostedService(provider => provider.GetRequiredService<ClientUpdateService>());
+        service.Services.AddHostedService<PublicationBroker>();
         service.Services.AddHostedService(provider => new UserSessionLauncher(
             provider.GetRequiredService<ILogger<UserSessionLauncher>>(), commandLine.NoBrowser,
             provider.GetRequiredService<ClientUpdateService>()));

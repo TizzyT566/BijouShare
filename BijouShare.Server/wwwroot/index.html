@@ -3,18 +3,19 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BijouShare · Administration</title><link rel="icon" href="/bijou-mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/console.css"><link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/console.css"><script src="/console.js" defer></script><link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/device-editor.css"><link rel="stylesheet" href="/group-editor.css">
   <link rel="stylesheet" href="/transfer-monitor.css">
   <link rel="stylesheet" href="/applications.css"><script src="/applications.js" defer></script>
   <script src="/device-editor.js" defer></script><script src="/group-editor.js" defer></script><script src="/transfer-monitor.js" defer></script><script src="/activity.js" defer></script><script src="/federation.js" defer></script><script src="/app.js" defer></script>
 </head>
 <body>
-  <div id="crypto-warning" class="global-warning" role="status" hidden>BijouShare requires native Windows support for ML-KEM-768 and SHA3-256. Update Windows before connecting devices.</div>
+  <div id="crypto-warning" class="global-warning" role="status" hidden>ML-KEM-768 or SHA3-256 is unavailable. Check your Windows updates and install the BijouShare edition for your operating system.</div>
   <div id="server-loading" class="login-screen" role="status"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b><small>Server console<span data-version></span></small></span></div><p class="muted loading-message">Opening your server…</p></div>
   <div id="setup-screen" class="login-screen" hidden>
     <form id="setup" class="login-card setup-card" aria-labelledby="setup-title" autocomplete="off">
       <div class="entry-identity"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b><small>Server console<span data-version></span></small></span></div></div>
+      <span class="ui-tile blue"><span class="bi bi-server" aria-hidden="true"></span></span>
       <h1 id="setup-title">Set up your server</h1>
       <label for="setup-server-name">Server name<input id="setup-server-name" name="serverName" autocomplete="off" required maxlength="100" pattern="[A-Za-z0-9\-]+" spellcheck="false" aria-describedby="setup-server-hint"></label>
       <p id="setup-server-hint" class="hint">Use 1–100 letters, digits, or dashes.</p>
@@ -32,7 +33,8 @@
   </div>
   <div id="login-screen" class="login-screen" hidden>
     <form id="login" class="login-card" aria-labelledby="login-title"><div class="entry-identity"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b><small>Server console<span data-version></span></small></span></div></div>
-      <h1 id="login-title">Administrator sign in</h1><p class="muted">Use your server administrator account to continue.</p>
+      <span class="ui-tile blue"><span class="bi bi-lock" aria-hidden="true"></span></span>
+      <h1 id="login-title">Administrator sign-in</h1><p class="muted">Use your BijouShare administrator account.</p>
       <label for="login-name">Administrator</label><input id="login-name" name="name" autocomplete="username" required maxlength="100">
       <label for="login-password">Password</label><div class="password-field"><input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024"><button type="button" class="password-toggle" data-password-toggle="login-password" aria-controls="login-password" aria-pressed="false" aria-label="Show password">Show</button></div>
       <button type="submit" class="primary">Sign in <span class="bi bi-arrow" aria-hidden="true"></span></button><p id="login-error" class="error" role="alert"></p>
@@ -42,7 +44,7 @@
   <div id="app" class="shell" hidden>
     <a class="skip-link" href="#content" id="skip-navigation">Skip to content</a>
     <aside>
-      <div class="rail-brand"><a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b><small>Server console<span data-version></span></small></span></a><button type="button" id="nav-toggle" class="quiet" aria-expanded="false" aria-controls="rail-body">Menu <span class="bi bi-chevron" aria-hidden="true"></span></button></div>
+      <div class="rail-brand"><a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"></span><span class="brand-type"><b>BijouShare</b></span></a><button type="button" id="nav-toggle" class="quiet" aria-expanded="false" aria-controls="rail-body">Menu <span class="bi bi-chevron" aria-hidden="true"></span></button></div>
       <div id="rail-body">
         <nav aria-label="Administration">
           <p class="nav-label">Workspace</p>
@@ -58,11 +60,13 @@
           <a href="#applications" data-tab="applications"><span class="bi bi-terminal" aria-hidden="true"></span>Applications</a>
           <a href="#settings" data-tab="settings"><span class="bi bi-settings" aria-hidden="true"></span>Settings</a>
         </nav>
-        <div class="aside-footer"><span class="account-icon"><span class="bi bi-user" aria-hidden="true"></span></span><div class="account-name"><strong id="admin-name"></strong><small>Administrator</small></div><button id="logout" class="quiet icon-button" aria-label="Sign out" title="Sign out"><span class="bi bi-logout" aria-hidden="true"></span></button></div>
+        <div class="rail-version"><span class="bi bi-shield" aria-hidden="true"></span><span>Server<span data-version></span></span></div>
+        <div class="aside-footer"><span class="account-icon" aria-hidden="true"></span><div class="account-name"><strong id="admin-name"></strong><small>Administrator</small></div><button id="logout" class="quiet icon-button" aria-label="Sign out" title="Sign out"><span class="bi bi-logout" aria-hidden="true"></span></button></div>
       </div>
     </aside>
-    <main><header><span class="breadcrumb"><span class="bi bi-server" aria-hidden="true"></span><span id="server-name">Server</span><span class="separator" aria-hidden="true">/</span><strong id="crumb">Overview</strong></span>
-      <button id="refresh" type="button" class="quiet"><span class="bi bi-refresh" aria-hidden="true"></span>Refresh</button></header>
+    <main><header><span class="breadcrumb"><span class="bi bi-server" aria-hidden="true"></span><span id="server-name">Server console</span><span class="bi bi-chevron separator" aria-hidden="true"></span><strong id="crumb">Overview</strong></span>
+      <button id="refresh" type="button" class="quiet icon-button" title="Refresh server state" aria-label="Refresh server state"><span class="bi bi-refresh" aria-hidden="true"></span></button>
+      <a href="#devices" id="requests-link" class="icon-button" aria-label="Device requests" title="Device requests"><span class="bi bi-bell" aria-hidden="true"></span></a></header>
       <div id="content" tabindex="-1"></div>
     </main>
   </div>

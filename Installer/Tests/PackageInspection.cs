@@ -9,6 +9,40 @@ using System.Text;
 
 public static class PackageInspection
 {
+    public static void CheckWindowsEdition(Assembly setup, string edition)
+    {
+        bool win10 = String.Equals(edition, "win10", StringComparison.OrdinalIgnoreCase);
+        if (!win10 && !String.Equals(edition, "win11", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Unknown installer edition.", nameof(edition));
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var type = setup.GetType("BijouShare.Installer.WindowsEdition", true);
+        var check = type.GetMethod("Check", flags);
+        if (check.Invoke(null, new object[] { "/uninstall" }) != null)
+            throw new InvalidOperationException("Removal must still be allowed after an OS upgrade.");
+
+        var problem = type.GetMethod("Problem", flags);
+        // Include Windows Server 2019, 2022 and 2025, both client boundaries,
+        // x64 emulation on Arm, and systems missing either native provider.
+        foreach (int build in new[] { 0, 17762, 17763, 19045, 20348, 21999, 22000, 22631, 26099, 26100, 26200 })
+        foreach (ushort machine in new ushort[] { 0, 0x8664, 0xaa64 })
+        foreach (string missing in new string[] { null, "SHA3-256", "ML-KEM" })
+        {
+            bool canProbe = !win10 && build >= 26100 && machine == 0x8664;
+            Func<string, bool> provider = algorithm =>
+            {
+                if (!canProbe || (algorithm != "SHA3-256" && algorithm != "ML-KEM"))
+                    throw new InvalidOperationException("Unexpected native provider check: " + algorithm);
+                return algorithm != missing;
+            };
+            var message = (string)problem.Invoke(null, new object[] { build, machine, provider });
+            bool supported = win10 ? machine == 0x8664 && build >= 17763 && build < 22000 : canProbe && missing == null;
+            if (supported ? message != null : String.IsNullOrWhiteSpace(message))
+                throw new InvalidOperationException("Unexpected " + edition + " compatibility decision on build " + build);
+            if (!supported && machine == 0x8664 && !message.Contains(win10 ? "Windows 10" : "Windows 11"))
+                throw new InvalidOperationException("Setup did not identify the intended Windows edition.");
+        }
+    }
+
     public static void CheckServerConfirmation(Assembly setup)
     {
         var type = setup.GetType("BijouShare.Installer.Setup", true);

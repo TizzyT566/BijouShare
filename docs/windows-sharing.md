@@ -1,6 +1,23 @@
 # Sharing from a Windows client
 
-Open the BijouShare Client console from the tray icon. Connect to a server you trust and wait for approval. The server relays transfers and controls group access. Keep the client running and your Windows account signed in while others use your shares.
+Open the BijouShare Client console from the tray icon. Connect to a server you trust and wait for approval. The server relays transfers and controls group access.
+
+## Keep publishing after signing out
+
+Install the Windows client service. When upgrading from a version before 3.1.8, sign in once with each publishing account so the client can prepare its existing shares.
+
+Before signing out, check **Shared by me** for both indicators.
+
+- **Background publishing is active** means the account's publisher can keep running after sign-out. If sharing is limited to the current session, check the client service and batch logon policy.
+- **Published** beside an item means the server accepted it. The server administrator still needs to grant access. An unavailable printer can appear alongside other items that are already published.
+
+Keep the computer awake and online. Files must be on an accessible local volume, printers must be available to the account, and any service you publish must itself be running. If you have multiple verified addresses for the same server, the background publisher can try another address when a connection fails. A fingerprint mismatch or access denial stops that fallback.
+
+At startup the client service starts one noninteractive publisher for each registered account. It reconnects using that account's device fingerprint. Only the selected publications run in the background. Drive mounts, Data Drop, the tray and the client console stay in the desktop session. Removing the last publication removes the extra sealed identity from the profile and requests removal of the task.
+
+The service uses [Windows Task Scheduler S4U](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertask) without saving your Windows password. The publisher runs as the owner with limited privileges. It cannot rely on mapped drives, Windows network credentials or EFS-encrypted files. If the console reports session-only sharing, check that the installed client service and Task Scheduler are running and the account is permitted to [log on as a batch job](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks). BijouShare does not override account policy.
+
+Desktop credentials remain protected by Windows per-user DPAPI. For an active publisher, the desktop seals a second copy of the device keys in the owner's private profile using machine DPAPI and a separate random secret protected by a per-account registry ACL. The service stores registrations under `HKLM\SOFTWARE\BijouShare\Client\Publications`. The publisher reads the current profile to pick up share changes. Treat both the profile and the system registry as sensitive when making backups.
 
 ## Publish a resource
 
@@ -27,6 +44,8 @@ Published items reconnect automatically. Select **Stop sharing** on the client t
 2. Expand **Advanced settings** and turn on **Listen on this server**. It starts off.
 3. Keep the original port from the publishing device or enter an unused **Server port**. Save the enabled share.
 4. Point the app on the server PC at `127.0.0.1` and the selected port. For example, a device service on port 8080 can be reached at `127.0.0.1:18080` if you choose 18080. The destination on the device stays the same.
+
+Windows and Android clients suggest the **Server port** for new listeners. In this example they suggest 18080. If you turn off **Listen on this server**, the suggestion returns to 8080. Existing client listeners keep their chosen local ports.
 
 The listener uses the published protocols. For **Both**, the port must be free for TCP and UDP. The listener accepts IPv4 loopback traffic only. **Any user or app on the server PC can send and receive through it.** Remote devices still need group permissions.
 

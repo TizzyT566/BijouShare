@@ -160,22 +160,29 @@ internal static class PeerSelfTests
         Reject<UnauthorizedAccessException>(receiver, read with { Handle = denied }, "reading buffered bytes after permission revocation");
         Reject<RemoteException>(sender, wait with { Handle = denied }, "resuming a revoked transfer", "DropExpired");
         store.Update(s => s.Devices[s.Devices.FindIndex(d => d.Id == receiver.Id)] = receiver);
-        CheckAbandonedOpensAsync(store, audit, receiver, sender, check).GetAwaiter().GetResult();
+        CheckPublisherAsync(store, audit, receiver, sender, check).GetAwaiter().GetResult();
         Poll(receiver, true);
         var blocked = Buffered();
         store.Update(s => s.Devices[s.Devices.FindIndex(d => d.Id == sender.Id)] = sender with { Enabled = false });
         Reject<UnauthorizedAccessException>(receiver, read with { Handle = blocked }, "reading buffered bytes after the sender is blocked");
     }
 
-    private static async Task CheckAbandonedOpensAsync(StateStore store, AuditLog audit, Device owner, Device consumer,
+    private static async Task CheckPublisherAsync(StateStore store, AuditLog audit, Device owner, Device consumer,
         Action<bool, string> check)
     {
         var source = new PublishedShare(Guid.NewGuid(), "Folder", "File") { Directory = true };
+        var tcp = new PublishedShare(Guid.NewGuid(), "Service", "Network") { Protocol = NetworkServiceProtocol.Tcp, Port = 9100 };
+        var alternate = tcp with { Id = Guid.NewGuid(), Name = "Other service" };
         var share = new PeerShare(Guid.NewGuid(), "Documents", true, owner.Id, owner.EnrollmentId, source);
+        var network = new PeerShare(Guid.NewGuid(), "Echo", true, owner.Id, owner.EnrollmentId, tcp, ListenerPort: 19100);
+        var grant = new AccessRule(Guid.NewGuid(), consumer.GroupIds.Single(), network.Id, "", 0, 0, false)
+            { NetworkAllow = NetworkServiceAccess.Both };
         store.Update(s =>
         {
             s.PeerShares.Add(share);
+            s.PeerShares.Add(network);
             s.Rules.Add(new(Guid.NewGuid(), consumer.GroupIds.Single(), share.Id, "", Permission.FullControl, 0, true));
+            s.Rules.Add(grant);
             return true;
         });
         using var files = new FileService(store, audit);
@@ -190,10 +197,11 @@ internal static class PeerSelfTests
         using var server = new SecureTransport(inbound.GetStream(), secret, true, true);
         using var client = new SecureTransport(outbound.GetStream(), secret, false, true);
         CryptographicOperations.ZeroMemory(secret);
-        var serving = store.Publishers.ServeAsync(store, owner, server, new()
+        Task PublishAsync() => store.Publishers.ServeAsync(store, owner, server, new()
         {
-            Operation = "OpenPublisher", RequestId = 1, PublisherVersion = 1, Data = Wire.Encode(new[] { source })
+            Operation = "OpenPublisher", RequestId = 1, PublisherVersion = 1, Data = Wire.Encode(new[] { source, tcp, alternate })
         }, token);
+        var serving = PublishAsync();
 
         async Task<long> ExpectAsync(string operation, Guid handle = default)
         {
@@ -254,7 +262,48 @@ internal static class PeerSelfTests
             var released = await ExpectAsync("Close", lateHandle);
             await client.SendAsync(new RpcResponse { RequestId = released }, token);
             check(released > abandoned, "A late Open reply after cancellation releases its exact publisher handle");
+
+            PublisherHub.RoutePolicy Warm(Device? device)
+            {
+                var current = store.Publishers.Find(network) ?? throw new InvalidOperationException("Missing TCP publisher.");
+                var policy = new PublisherHub.RoutePolicy(store, current, network, NetworkServiceProtocol.Tcp,
+                    device, NetworkServiceAccess.Both);
+                policy.Demand();
+                policy.Demand();
+                return policy;
+            }
+            static bool Denied(PublisherHub.RoutePolicy policy)
+            {
+                try { policy.Demand(); return false; }
+                catch (UnauthorizedAccessException) { return true; }
+            }
+
+            var remote = Warm(consumer);
+            var local = Warm(null);
+            store.Update(s => s.Rules[s.Rules.FindIndex(r => r.Id == grant.Id)] = grant with
+                { NetworkAllow = NetworkServiceAccess.Receive, NetworkDeny = NetworkServiceAccess.Send });
+            check(Denied(remote), "A new send deny immediately revokes an established two-way TCP grant");
+            local.Demand(); // Server-local access is independent of the consumer's groups.
+            store.Update(s => s.Rules[s.Rules.FindIndex(r => r.Id == grant.Id)] = grant);
+            remote = Warm(consumer);
+            local.Demand();
+            // Both sources are online under the same publisher, protocol and port.
+            store.Update(s => s.PeerShares[s.PeerShares.FindIndex(p => p.Id == network.Id)] = network with { Source = alternate });
+            check(Denied(remote) && Denied(local), "Changing the published source invalidates both TCP routes on the next check");
+            store.Update(s => s.PeerShares[s.PeerShares.FindIndex(p => p.Id == network.Id)] = network);
+            remote = Warm(consumer);
+            local = Warm(null);
+            var revision = store.Revision;
             await client.SendAsync(new RpcResponse { Handle = ready.Handle, Error = "PublisherClosed" }, token);
+            await serving.WaitAsync(token);
+            // Publish the identical catalog again without editing server configuration.
+            serving = PublishAsync();
+            var replacement = await client.ReceiveAsync<RpcResponse>(token);
+            check(store.Revision == revision && store.Publishers.Find(network) is { } fresh && fresh != publisher &&
+                Denied(remote) && Denied(local), "A replacement publisher cannot inherit either cached TCP grant at the same revision");
+            Warm(consumer);
+            Warm(null);
+            await client.SendAsync(new RpcResponse { Handle = replacement.Handle, Error = "PublisherClosed" }, token);
             await serving.WaitAsync(token);
         }
         finally

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -30,9 +32,10 @@ public static partial class AdminApi
         bool? PrintAllow = null, bool? PrintDeny = null, VpnPortRule[]? VpnRules = null,
         bool? DropAllow = null, bool? DropDeny = null);
     public sealed record Setup(string ServerName, string AdminName, string Password, string ConfirmPassword, string LinkHost);
-    public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(System.Security.Cryptography.SHA3_256.HashData(admin.Hash));
+    public static string CredentialVersion(AdminCredential admin) => Convert.ToHexString(SHA3_256.HashData(admin.Hash));
     public static void MapAdminApi(this WebApplication app)
     {
+        var started = Stopwatch.GetTimestamp();
         var listeners = app.Services.GetRequiredService<PublishedServiceListeners>();
         app.MapGet("/api/session", (HttpContext context, IAntiforgery antiforgery, StateStore store) => Results.Ok(new
         {
@@ -40,7 +43,7 @@ public static partial class AdminApi
             setupRequired = !store.IsInitialized,
             cryptoSuite = Wire.CryptoSuite,
             cryptoProvider = HybridKem.ProviderName,
-            cryptoSupported = HybridKem.IsSupported,
+            cryptoSupported = HybridKem.IsSupported && SHA3_256.IsSupported,
             authenticated = context.User.Identity?.IsAuthenticated == true,
             name = context.User.Identity?.Name,
             csrfToken = antiforgery.GetAndStoreTokens(context).RequestToken
@@ -149,7 +152,12 @@ public static partial class AdminApi
         api.MapGet("/transfers", (StateStore store, ServerTransfers transfers, FileServer server) =>
         {
             var traffic = transfers.Snapshot(store);
-            return Results.Ok(new { traffic.Aggregate, traffic.Devices, vpns = server.VpnOverview() });
+            return Results.Ok(new
+            {
+                traffic.Aggregate, traffic.Devices, vpns = server.VpnOverview(),
+                connectedIds = store.Sessions.ConnectedDeviceIds(),
+                uptimeSeconds = (long)Stopwatch.GetElapsedTime(started).TotalSeconds
+            });
         });
         static object Offers(ServerState s, StateStore store) =>
             s.Devices.SelectMany(d => store.Publishers.Offered(d)
@@ -201,7 +209,7 @@ public static partial class AdminApi
             storageAccount = FileService.StorageAccount,
             cryptoSuite = Wire.CryptoSuite,
             cryptoProvider = HybridKem.ProviderName,
-            cryptoSupported = HybridKem.IsSupported,
+            cryptoSupported = HybridKem.IsSupported && SHA3_256.IsSupported,
             groups = s.Groups.Select(group => new
             {
                 group.Id,
@@ -212,6 +220,7 @@ public static partial class AdminApi
             offers = Offers(s, store),
             shares = Shares(s, store),
             s.Rules,
+            connectedIds = store.Sessions.ConnectedDeviceIds(),
             devices = s.Devices.Select(d => new
             {
                 d.Id,

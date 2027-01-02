@@ -1555,7 +1555,18 @@ public static class ServerSelfTests
         File.WriteAllBytes(Path.Combine(updateDir, ClientRelease.PackageFile), update.Package);
         var androidManifest = Path.Combine(updateDir, AndroidRelease.ManifestFile);
         var androidPackage = Path.Combine(updateDir, AndroidRelease.PackageFile);
-        ClientUpdateSource? LoadAndroid() => ClientUpdateSource.Load(updateDir, NullLogger.Instance, android: true);
+        ClientUpdateSource? LoadAndroid() => ClientUpdateSource.Load(updateDir, NullLogger.Instance, UpdateTarget.Android);
+        ClientUpdateSource? LoadWin11() => ClientUpdateSource.Load(updateDir, NullLogger.Instance, UpdateTarget.Windows11);
+        ClientUpdateSource? LoadWin10() => ClientUpdateSource.Load(updateDir, NullLogger.Instance, UpdateTarget.Windows10);
+        var win10Manifest = Path.Combine(updateDir, ClientRelease.Win10ManifestFile);
+        var win10Package = Path.Combine(updateDir, ClientRelease.Win10PackageFile);
+        check(LoadWin10() is null, "A missing Windows 10 package is never substituted with the Windows 11 release");
+        File.WriteAllBytes(win10Manifest, update.Manifest);
+        File.WriteAllBytes(win10Package, update.Package);
+        check(LoadWin10() is null, "A Windows 11 package and signature renamed to Windows 10 are rejected");
+        File.WriteAllBytes(win10Manifest, update.Win10Manifest);
+        check(LoadWin10() is null && LoadWin11() is not null, "A mismatched Windows 10 installer disables only that edition");
+        File.WriteAllBytes(win10Package, update.Win10Package);
         check(LoadAndroid() is null, "A Windows-only installation does not advertise an Android update");
         var tampered = update.AndroidManifest.ToArray();
         tampered[53] ^= 1;
@@ -1564,12 +1575,13 @@ public static class ServerSelfTests
         check(LoadAndroid() is null, "A modified Android versionCode invalidates the release signature");
         File.WriteAllBytes(androidManifest, update.AndroidManifest);
         File.WriteAllBytes(androidPackage, update.Package.AsSpan(0, update.AndroidPackage.Length));
-        check(LoadAndroid() is null && ClientUpdateSource.Load(updateDir, NullLogger.Instance) is not null,
+        check(LoadAndroid() is null && LoadWin11() is not null,
             "A mismatched APK disables only Android updates");
         File.WriteAllBytes(androidPackage, update.AndroidPackage);
         using var service = new FileServer(options, store, files, audit, NullLogger<FileServer>.Instance, transfers)
         {
-            Updates = new(() => ClientUpdateSource.Load(updateDir, NullLogger.Instance)),
+            Updates = new(LoadWin11),
+            Win10Updates = new(LoadWin10),
             AndroidUpdates = new(LoadAndroid)
         };
         await service.StartAsync(CancellationToken.None);
@@ -1625,22 +1637,26 @@ public static class ServerSelfTests
             {
                 check(binary.BinaryPayloads, "Modern peers authenticate the optimized binary transfer mode");
                 Task<RpcResponse> Call(RpcRequest request) => rpc.CallAsync(request, deadline.Token);
-                var metadata = (await Call(new() { Operation = "GetClientUpdate" })).Data;
-                var release = ClientRelease.Verify(metadata, update.PublicKey);
-                check(binary.ClientUpdateVersion == ClientRelease.Current.ToString() && release.Version == ClientRelease.Current,
-                    "Encrypted Ready and signed client update match the server version");
-                using (var received = new MemoryStream())
+                async Task CheckWindows(UpdateTarget target, string? advertised, string get, string read, byte[] expected)
                 {
+                    var metadata = (await Call(new() { Operation = get })).Data;
+                    var release = ClientRelease.VerifyFor(metadata, update.PublicKey, target);
+                    check(advertised == ClientRelease.Current.ToString() && release.Version == ClientRelease.Current,
+                        $"Encrypted Ready and signed {target} client update match the server version");
+                    using var received = new MemoryStream();
                     while (received.Length < release.Size)
                     {
                         var amount = Math.Min(Wire.MaxChunk, release.Size - (int)received.Length);
-                        var data = (await Call(new() { Operation = "ReadClientUpdate", Offset = received.Length, Count = amount })).Data;
+                        var data = (await Call(new() { Operation = read, Offset = received.Length, Count = amount })).Data;
                         if (data?.Length != amount) throw new InvalidDataException();
                         received.Write(data);
                     }
                     received.Position = 0;
-                    check(release.Matches(received), "Authenticated client package transfer preserves all blocks");
+                    check(release.Matches(received) && received.ToArray().SequenceEqual(expected),
+                        $"Authenticated {target} transfer preserves every block of the correct installer");
                 }
+                await CheckWindows(UpdateTarget.Windows11, binary.ClientUpdateVersion, "GetClientUpdate", "ReadClientUpdate", update.Package);
+                await CheckWindows(UpdateTarget.Windows10, binary.Win10ClientUpdateVersion, "GetWin10ClientUpdate", "ReadWin10ClientUpdate", update.Win10Package);
                 var android = AndroidRelease.Verify((await Call(new() { Operation = "GetAndroidUpdate" })).Data!, update.PublicKey);
                 check(binary.AndroidUpdateBuild == ClientReleaseFixture.AndroidBuild && android.Build == binary.AndroidUpdateBuild &&
                     android.Version == ClientRelease.Current, "Android and Windows updates advertise distinct signed release identities");
@@ -1664,9 +1680,14 @@ public static class ServerSelfTests
                     new() { Operation = "ReadAndroidUpdate", Count = Wire.MaxChunk + 1 },
                     new() { Operation = "ReadAndroidUpdate", Count = 1, Data = [1] },
                     new() { Operation = "GetClientUpdate", Path = "/Team/private" },
-                    new() { Operation = "ReadClientUpdate", Offset = release.Size, Count = 1 },
+                    new() { Operation = "ReadClientUpdate", Offset = update.Package.Length, Count = 1 },
                     new() { Operation = "ReadClientUpdate", Offset = long.MaxValue, Count = 10 },
-                    new() { Operation = "ReadClientUpdate", Count = 1, Data = [1] } })
+                    new() { Operation = "ReadClientUpdate", Count = 1, Data = [1] },
+                    new() { Operation = "GetWin10ClientUpdate", Path = "/Team/private" },
+                    new() { Operation = "GetWin10ClientUpdate", Count = 1 },
+                    new() { Operation = "ReadWin10ClientUpdate", Offset = update.Win10Package.Length, Count = 1 },
+                    new() { Operation = "ReadWin10ClientUpdate", Offset = long.MaxValue, Count = 10 },
+                    new() { Operation = "ReadWin10ClientUpdate", Count = 1, Data = [1] } })
                 {
                     try { await Call(invalid); throw new Exception("Accepted invalid client update request."); }
                     catch (RemoteException e) when (e.Code == "InvalidParameter") { }

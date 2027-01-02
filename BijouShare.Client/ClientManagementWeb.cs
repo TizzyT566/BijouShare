@@ -111,6 +111,10 @@ public static class ClientManagementWeb
                 if (action == "install" && !UpdatePolicy.ValidAction(action, version, UpdatePolicy.Pending))
                     return Results.Conflict(new { error = "The update changed. Review the latest version before installing." });
             }
+            catch (IOException) when (action == "install")
+            {
+                return Results.BadRequest(new { error = "The update service is busy or unavailable. Try again or restart Windows to apply the queued update." });
+            }
             catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
             { /* Elevation can be declined. Leave the machine policy unchanged. */ }
             return Results.BadRequest(new { error = "The update request was canceled or could not be approved." });

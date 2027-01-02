@@ -15,8 +15,9 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
     private readonly NetworkRelayServer networkRelays = new(store, audit);
     private readonly DataDrops drops = new(store, audit);
     private readonly VpnRouter vpnRouter = new(store, audit);
-    internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger));
-    internal Lazy<ClientUpdateSource?> AndroidUpdates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, android: true));
+    internal Lazy<ClientUpdateSource?> Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, UpdateTarget.Windows11));
+    internal Lazy<ClientUpdateSource?> Win10Updates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, UpdateTarget.Windows10));
+    internal Lazy<ClientUpdateSource?> AndroidUpdates { get; init; } = new(() => ClientUpdateSource.Load(AppContext.BaseDirectory, logger, UpdateTarget.Android));
     internal VpnRouter.AdminNetwork[] VpnOverview() => vpnRouter.Overview();
     private readonly PrinterJobServer printJobs = new(store, audit, WindowsPrinters.PrintRasterAsync);
     internal ConnectionAdmission Admission { get; private set; } = null!;
@@ -97,6 +98,16 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
         var dropSweep = drops.RunAsync(sessions.Token);
         var publisherSweep = store.Publishers.RunAsync(store, sessions.Token);
         var federation = Federation.RunAsync(ServeTunnelAsync, sessions.Token);
+        // Verify the bundled packages once while the listener starts. A client
+        // arriving early still waits for the same validation before an offer.
+        var verifyUpdates = Task.Run(() =>
+        {
+            foreach (var source in new[] { Updates, Win10Updates, AndroidUpdates })
+            {
+                if (sessions.IsCancellationRequested) break;
+                _ = source.Value;
+            }
+        });
         try
         {
             while (!store.IsInitialized)
@@ -176,7 +187,8 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
             store.Sessions.Shutdown();
             await sessions.CancelAsync();
-            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep).Append(dropSweep).Append(publisherSweep).Append(federation)); }
+            try { await Task.WhenAll(connections.Values.Append(sweep).Append(relaySweep).Append(dropSweep)
+                .Append(publisherSweep).Append(federation).Append(verifyUpdates)); }
             finally
             {
                 networkRelays.Sweep(shutdown: true);
@@ -432,6 +444,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     SupportsRelayResume = hello.BinaryPayloads,
                     SupportsVpnDatagrams = hello.BinaryPayloads && tunnel == null,
                     ClientUpdateVersion = hello.BinaryPayloads ? Updates.Value?.Version.ToString() : null,
+                    Win10ClientUpdateVersion = hello.BinaryPayloads ? Win10Updates.Value?.Version.ToString() : null,
                     AndroidUpdateBuild = hello.BinaryPayloads ? AndroidUpdates.Value?.AndroidBuild : null,
                     DeviceName = readyIdentity.Name,
                     UserName = registration ? null : readyIdentity.Name
@@ -510,14 +523,19 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
             }
             if (request.BrotliLength != 0 && !transport.SupportsCompression)
                 throw new ArgumentException("File compression was not negotiated.");
-            if (request.Operation is "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate")
+            if (request.Update is { } update)
             {
                 if (!transport.BinaryPayloads || !store.Identity(device.Id).HasSameIdentity(device))
                     throw new UnauthorizedAccessException();
-                var android = request.Operation is "GetAndroidUpdate" or "ReadAndroidUpdate";
-                var source = (android ? AndroidUpdates : Updates).Value ?? throw new RemoteException("Unsupported");
-                if (request.Operation is "GetClientUpdate" or "GetAndroidUpdate")
-                    audit.WriteFrequent(device, android ? "AndroidUpdate" : "ClientUpdate", source.Version.ToString());
+                var (bundle, activity) = update.Target switch
+                {
+                    UpdateTarget.Windows11 => (Updates, "ClientUpdate"),
+                    UpdateTarget.Windows10 => (Win10Updates, "Win10ClientUpdate"),
+                    UpdateTarget.Android => (AndroidUpdates, "AndroidUpdate"),
+                    _ => throw new RemoteException("Unsupported")
+                };
+                var source = bundle.Value ?? throw new RemoteException("Unsupported");
+                if (!update.Read) audit.WriteFrequent(device, activity, source.Version.ToString());
                 return source.Read(request);
             }
             if (request.Operation == "ListNetworkServices")
@@ -571,6 +589,7 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 idle.CancelAfter(TimeSpan.FromSeconds(90));
                 var request = await transport.ReceiveAsync<RpcRequest>(idle.Token);
+                var dispatch = false;
                 try
                 {
                     transport.DemandActive();
@@ -580,18 +599,12 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                     previousId = request.RequestId;
                     if (first && request.Operation is "OpenPublisher" or "AttachPublisher")
                     {
-                        try
-                        {
-                            if (!admission.TryStartRelay(deviceId)) throw new UnauthorizedAccessException();
-                            transport.Kind = "Publisher";
-                            await store.Publishers.ServeAsync(store, device, transport, request, lifetime.Token);
-                        }
-                        finally { request.ReleasePayload(); }
+                        transport.Kind = "Publisher";
+                        await store.Publishers.ServeAsync(store, device, transport, request, lifetime.Token, admission);
                         return;
                     }
                     if (first && request.Operation == "OpenFederation")
                     {
-                        request.ReleasePayload();
                         if (relayed || request.Data != null || !admission.TryStartRelay(deviceId))
                             await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, Error = "RelayUnavailable" }, lifetime.Token);
                         else await Federation.RelayAsync(transport, device, request, lifetime.Token);
@@ -602,7 +615,6 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         if (relayed) request = request with { AcceptVpnDatagrams = false };
                         transport.Kind = "VPN";
                         await vpnRouter.ServeAsync(transport, request, device, lifetime.Token, local, remoteAddress);
-                        request.ReleasePayload();
                         return;
                     }
                     if (first && request.Operation is PrinterProtocol.Operation or "OpenNetworkService")
@@ -621,7 +633,6 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         else if (store.Read(s => s.PeerShares.Any(x => x.Id == request.Handle)))
                             await store.Publishers.RelayAsync(store, device, request, transport, admission, audit, lifetime.Token);
                         else await networkRelays.ServeAsync(transport, request, device, admission, lifetime.Token);
-                        request.ReleasePayload();
                         return;
                     }
                     if (first && request.Operation == "ResumeSession")
@@ -631,7 +642,6 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         lease = await leases.AttachAsync(device, request.Handle, owner, idle.Token);
                         session = lease.FileSession;
                         await transport.SendAsync(new RpcResponse { RequestId = request.RequestId, Handle = lease.Ticket }, idle.Token);
-                        request.ReleasePayload();
                         continue;
                     }
                     if (lease is not null && request.Operation == "EndSession")
@@ -643,12 +653,17 @@ public sealed class FileServer(ServerOptions options, StateStore store, FileServ
                         transport.DemandActive();
                         leases.Detach(lease, owner, end: true);
                         await transport.SendAsync(new RpcResponse { RequestId = request.RequestId }, idle.Token);
-                        request.ReleasePayload();
                         return;
                     }
                     await window.WaitAsync(lifetime.Token);
+                    dispatch = true;
                 }
-                catch { request.ReleasePayload(); throw; }
+                finally
+                {
+                    // One owner per pooled frame, including a publisher catalog
+                    // interrupted during renewal. Dispatched work releases its own.
+                    if (!dispatch) request.ReleasePayload();
+                }
                 var parallel = request.Operation is "Read" or "Stat" or "Security" or "Space" or "Ping";
                 var dependencies = parallel || reads.Count == 0 ? barrier : Task.WhenAll(reads.Append(barrier));
                 var task = Task.Run(async () =>

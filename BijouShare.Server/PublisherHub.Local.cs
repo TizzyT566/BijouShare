@@ -5,25 +5,21 @@ namespace BijouShare.Server;
 
 internal sealed partial class PublisherHub
 {
-    private sealed class LocalRoute(PeerShare share, NetworkServiceProtocol protocol, Pending initial)
-        : PublisherRoute(share, protocol, initial);
+    private sealed class LocalRoute(RoutePolicy policy, Pending initial) : PublisherRoute(policy, initial);
 
     // The listener owns the local socket, channel, per-frame authorization and
     // idle deadline. This method owns just the publisher attachment and ticket.
-    internal async Task ServeLocalAsync(StateStore store, PeerShare share, NetworkServiceProtocol protocol,
-        RelayChannel channel, CancellationToken token)
+    internal async Task ServeLocalAsync(RoutePolicy policy, RelayChannel channel, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (protocol is not (NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp) ||
-            !store.CanUseLocalListener(share, protocol))
-            throw new UnauthorizedAccessException();
+        policy.Demand();
 
-        var attachment = await ConnectAsync(share, new()
+        var attachment = await ConnectAsync(policy.Configured, new()
         {
             Operation = "ConnectNetwork", RelayVersion = RelayChannel.Version,
-            NetworkProtocol = protocol, Access = (uint)NetworkServiceAccess.Both
-        }, token);
-        var route = new LocalRoute(share, protocol, attachment);
+            NetworkProtocol = policy.Protocol, Access = (uint)NetworkServiceAccess.Both
+        }, token, policy.Owner);
+        var route = new LocalRoute(policy, attachment);
         try
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, route.Owner.Closed.Token, route.Closed.Token);
@@ -32,7 +28,7 @@ internal sealed partial class PublisherHub
             while (true)
             {
                 lifetime.Token.ThrowIfCancellationRequested();
-                DemandBridge(store, route);
+                policy.Demand();
                 var wire = await attachment.Ready.Task;
                 if (await ReadyAsync(wire, resume, lifetime.Token))
                 {
@@ -41,7 +37,7 @@ internal sealed partial class PublisherHub
                         route.Next = null;
                         route.DetachedAt = 0;
                     }
-                    DemandBridge(store, route);
+                    policy.Demand();
                     if (await channel.PumpAsync(wire, lifetime.Token)) return;
                 }
 

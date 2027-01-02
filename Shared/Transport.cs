@@ -15,6 +15,7 @@ public sealed class SecureTransport : IDisposable
     private byte[]? vpnRoot;
     internal bool SupportsVpnDatagrams { get; set; }
     internal string? ClientUpdateVersion { get; set; }
+    internal string? Win10ClientUpdateVersion { get; set; }
     internal int? AndroidUpdateBuild { get; set; }
     private readonly TimeProvider clock;
     private readonly long started;

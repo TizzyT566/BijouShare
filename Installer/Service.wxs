@@ -59,6 +59,26 @@
     </Property>
     <Launch Condition="Installed OR Privileged" Message="Run BijouShare $(Role) Setup as an administrator." />
     <Launch Condition="Installed OR VersionNT64" Message="BijouShare requires 64-bit Windows." />
+    <!-- AppSearch runs in the execute sequence even for silent client updates.
+         Read the native registry view instead of VersionNT / WindowsBuild,
+         which do not reliably distinguish these Windows builds. -->
+    <Property Id="BIJOU_WINDOWS_BUILD" Secure="yes">
+      <RegistrySearch Id="NativeWindowsBuild" Root="HKLM" Bitness="always64"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <Property Id="BIJOU_WINDOWS_ARCH" Secure="yes">
+      <RegistrySearch Id="NativeWindowsArchitecture" Root="HKLM" Bitness="always64"
+                      Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment" Name="PROCESSOR_ARCHITECTURE" Type="raw" />
+    </Property>
+    <?if $(WindowsEdition) = win10 ?>
+      <Launch Condition="(Installed AND (REMOVE~=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)) OR (BIJOU_WINDOWS_ARCH~=&quot;AMD64&quot; AND BIJOU_WINDOWS_BUILD &gt;= 17763 AND BIJOU_WINDOWS_BUILD &lt; 22000)"
+              Message="This installer requires x64 Windows 10 version 1809 or later, or Windows Server 2019 or 2022. For Windows 11 or Windows Server 2025, use the Windows 11 installer." />
+    <?elseif $(WindowsEdition) = win11 ?>
+      <Launch Condition="(Installed AND (REMOVE~=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)) OR (BIJOU_WINDOWS_ARCH~=&quot;AMD64&quot; AND BIJOU_WINDOWS_BUILD &gt;= 26100)"
+              Message="This installer requires x64 Windows 11 version 24H2 or later, or Windows Server 2025, with current updates. For Windows 10 or Windows Server 2019 or 2022, use the Windows 10 installer." />
+    <?else?>
+      <?error WindowsEdition must be win10 or win11 ?>
+    <?endif?>
     <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT EXISTING_SERVICE"
             Message="A BijouShare.$(Role) service is already registered outside this installer. Stop that service and remove its registration before continuing. Keep its configuration and data directories." />
     <?if $(Role) = Client ?>

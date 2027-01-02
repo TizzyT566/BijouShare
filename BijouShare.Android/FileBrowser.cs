@@ -28,10 +28,11 @@ public sealed partial class MainActivity
     {
         // Keep the header in the same scroll surface so the list can recycle offscreen rows.
         fileList = new ListView(this) { Divider = null, DividerHeight = 0, ItemsCanFocus = true };
+        fileList.SetBackgroundColor(Dark);
         fileList.SetPadding(Dp(16), 0, Dp(16), Dp(26));
         fileList.SetClipToPadding(false);
         fileHeader = Stack();
-        fileHeader.SetPadding(0, Dp(14), 0, Dp(13));
+        fileHeader.SetPadding(0, Dp(10), 0, Dp(6));
         fileList.AddHeaderView(fileHeader, null, false);
         root.AddView(fileList, new LinearLayout.LayoutParams(Fill, 0, 1));
     }
@@ -43,10 +44,14 @@ public sealed partial class MainActivity
         int offset = keep ? fileList.GetChildAt(0)?.Top ?? 0 : saved.Top;
         fileList.Adapter = new FileAdapter(this, []);
         var header = Stack(fileHeader, true);
-        IconAction(header, Icons.bs_back, "Up one folder", OnBackPressed);
-        var title = Label(header, "Shares", 17, true, true);
-        var trail = Label(fileHeader, "", 13);
-        var status = Label(fileHeader, "Reading folder…");
+        BackButton(header, "Up one folder", OnBackPressed);
+        var title = Label(header, "Shares", Compact ? 19 : 23, true, true);
+        title.SetMaxLines(2);
+        title.Ellipsize = Android.Text.TextUtils.TruncateAt.End;
+        var trail = Label(fileHeader, "", 12);
+        var actions = Stack(fileHeader, true);
+        actions.SetMinimumHeight(Dp(38));
+        var status = Label(actions, "Reading folder…", 13, flex: true);
         using var view = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         listing = view;
         try
@@ -59,8 +64,8 @@ public sealed partial class MainActivity
                     .FirstOrDefault(l => l.Document == (doc with { Path = "" }));
                 var name = root?.Name ?? "Shared files";
                 title.Text = doc.Root ? name : doc.Path[(doc.Path.LastIndexOf('/') + 1)..];
-                var parent = doc.Root ? "" : doc.Path[..doc.Path.LastIndexOf('/')].Replace("/", "  /  ");
-                trail.Text = doc.Root ? drive.Name : $"{drive.Name}  /  {name}{parent}";
+                var parent = doc.Root ? "" : doc.Path[..doc.Path.LastIndexOf('/')].Replace("/", "  ›  ");
+                trail.Text = doc.Root ? drive.Name : $"{drive.Name}  ›  {name}{parent}";
             }
             ShowLocation();
             var (info, rows) = await Task.Run(async () =>
@@ -80,12 +85,11 @@ public sealed partial class MainActivity
             ShowLocation();
             if (!doc.Root)
             {
-                var actions = Stack(fileHeader, !Compact);
                 if (info.Has(Permission.CreateDirectories))
-                    ActionButton(actions, "New folder", () => Ask("New folder", "", "Folder name",
-                        name => Modify(ct => Phone.Files.Create(doc.Child(name), true, ct)), submit: "Create"), icon: Icons.bs_plus);
+                    ActionButton(Narrow ? fileHeader : actions, "New folder", () => Ask("New folder", "", "Folder name",
+                        name => Modify(doc, ct => Phone.Files.Create(doc.Child(name), true, ct)), submit: "Create"), icon: Icons.bs_plus);
                 if (info.Has(Permission.CreateFiles))
-                    ActionButton(actions, "Upload", () =>
+                    ActionButton(Compact ? fileHeader : header, "Upload", () =>
                     {
                         if (busy) throw new IOException("Wait for the current operation to finish.");
                         pendingUpload = doc;
@@ -137,18 +141,18 @@ public sealed partial class MainActivity
         public FileRow(MainActivity owner) : base(owner)
         {
             Orientation = Android.Widget.Orientation.Vertical;
-            radius = owner.Dp(16);
-            int side = owner.Dp(owner.Compact ? 12 : 15);
+            radius = owner.Dp(15);
+            int side = owner.Dp(owner.Compact ? 11 : 14);
             SetPadding(side, 0, side, 0);
             Background = owner.Tile(Panel, 0);
-            owner.Divider(this, 0, 46);
+            owner.Divider(this, 0);
             separator = GetChildAt(0)!;
             var row = owner.Stack(this, true);
             open = owner.Expand(row, true);
-            open.SetMinimumHeight(owner.Dp(63));
-            icon = owner.Icon(open, Icons.bs_file, 36, 10, true);
+            open.SetMinimumHeight(owner.Dp(57));
+            icon = owner.Icon(open, Icons.bs_file, 35, 11, true);
             var text = owner.Expand(open);
-            title = owner.Label(text, "", 15, true);
+            title = owner.Label(text, "", 14, true);
             detail = owner.Label(text, "", 12);
             next = owner.Icon(open, Icons.bs_next, 17, tint: Muted);
             // Install handlers once. Both actions must target the currently bound item.
@@ -163,7 +167,10 @@ public sealed partial class MainActivity
             ((Android.Graphics.Drawables.GradientDrawable)Background!).SetCornerRadii(
                 [top, top, top, top, bottom, bottom, bottom, bottom]);
             separator.Visibility = first ? ViewStates.Gone : ViewStates.Visible;
-            icon.SetImageResource(item.Directory ? Icons.bs_folder : Icons.bs_file);
+            var (symbol, tone) = FileIcon(item.Name, item.Directory);
+            icon.SetImageResource(symbol);
+            icon.SetColorFilter(tone);
+            ((Android.Graphics.Drawables.GradientDrawable)icon.Background!).SetColor(Wash(tone));
             title.Text = item.Name;
             detail.Text = item.Directory ? item.Doc.Share ? "Shared folder" : "Folder" : Bytes(item.Size);
             next.Visibility = item.Directory ? ViewStates.Visible : ViewStates.Gone;
@@ -172,6 +179,16 @@ public sealed partial class MainActivity
             options.ContentDescription = options.TooltipText = "Options for " + item.Name;
         }
     }
+
+    private static (int Symbol, Android.Graphics.Color Tone) FileIcon(string name, bool directory) =>
+        directory ? (Icons.bs_folder, Amber) : Path.GetExtension(name).ToLowerInvariant() switch
+        {
+            ".mp4" or ".avi" or ".mkv" or ".mov" or ".webm" or ".m4v" => (Icons.bs_video, Violet),
+            ".wav" or ".mp3" or ".m4a" or ".ogg" or ".flac" or ".aac" => (Icons.bs_audio, Violet),
+            ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".heic" or ".avif" => (Icons.bs_picture, Mint),
+            ".zip" or ".rar" or ".7z" or ".tar" or ".gz" => (Icons.bs_archive, Amber),
+            _ => (Icons.bs_file, Blue)
+        };
 
     private void OpenItem(Item item)
     {
@@ -207,17 +224,16 @@ public sealed partial class MainActivity
                 {
                     if (name == item.Name) return;
                     var target = item.Doc.Parent!.Value.Child(name);
-                    Modify(ct => Phone.Files.Move(item.Doc, target, ct), item.Doc);
+                    Modify(item.Doc.Parent!.Value, ct => Phone.Files.Move(item.Doc, target, ct), item.Doc);
                 });
         if (item.CanDelete)
-            options["Delete"] = () => Confirm("Delete " + item.Name + "?", "This removes it from the server for everyone.",
-                "Delete", () => Modify(ct => Phone.Files.Remove(item.Doc, item.Directory, ct), item.Doc));
+            options["Delete"] = () => Confirm(item.Directory ? "Delete folder?" : "Delete file?", $"{item.Name}\n\nThis removes it from the server for everyone.",
+                "Delete", () => Modify(item.Doc.Parent!.Value, ct => Phone.Files.Remove(item.Doc, item.Directory, ct), item.Doc));
         if (options.Count == 0) { Toast.MakeText(this, "No actions available", ToastLength.Short)!.Show(); return; }
-        new AlertDialog.Builder(this)!.SetTitle(item.Name)!.SetItems(options.Keys.ToArray(),
-            (_, e) => Guard(options.Values.ElementAt(e.Which)))!.Show();
+        Choose(item.Name, options.Keys.ToArray(), i => options.Values.ElementAt(i)());
     }
 
-    private void Modify(Func<CancellationToken, Task> work, Document? removed = null) => Work(async ct =>
+    private void Modify(Document parent, Func<CancellationToken, Task> work, Document? removed = null) => Work(async ct =>
     {
         await work(ct);
         if (removed is { } old)
@@ -230,7 +246,12 @@ public sealed partial class MainActivity
             context.RevokeUriPermission(DocumentsContract.BuildTreeDocumentUri(Phone.Authority, old.ToString())!, access);
         }
         Phone.NotifyFiles();
-    }, () => Render(true));
+    }, () =>
+    {
+        // Refresh only the affected directory. A transfer can complete after
+        // the user opens another folder or leaves the file browser.
+        if (folder == parent) Render(true);
+    });
 
     private void Upload(Document parent, Uri uri)
     {
@@ -247,7 +268,7 @@ public sealed partial class MainActivity
         }, () =>
         {
             Phone.NotifyFiles();
-            Render(true);
+            if (folder == parent) Render(true);
             Toast.MakeText(this, "Upload complete", ToastLength.Short)!.Show();
         }, "Uploading…");
     }

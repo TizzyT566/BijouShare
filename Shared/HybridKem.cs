@@ -1,3 +1,4 @@
+#if !BIJOU_WIN10
 using System.Security.Cryptography;
 
 namespace BijouShare.Shared;
@@ -94,3 +95,4 @@ public sealed class HybridKem : IDisposable
 
     public void Dispose() => key.Dispose();
 }
+#endif

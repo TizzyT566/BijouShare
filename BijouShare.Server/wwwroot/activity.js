@@ -1,7 +1,27 @@
 'use strict';
 
+function deviceTone(fingerprint) {
+  const prefix = parseInt(String(fingerprint ?? '').slice(0, 8), 16);
+  return ['violet', 'mint', 'amber', 'blue'][prefix % 4] ?? 'gray';
+}
+
+function activityActor(entry) {
+  const name = escapeHtml(entry.actor);
+  const key = String(entry.fingerprint ?? '');
+  const tone = deviceTone(key);
+  return `<span class="actor actor-${tone}" title="${escapeHtml(key || entry.actorType)}"><bdi>${name}</bdi></span>`;
+}
+
+function activityLabel(value) {
+  return value === 'OK' ? 'Success' : (value ?? '').replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
+function activityResult(value) {
+  return badge(activityLabel(value), value === 'OK' ? 'mint' : value === 'NotFound' ? 'gray' : 'red');
+}
+
 function renderActivity() {
-  return heading('Activity', 'Review device access, transfers and administrator changes. Choose a UTC date for older records.') +
+  return heading('Activity', 'Review device access, transfers and administrator changes.', pageLink('settings/retention', 'settings', 'Retention settings')) +
     `<section id="activity-log" class="panel">
       <div class="panel-title">
         <div class="history-tools">
@@ -10,6 +30,11 @@ function renderActivity() {
           <button type="button" id="activity-latest" class="small-button">Latest</button>
         </div>
         <label class="check"><input type="checkbox" id="activity-group" checked>Group by fingerprint</label>
+      </div>
+      <div class="history-tools history-search">
+        <input type="search" id="activity-search" placeholder="Search these records" aria-label="Search these records">
+        <select id="activity-operation" aria-label="Filter by operation"></select>
+        <select id="activity-result" aria-label="Filter by result"></select>
       </div>
       <p id="activity-error" role="alert" class="error"></p>
       <div id="activity-rows"></div>
@@ -29,9 +54,23 @@ function showActivity() {
   const dateFormat = new Intl.DateTimeFormat(undefined, {timeZone:'UTC'});
   const timeFormat = new Intl.DateTimeFormat(undefined, {timeZone:'UTC', timeStyle:'medium'});
   let events = [], before = null, cursors = [null], request;
+  const search = $('#activity-search'), operation = $('#activity-operation'), result = $('#activity-result');
+  function filterOptions(control, field, label) {
+    const previous = control.value;
+    control.replaceChildren(new Option(label, ''));
+    const choices = [...new Set(events.map(event => event[field]).filter(Boolean))].sort();
+    for (const choice of choices) control.add(new Option(activityLabel(choice), choice));
+    if (choices.includes(previous)) control.value = previous;
+  }
   function draw() {
+    if (error.textContent) return;
+    const query = search.value.trim().toLocaleLowerCase();
+    const filtered = events.filter(entry => (!operation.value || entry.action === operation.value) &&
+      (!result.value || entry.result === result.value) && (!query ||
+        [entry.actor, entry.target, entry.action, entry.result, entry.detail, entry.fingerprint,
+          activityLabel(entry.action), activityLabel(entry.result)].some(value => value?.toLocaleLowerCase().includes(query))));
     const groups = new Map();
-    for (const entry of events) {
+    for (const entry of filtered) {
       // Legacy and unauthenticated names cannot establish a device identity.
       const key = !group.checked ? 'timeline' : entry.fingerprint || 'other-' + (entry.actorType || 'Legacy');
       if (!groups.has(key)) groups.set(key, []);
@@ -40,24 +79,24 @@ function showActivity() {
     const bodies = Array.from(groups.values(), items => {
       const first = items[0];
       const label = first.fingerprint ? 'Device · ' + shortFingerprint(first.fingerprint) : first.actorType || 'Legacy';
-      const header = group.checked ? `<tr class="activity-group"><th scope="rowgroup" colspan="6">${escapeHtml(label)} <span>${items.length} ${items.length === 1 ? 'event' : 'events'}</span></th></tr>` : '';
-      return `<tbody>${header}${items.map(entry => `<tr>
-        <td><time datetime="${escapeHtml(entry.time)}">${dateFormat.format(Date.parse(entry.time))}<small>${timeFormat.format(Date.parse(entry.time))}</small></time></td>
-        <td><bdi>${escapeHtml(entry.actor)}</bdi>${!group.checked ? '<small>' + escapeHtml(entry.actorType || 'Legacy') + '</small>' : ''}</td>
-        <td>${entry.fingerprint ? '<code class="audit-fingerprint">' + escapeHtml(entry.fingerprint) + '</code>' : '—'}</td>
-        <td>${escapeHtml(entry.action.replace(/([a-z])([A-Z])/g, '$1 $2'))}</td>
-        <td class="mono"><bdi>${escapeHtml(entry.target)}</bdi></td>
-        <td><span class="pill ${entry.result === 'OK' ? '' : 'denied'}">${escapeHtml(entry.result)}</span>${entry.detail ? '<small>' + escapeHtml(entry.detail) + '</small>' : ''}</td>
+      const header = group.checked ? `<tr role="row" class="activity-group"><th role="rowheader" scope="rowgroup" colspan="6">${escapeHtml(label)} <span>${items.length} ${items.length === 1 ? 'event' : 'events'}</span></th></tr>` : '';
+      return `<tbody role="rowgroup">${header}${items.map(entry => `<tr role="row">
+        <td role="cell"><time datetime="${escapeHtml(entry.time)}">${dateFormat.format(Date.parse(entry.time))}<small>${timeFormat.format(Date.parse(entry.time))}</small></time></td>
+        <td role="cell">${activityActor(entry)}${!group.checked ? '<small>' + escapeHtml(entry.actorType || 'Legacy') + '</small>' : ''}</td>
+        <td role="cell">${entry.fingerprint ? '<code class="audit-fingerprint">' + escapeHtml(entry.fingerprint) + '</code>' : '—'}</td>
+        <td role="cell">${escapeHtml(activityLabel(entry.action))}</td>
+        <td role="cell" class="mono"><bdi>${escapeHtml(entry.target)}</bdi></td>
+        <td role="cell">${activityResult(entry.result)}${entry.detail ? '<small>' + escapeHtml(entry.detail) + '</small>' : ''}</td>
       </tr>`).join('')}</tbody>`;
     }).join('');
-    rows.innerHTML = events.length
-      ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Activity records"><table>
-          <thead><tr>${['Time (UTC)', 'Actor', 'Fingerprint', 'Action', 'Target', 'Result'].map(title => '<th scope="col">' + title + '</th>').join('')}</tr></thead>
+    rows.innerHTML = filtered.length
+      ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Activity records"><table role="table" aria-label="Activity records">
+          <thead role="rowgroup"><tr role="row">${['Time (UTC)', 'Actor', 'Fingerprint', 'Action', 'Target', 'Result'].map(title => '<th role="columnheader" scope="col">' + title + '</th>').join('')}</tr></thead>
           ${bodies}</table></div>`
-      : empty('No events', 'No activity records were found for this period.');
+      : events.length ? empty('No matching events', 'Try another search or filter on this page.') : empty('No events', 'No activity records were found for this period.');
     newer.hidden = cursors.length <= 1;
     older.hidden = before == null;
-    count.textContent = day.value ? `Page ${cursors.length} · ${events.length} records` : `Latest ${events.length} records`;
+    count.textContent = filtered.length !== events.length ? `${filtered.length} of ${events.length} records on this page` : day.value ? `Page ${cursors.length} · ${events.length} records` : `Latest ${events.length} records`;
   }
   async function load(next) {
     request?.abort();
@@ -65,7 +104,8 @@ function showActivity() {
     error.textContent = '';
     rows.setAttribute('aria-busy', 'true');
     count.textContent = 'Loading activity…';
-    newer.disabled = older.disabled = group.disabled = true;
+    newer.disabled = older.disabled = group.disabled = operation.disabled = result.disabled = true;
+    rows.replaceChildren();
     const cursor = next.at(-1);
     const url = day.value ? '/activity?day=' + encodeURIComponent(day.value) + (cursor == null ? '' : '&before=' + cursor)
       : '/activity/recent';
@@ -78,6 +118,8 @@ function showActivity() {
         state.activity = page.events;
       }
       events = page.events;
+      filterOptions(operation, 'action', 'All operations');
+      filterOptions(result, 'result', 'All results');
       before = page.before;
       cursors = next;
       draw();
@@ -92,11 +134,14 @@ function showActivity() {
         request = null;
         rows.removeAttribute('aria-busy');
         newer.disabled = older.disabled = false;
-        group.disabled = !!error.textContent;
+        group.disabled = operation.disabled = result.disabled = !!error.textContent;
       }
     }
   }
   group.addEventListener('change', draw);
+  search.addEventListener('input', () => { if (!request) draw(); });
+  operation.addEventListener('change', draw);
+  result.addEventListener('change', draw);
   newer.addEventListener('click', () => load(cursors.slice(0, -1)));
   older.addEventListener('click', () => load([...cursors, before]));
   day.addEventListener('change', () => load([null]));
@@ -139,7 +184,7 @@ function bindRetention() {
       if (!state || viewEpoch !== epoch) return;
       state.auditRetention = settings;
       try {
-        if (await reload(true)) toast('Activity retention saved.');
+        if (await reload(true, 'settings')) toast('Activity retention saved.');
       } catch {
         if (state && viewEpoch === epoch) toast('Retention saved. Refresh to update activity history.');
       }

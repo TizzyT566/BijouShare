@@ -131,7 +131,8 @@ public static class AuthenticatedClient
             transport.SupportsFileRoots = ready.SupportsFileRoots;
             transport.SupportsRelayResume = transport.SupportsNetworkServices && ready.SupportsRelayResume;
             transport.SupportsVpnDatagrams = binaryPayloads && ready.SupportsVpnDatagrams;
-            transport.ClientUpdateVersion = ready.ClientUpdateVersion;
+            transport.ClientUpdateVersion = binaryPayloads ? ready.ClientUpdateVersion : null;
+            transport.Win10ClientUpdateVersion = binaryPayloads ? ready.Win10ClientUpdateVersion : null;
             transport.AndroidUpdateBuild = binaryPayloads ? ready.AndroidUpdateBuild : null;
             transport.RemoteUserName = ready.UserName ?? name;
             transport.RemoteIdentityPublicKey = server.GlobalIdentityPublicKey;

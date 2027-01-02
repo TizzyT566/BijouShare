@@ -34,16 +34,20 @@ internal sealed class LocalPublisher(LocalPublication[] items) : IDisposable
         return item;
     }
 
-    internal async Task ServeAsync(ClientSettings view, PublishedShare[] available, CancellationToken token, Action? ready = null)
+    internal async Task ServeAsync(ClientSettings view, PublishedShare[] available, CancellationToken token,
+        Action ready, bool hasAlternate)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, view.VerificationToken);
         async Task<(TcpClient Socket, SecureTransport Transport)> Connect(CancellationToken cancel)
         {
-            var key = UserSecrets.Unprotect(view.ProtectedPrivateKey);
+            var key = view.OpenPrivateKey();
             try
             {
                 using var kem = view.OpenIdentityKem();
-                return await view.OpenRoutedAsync(key, kem, cancel);
+                // Keep time for another verified address if the first is offline.
+                using var opening = hasAlternate ? CancellationTokenSource.CreateLinkedTokenSource(cancel) : null;
+                opening?.CancelAfter(TimeSpan.FromSeconds(6));
+                return await view.OpenRoutedAsync(key, kem, opening?.Token ?? cancel);
             }
             finally { CryptographicOperations.ZeroMemory(key); }
         }

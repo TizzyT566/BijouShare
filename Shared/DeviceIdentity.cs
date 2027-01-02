@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 #if BIJOU_MOBILE
-using SHA3_256 = BijouShare.Shared.MobileSha3;
+using SHA3_256 = BijouShare.Shared.PortableSha3;
 #endif
 
 namespace BijouShare.Shared;

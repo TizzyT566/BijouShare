@@ -19,7 +19,7 @@ internal sealed class NetworkServiceListener
     private readonly IDisposable? guard;
     private readonly object gate = new();
     private readonly HashSet<Task> peers = [];
-    private readonly Dictionary<IPEndPoint, UdpPeer> datagrams = [];
+    private readonly Dictionary<IPEndPoint, RelayDatagramPeer> datagrams = [];
     private int started, stopped, access;
     private int recovering;
     private long resumed, dropped;
@@ -29,13 +29,6 @@ internal sealed class NetworkServiceListener
     internal bool CanForward => !token.IsCancellationRequested && Grant != NetworkServiceAccess.None;
     internal int PeerCount { get { lock (gate) return peers.Count; } }
     internal Task Completion { get; private set; } = Task.CompletedTask;
-
-    private sealed class UdpPeer
-    {
-        internal readonly RelayDatagramQueue Queue = new();
-        internal readonly CancellationTokenSource Idle = new(TimeSpan.FromMinutes(2));
-        internal void Touch() => Idle.CancelAfter(TimeSpan.FromMinutes(2));
-    }
 
     internal NetworkServiceListener(ServerEndpoint endpoint, NetworkServiceDescriptor service, int port, ClientSettings settings,
         SemaphoreSlim peerSlots, ILogger logger, Func<int, NetworkServiceProtocol, IDisposable>? acquireGuard = null)
@@ -80,7 +73,7 @@ internal sealed class NetworkServiceListener
                 socket.ExclusiveAddressUse = true;
                 if (protocol == ProtocolType.Udp) socket.ReceiveBufferSize = RelayDatagramQueue.MaxBytes;
                 socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
-                if (protocol == ProtocolType.Tcp) socket.Listen(32);
+                if (protocol == ProtocolType.Tcp) socket.Listen(RelaySockets.MaximumPerDevice);
                 return socket;
             }
             catch (SocketException ex)
@@ -105,8 +98,10 @@ internal sealed class NetworkServiceListener
 
     internal bool TryUpdate(ServerEndpoint other, NetworkServiceDescriptor? next)
     {
+        // The catalog port is a suggestion. Existing local sockets bind to the
+        // user's saved port and open remote connections by share ID.
         if (token.IsCancellationRequested || !ReferenceEquals(endpoint, other) || next == null ||
-            service.Protocol != next.Protocol || service.Port != next.Port) return false;
+            service.Id != next.Id || service.Protocol != next.Protocol) return false;
         int previous = Interlocked.CompareExchange(ref access, (int)next.Access, (int)NetworkServiceAccess.None);
         return previous == (int)NetworkServiceAccess.None || previous == (int)next.Access;
     }
@@ -156,9 +151,8 @@ internal sealed class NetworkServiceListener
     {
         while (!token.IsCancellationRequested)
         {
-            var local = await tcp!.AcceptAsync(token);
-            if (Grant == NetworkServiceAccess.None || local.RemoteEndPoint is not IPEndPoint source ||
-                !IPAddress.IsLoopback(source.Address) || !peerSlots.Wait(0))
+            var local = await RelaySockets.AcceptLoopbackAsync(tcp!, token);
+            if (Grant == NetworkServiceAccess.None || !peerSlots.Wait(0))
             {
                 local.Dispose();
                 continue;
@@ -177,7 +171,7 @@ internal sealed class NetworkServiceListener
                     catch
                     {
                         // A truncated stream must not look like an authenticated EOF.
-                        local.LingerState = new LingerOption(true, 0);
+                        RelaySockets.Abort(local);
                         throw;
                     }
                 }
@@ -269,12 +263,11 @@ internal sealed class NetworkServiceListener
         while (true)
         {
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-            if (resume) attempt.CancelAfter(TimeSpan.FromSeconds(3));
             bool requested = false;
             try
             {
                 var cancel = attempt.Token;
-                var (socket, remote) = await ConnectAsync(cancel);
+                var (socket, remote) = await endpoint.RelayOpenings.OpenAsync(ConnectAsync, attempt, resume);
                 try
                 {
                     if (!remote.SupportsNetworkServices || resume && !remote.SupportsRelayResume)
@@ -377,13 +370,12 @@ internal sealed class NetworkServiceListener
         {
             SocketReceiveFromResult packet;
             try { packet = await udp!.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, any, token); }
-            // Windows can report a late ICMP error from a local receiver that has already closed.
-            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset && !token.IsCancellationRequested) { continue; }
+            catch (SocketException ex) when (RelayDatagramPeer.IsPacketError(ex)) { continue; }
             var source = (IPEndPoint)packet.RemoteEndPoint;
             if (Grant == NetworkServiceAccess.None || !IPAddress.IsLoopback(source.Address)) continue;
             lock (gate)
             {
-                if (!datagrams.TryGetValue(source, out var peer))
+                if (!datagrams.TryGetValue(source, out var peer) || peer.Idle.IsCancellationRequested)
                 {
                     if (!peerSlots.Wait(0)) continue;
                     datagrams[source] = peer = new();
@@ -396,11 +388,11 @@ internal sealed class NetworkServiceListener
         }
     }
 
-    private async Task ServeUdpAsync(IPEndPoint source, UdpPeer peer)
+    private async Task ServeUdpAsync(IPEndPoint source, RelayDatagramPeer peer)
     {
         try
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, peer.Idle.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, peer.Idle);
             async ValueTask DeliverAsync(ReadOnlyMemory<byte> data, CancellationToken cancellation)
             {
                 if (data.Length > RelayFrame.MaxDatagramPayload || !IPAddress.IsLoopback(source.Address))
@@ -437,12 +429,8 @@ internal sealed class NetworkServiceListener
         }
         finally
         {
-            lock (gate)
-            {
-                datagrams.Remove(source);
-                peer.Queue.Dispose();
-                peer.Idle.Dispose();
-            }
+            lock (gate) peer.RemoveFrom(datagrams, source);
+            peer.Dispose();
         }
     }
 

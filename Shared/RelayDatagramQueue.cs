@@ -1,6 +1,32 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Threading.Channels;
 
 namespace BijouShare.Shared;
+
+// One association per local UDP endpoint. The listener holds its map lock
+// while dispatching and removing peers, including during a key change.
+internal sealed class RelayDatagramPeer : IDisposable
+{
+    internal readonly RelayDatagramQueue Queue = new();
+    private readonly CancellationTokenSource idle = new();
+    internal CancellationToken Idle => idle.Token;
+    internal void Touch() => idle.CancelAfter(TimeSpan.FromMinutes(2));
+
+    // A late ICMP response or one oversized packet belongs to one sender.
+    // It must not close the UDP listener or a TCP listener sharing its port.
+    internal static bool IsPacketError(SocketException error) =>
+        error.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionRefused or SocketError.MessageSize;
+
+    internal void RemoveFrom(Dictionary<IPEndPoint, RelayDatagramPeer> peers, IPEndPoint source)
+    {
+        // A new packet can replace an expired association before its old
+        // worker has finished releasing the transport.
+        if (peers.GetValueOrDefault(source) == this) peers.Remove(source);
+    }
+
+    public void Dispose() { Queue.Dispose(); idle.Dispose(); }
+}
 
 internal sealed class RelayDatagramQueue : IDisposable
 {

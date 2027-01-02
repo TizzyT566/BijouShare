@@ -2,7 +2,7 @@
 
 const vpnView = (() => {
   const rows = new Map();
-  let active = false, suspended = false, version = 0, busy = false, polling = false, pollError = false, timer, view;
+  let active = false, suspended = false, busy = false, poll, pollError = false, timer, view;
   const select = id => document.getElementById(id);
   const visible = () => active && !document.hidden && !suspended;
   const scope = ({serverId, shareId, subnet}) => ({serverId, shareId, subnet});
@@ -106,10 +106,20 @@ const vpnView = (() => {
 
   function makeRow(key) {
     const card = document.createElement('article');
-    card.className = 'network-service-row';
-    card.innerHTML = '<div class="network-service-info"><h2></h2><p class="muted"></p><code></code>' +
-      '<p class="network-service-state" role="status"></p>' +
-      '<a hidden target="_blank" rel="noopener noreferrer"></a></div><button type="button"></button>';
+    card.className = 'panel vpn-card';
+    card.innerHTML = `<div class="vpn-heading">
+      <div class="item"><span class="ui-tile violet"><span class="bi bi-shield" aria-hidden="true"></span></span>
+        <div><h2></h2><p class="muted"></p></div></div>
+      <code class="vpn-subnet"></code><span class="ui-badge"></span><button type="button"></button>
+    </div>
+    <div class="vpn-map" hidden>
+      <div class="vpn-node"><span class="ui-tile blue"><span class="bi bi-monitor" aria-hidden="true"></span></span>
+        <div><strong>This PC</strong><code></code></div></div>
+      <div class="vpn-route"><span class="bi bi-lock" aria-hidden="true"></span></div>
+      <div class="vpn-node"><span class="ui-tile mint"><span class="bi bi-network" aria-hidden="true"></span></span>
+        <div><strong>Virtual router</strong><a target="_blank" rel="noopener noreferrer"></a></div></div>
+    </div>
+    <p class="network-service-state" role="status"></p>`;
     const row = {card, button:card.querySelector('button'), link:card.querySelector('a')};
     row.button.dataset.key = key;
     observer.observe(row.button);
@@ -120,7 +130,7 @@ const vpnView = (() => {
       const grant = row.grant;
       row.grant = null;
       busy = true;
-      version++;
+      cancelPoll();
       pollError = false;
       select('vpn-error').textContent = '';
       rows.forEach(updateButton);
@@ -145,16 +155,27 @@ const vpnView = (() => {
       if (row.vpn?.subnet !== vpn.subnet || row.vpn?.name !== vpn.name) discard(row);
       row.vpn = vpn;
       if (list.children[index] !== row.card) list.insertBefore(row.card, list.children[index] ?? null);
+      const signature = JSON.stringify(vpn);
+      if (row.signature === signature) { updateButton(row); continue; }
+      row.signature = signature;
       row.card.querySelector('h2').textContent = vpn.name;
       row.card.querySelector('.muted').textContent = vpn.serverName + ' · ' + shortServerId(vpn.serverId);
-      row.card.querySelector('code').textContent = vpn.subnet + ' · Mask ' + vpn.mask;
+      row.card.querySelector('.vpn-subnet').textContent = vpn.subnet + ' · Mask ' + vpn.mask;
+      const available = vpn.joined && vpn.status === 'Connected';
+      const badge = row.card.querySelector('.ui-badge');
+      badge.textContent = vpn.status || (vpn.available ? 'Available' : 'Unavailable');
+      badge.className = 'ui-badge ' + (vpn.error ? 'amber' : available ? 'mint' : 'gray');
+      row.card.querySelector('.ui-tile').className = 'ui-tile ' + (available ? 'mint' : 'violet');
       const status = row.card.querySelector('.network-service-state');
-      const text = vpn.error || [vpn.status || 'Not connected', vpn.address && 'Your IP ' + vpn.address,
+      const text = vpn.error || [vpn.address && !vpn.gateway && 'Your IP ' + vpn.address,
         vpn.gameTransport === 'UDP' ? 'Encrypted UDP active' : vpn.gameTransport === 'TCP' ? 'Encrypted TCP' : '',
         vpn.remembered && 'Auto-join on'].filter(Boolean).join(' · ');
       if (status.textContent !== text) status.textContent = text;
       // The client computes this address from the approved subnet. Never use a server-provided URL.
-      const gateway = vpn.joined && vpn.status === 'Connected' && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(vpn.gateway) ? vpn.gateway : null;
+      const gateway = available && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(vpn.gateway) ? vpn.gateway : null;
+      const map = row.card.querySelector('.vpn-map');
+      map.hidden = !gateway;
+      map.querySelector('code').textContent = vpn.address || 'Assigning address…';
       if (gateway && row.gateway !== gateway) {
         row.link.href = 'http://' + gateway + '/';
         row.link.textContent = 'VPN status · ' + gateway;
@@ -165,6 +186,8 @@ const vpnView = (() => {
         row.link.textContent = '';
       }
       row.gateway = gateway;
+      status.hidden = !text;
+      status.classList.toggle('problem', Boolean(vpn.error));
       row.button.textContent = vpn.joined ? 'Leave' : 'Join';
       row.button.classList.toggle('primary', !vpn.joined);
       updateButton(row);
@@ -182,25 +205,29 @@ const vpnView = (() => {
     select('vpn-warning').hidden = !snapshot.warnings.length;
   }
 
+  // Catalog polling is independent of the view stream and its per-button grants.
+  function cancelPoll() {
+    poll?.abort();
+    poll = null;
+  }
   async function refresh() {
     if (!visible()) return;
     if (!view) void openView();
-    if (polling || busy) return;
-    const request = version;
-    polling = true;
+    if (poll || busy) return;
+    const request = poll = new AbortController();
     try {
-      const next = await api('/vpns');
-      if (active && version === request) {
+      const next = await api('/vpns', 'GET', undefined, request.signal);
+      if (poll === request) {
         if (pollError) select('vpn-error').textContent = '';
         pollError = false;
         render(next);
       }
     } catch (error) {
-      if (active && version === request) { pollError = true; select('vpn-error').textContent = error.message; }
-    } finally { polling = false; }
+      if (poll === request) { pollError = true; select('vpn-error').textContent = error.message; }
+    } finally { if (poll === request) poll = null; }
   }
   function visibilityChanged() {
-    version++;
+    cancelPoll();
     clearInterval(timer);
     if (!visible()) { closeView(); return; }
     void refresh();

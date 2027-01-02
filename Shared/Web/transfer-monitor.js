@@ -23,19 +23,29 @@ function showCacheUsage(host, usage, limitMiB) {
 }
 
 class TransferChart {
+  static nextId = 0;
+
   constructor(host, title, {headingLevel = 2} = {}) {
     host.classList.add('transfer-chart');
+    host.classList.toggle('transfer-summary', headingLevel !== 3);
+    const gradient = 'transfer-fill-' + TransferChart.nextId++;
     this.heading = document.createElement(headingLevel === 3 ? 'h3' : 'h2');
     const body = document.createElement('div');
     body.className = 'transfer-body';
     body.innerHTML = `<div class="transfer-history">
-      <div class="transfer-axis"><span>Transfer speed</span><span data-ceiling>—</span></div>
+      <div class="transfer-axis"><span data-ceiling>—</span><span>Last 60 seconds</span></div>
       <svg viewBox="0 0 590 100" preserveAspectRatio="none" role="img" aria-label="Transfer speeds over the past 60 seconds">
-        <polygon class="transfer-area"></polygon>
+        <defs>
+          <linearGradient id="${gradient}" x1="0" y1="0" x2="0" y2="1">
+            <stop stop-color="currentColor" stop-opacity=".34"/>
+            <stop offset="1" stop-color="currentColor" stop-opacity=".03"/>
+          </linearGradient>
+        </defs>
+        <polygon class="transfer-area" fill="url(#${gradient})"></polygon>
         <polyline class="transfer-line transfer-total"></polyline>
         <polyline class="transfer-line transfer-read"></polyline>
         <polyline class="transfer-line transfer-write"></polyline>
-      </svg><div class="transfer-axis"><span>60 s ago</span><span>Now</span></div>
+      </svg><div class="transfer-axis"><span>60s ago</span><span>45s</span><span>30s</span><span>15s</span><span>Now</span></div>
     </div>
     <table class="transfer-values" aria-label="Current speeds and cumulative file bytes">
       <thead><tr><th scope="col">Transfer</th><th scope="col">Current speed</th><th scope="col">Bytes transferred</th></tr></thead>
@@ -115,7 +125,7 @@ class TransferChart {
     }
     const points = paths.map(path => path.join(' '));
     this.lines.forEach((line, i) => line.setAttribute('points', points[i]));
-    this.area.setAttribute('points', points[2] + ' 590,100 ' + (60 - samples.length) * 10 + ',100');
+    this.area.setAttribute('points', points[0] + ' 590,100 ' + (60 - samples.length) * 10 + ',100');
   }
 }
 
@@ -124,32 +134,47 @@ function watchTransfers(load, apply, onError, interval = 1000) {
   let stopped = false, timer = 0, request = null;
   async function poll() {
     if (stopped || document.hidden || request) return;
-    request = new AbortController();
+    const current = request = new AbortController();
     const started = performance.now();
-    let delay = interval;
+    let failed = false;
     try {
-      const snapshot = await load(request.signal);
-      if (!request.signal.aborted) apply(snapshot);
+      const snapshot = await load(current.signal);
+      if (current === request) apply(snapshot);
     } catch (error) {
-      if (!request.signal.aborted) { delay = 3000; onError(error); }
+      if (current === request) {
+        failed = true;
+        onError(error);
+      }
     } finally {
-      const aborted = request.signal.aborted;
-      request = null;
-      if (!stopped && !document.hidden)
-        timer = setTimeout(poll, aborted ? 0 : Math.max(100, delay - (performance.now() - started)));
+      if (current === request) {
+        request = null;
+        // Preserve the sampling cadence, but wait after a failure even if the
+        // request already took several seconds to time out.
+        const delay = failed ? Math.max(3000, interval) : Math.max(100, interval - (performance.now() - started));
+        if (!stopped && !document.hidden) timer = setTimeout(poll, delay);
+      }
     }
   }
-  function visibilityChanged() {
+  function pause() {
     clearTimeout(timer);
-    if (document.hidden) request?.abort();
-    else void poll();
+    // A cancelled fetch can settle after the tab has already become visible.
+    // Detach it now so it cannot delay or replace the next snapshot.
+    const previous = request;
+    request = null;
+    previous?.abort();
+  }
+  function visibilityChanged() {
+    if (document.hidden) pause();
+    else {
+      clearTimeout(timer);
+      void poll();
+    }
   }
   document.addEventListener('visibilitychange', visibilityChanged);
   void poll();
   return () => {
     stopped = true;
-    clearTimeout(timer);
-    request?.abort();
     document.removeEventListener('visibilitychange', visibilityChanged);
+    pause();
   };
 }

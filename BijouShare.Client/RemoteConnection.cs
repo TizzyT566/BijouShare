@@ -188,7 +188,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     request.OutcomeId != 0 || request.Operation == "List" && request.Offset != 0;
                 if (sameLease && active.Ticket == Guid.Empty)
                     throw;
-                if (request.OutcomeId == 0 && request.Operation is not ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices" or "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate"))
+                if (request.OutcomeId == 0 && request.Update == null && request.Operation is not
+                    ("Ping" or "Space" or "Stat" or "Security" or "List" or "Read" or "CanDelete" or "ListNetworkServices"))
                     throw;
 
                 var requiredGeneration = sameLease ? active.Generation : (long?)null;
@@ -422,6 +423,8 @@ public sealed class RemoteConnection(ClientSettings settings, ILogger<RemoteConn
                     settings.ClearInviteCode(inviteCode);
 #if BIJOU_MOBILE
                     settings.AndroidUpdateBuild = transport.AndroidUpdateBuild.GetValueOrDefault();
+#elif BIJOU_WIN10
+                    settings.ObserveRelease(transport.Win10ClientUpdateVersion);
 #else
                     settings.ObserveRelease(transport.ClientUpdateVersion);
 #endif

@@ -1,6 +1,7 @@
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using BijouShare.Shared;
+using Microsoft.Win32;
 
 namespace BijouShare.Client;
 
@@ -26,11 +27,77 @@ internal static class SharingSelfTests
             check(!profile.SharingSnapshot().Receiving, "Cannot enable Data Drop without a destination");
             var network = LocalPublisher.Prepare(server, "Network", "Echo", host, NetworkServiceProtocol.Both, 4747);
             var share = LocalPublisher.Prepare(server, "File", "Team", data, 0, 0);
+            var catalog = new PublicationReport([share.Id, network.Id], null);
+            check(PublicationReport.Problem(null, share.Id) != null &&
+                PublicationReport.Problem(catalog, Guid.NewGuid()) != null &&
+                PublicationReport.Problem(catalog with { Error = "Retrying" }, share.Id) == "Retrying" &&
+                PublicationReport.Problem(catalog, share.Id) == null,
+                "Only the server's acknowledged catalog shows a published item");
+            var printer = Guid.NewGuid();
+            var partial = new PublicationReport([share.Id, printer], null, [printer]);
+            check(PublicationReport.Problem(partial, share.Id) == null && PublicationReport.Problem(partial, printer) != null,
+                "An unavailable printer does not change the status of other shared items");
+            check(LocalSharing.CanTryAnotherRoute(new System.Net.Sockets.SocketException()) &&
+                LocalSharing.CanTryAnotherRoute(new TimeoutException()) &&
+                !LocalSharing.CanTryAnotherRoute(new ServerIdentityMismatchException()) &&
+                !LocalSharing.CanTryAnotherRoute(new RemoteException("AccessDenied")) &&
+                !LocalSharing.CanTryAnotherRoute(new RemoteException("DeviceBlocked")),
+                "Alternate addresses are for connection failures, never identity or access failures");
+            var route = new ServerEndpoint { Host = host, Port = 7443, TrustedServerId = server };
+            var originalRoute = BackgroundPublisher.RouteKey(profile, route);
+            route.HiddenChildren.Add(other);
+            route.MountPoint = @"X:\";
+            route.Name = "Changed";
+            check(BackgroundPublisher.RouteKey(profile, route) == originalRoute,
+                "Unrelated drive and display changes keep the publishing session open");
+            route.Port++;
+            check(BackgroundPublisher.RouteKey(profile, route) != originalRoute,
+                "Changing the server address refreshes the publishing session");
             check(PeerProtocol.Valid(share.Describe()) && PeerProtocol.Valid(network.Describe()) &&
                 !System.Text.Encoding.UTF8.GetString(Wire.Encode(share.Describe())).Contains("BijouShare-publish-"),
                 "File and network descriptions carry no local path");
             profile.ChangeSharing(o => o with { Publications = [share, network], Destination = data, Receiving = true, Trusted = [sender] });
             var saved = ClientSettings.Load(path);
+            var entropy = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            check(ClientSettings.LoadPublications(path, entropy) == null,
+                "A desktop profile alone cannot start unattended publishing");
+            saved.PreparePublishing(entropy);
+            var unattended = ClientSettings.LoadPublications(path, entropy)!;
+            using (var kem = unattended.ForServer(unattended.Servers.Single()).OpenIdentityKem())
+                check(unattended.SettingsPath == null && unattended.SharingSnapshot().Publications.SequenceEqual([share, network]) &&
+                    unattended.DeviceId == saved.DeviceId && Convert.ToBase64String(kem.ExportPublicKey()) == saved.MlKemPublicKey,
+                    "The publisher restores its owner's hybrid identity and live share list without a desktop");
+            bool refused = false;
+            try { _ = ClientSettings.LoadPublications(path, new byte[32]); }
+            catch (System.Security.Cryptography.CryptographicException) { refused = true; }
+            check(refused, "A different account's publication secret cannot unlock a copied profile");
+            var user = new System.Security.Principal.SecurityIdentifier("S-1-5-21-918230-819181-172061-1234");
+            string taskXml = PublicationBroker.Definition(user);
+            check(PublicationBroker.Matches(taskXml, user) &&
+                !PublicationBroker.Matches(taskXml.Replace("LeastPrivilege", "HighestAvailable"), user) &&
+                !PublicationBroker.Matches(taskXml.Replace("S4U", "Password"), user) &&
+                !PublicationBroker.Matches(taskXml.Replace("--publish-shares", "--session-worker"), user),
+                "Only the account-bound, non-elevated publication task is accepted");
+            var keyName = @"Software\BijouShare-PublicationTest-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using var test = Registry.CurrentUser.CreateSubKey(keyName, true, RegistryOptions.Volatile);
+                check(!PublicationBroker.HasEntropy(test) && test.ValueCount == 0,
+                    "A missing publishing secret is never generated by the startup check");
+                test.SetValue("Entropy", new byte[31]);
+                check(!PublicationBroker.HasEntropy(test) && test.GetValue("Entropy") is byte[] { Length: 31 },
+                    "Startup rejects a malformed secret without overwriting it");
+                test.SetValue("Entropy", entropy);
+                check(PublicationBroker.HasEntropy(test) && test.GetValue("Entropy") is byte[] bytes && bytes.SequenceEqual(entropy),
+                    "A registered publisher keeps its original protection key");
+            }
+            finally { Registry.CurrentUser.DeleteSubKey(keyName, false); }
+            var live = Path.Join(root, "test.live");
+            var status = Path.Join(root, "test.json");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var monitor = BackgroundPublisher.MonitorAsync(entropy, () => !timeout.IsCancellationRequested, path, live, status);
+            while (!File.Exists(live) && !monitor.IsCompleted) await Task.Delay(50, timeout.Token);
+            check(!monitor.IsCompleted && File.Exists(status), "Publishing starts without a drive or UI and reports its state");
             var config = saved.SharingSnapshot();
             check(config.Publications.SequenceEqual([share, network]) && config.Accepts(server, fingerprint) &&
                 !config.Accepts(other, fingerprint) && !config.Accepts(server, other), "Saved trust requires the correct server and device fingerprint");
@@ -38,6 +105,10 @@ internal static class SharingSelfTests
             catch (ArgumentException) { }
             check(saved.SharingSnapshot() == config, "Duplicate publications roll back before saving");
             saved.RemoveServer(host, 47820);
+            await monitor.WaitAsync(TimeSpan.FromSeconds(4));
+            check(ClientSettings.LoadPublications(path, entropy) == null &&
+                !File.ReadAllText(path).Contains("publisherKeys", StringComparison.OrdinalIgnoreCase),
+                "Removing the last source stops the worker and removes supplemental key material");
             check(ClientSettings.Load(path).SharingSnapshot() is { Publications.Length: 0, Trusted.Length: 0 },
                 "Removing a server withdraws its publications and its trusted receivers");
 

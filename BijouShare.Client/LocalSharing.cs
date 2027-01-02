@@ -12,12 +12,25 @@ internal sealed record DropTarget(string ServerId, string ServerName, DropPeer P
         Encoding.ASCII.GetBytes($"{ServerId}/{Peer.DropId:N}/{Peer.Fingerprint}")));
 }
 
+// Only an acknowledged catalog can mark an item as published. A running task
+// or a previous catalog for the same server is not an acknowledgement.
+internal sealed record PublicationReport(Guid[] Items, string? Error, Guid[]? UnavailablePrinters = null)
+{
+    internal static string? Problem(PublicationReport? report, Guid item)
+    {
+        if (report?.Items?.Contains(item) != true) return "Waiting for the server…";
+        if (report.UnavailablePrinters?.Contains(item) == true) return "Check the local printer.";
+        return report.Error;
+    }
+}
+
 internal sealed class LocalSharing(ClientSettings settings, DriveConnections connections,
     NetworkServices discovery, ILoggerFactory logs, ILogger<LocalSharing> logger, TransferMeter transfers) : BackgroundService
 {
     internal event Action<string>? Notify;
     private readonly ConcurrentDictionary<string, Session> sites = [];
     private readonly ConcurrentDictionary<string, Session> publishers = [];
+    private readonly BackgroundPublisher background = new(settings, logger);
     private readonly SemaphoreSlim wake = new(0, 1);
     private readonly ReceiveSettings inbox = new(settings);
     private readonly ConcurrentQueue<string> activity = new();
@@ -94,7 +107,7 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
         internal string Name => Endpoint.PresentedServerName ?? Endpoint.Name;
         internal volatile DropState State = new([], []);
         internal volatile string? Error = "Checking Data Drop…";
-        internal volatile string? PublicationError;
+        internal volatile PublicationReport? Publication;
         internal readonly ConcurrentDictionary<Guid, DropOffer> Claimed = [];
         internal readonly ConcurrentDictionary<Guid, Task> Receiving = [];
         internal Task Worker = Task.CompletedTask;
@@ -134,17 +147,21 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
     internal object Snapshot()
     {
         var options = settings.SharingSnapshot();
+        var reports = background.Reports;
         return new
         {
             options,
+            backgroundPublishing = reports != null,
+            backgroundStarting = reports == null && background.Starting,
+            publicationStatus = options.Publications.ToDictionary(p => p.Id, p =>
+                PublicationReport.Problem(reports == null ? publishers.GetValueOrDefault(p.ServerId)?.Publication :
+                    reports.GetValueOrDefault(p.ServerId), p.Id)),
             downloads = SharingPaths.Downloads,
             servers = settings.ServerSnapshot().DistinctBy(e => e.TrustedServerId).Select(e =>
             {
                 sites.TryGetValue(e.TrustedServerId!, out var session);
-                publishers.TryGetValue(e.TrustedServerId!, out var publication);
                 return new { id = e.TrustedServerId, name = e.PresentedServerName ?? e.Name,
-                    error = session == null ? "Waiting for the server." : session.Error,
-                    publicationError = publication?.PublicationError };
+                    error = session == null ? "Waiting for the server." : session.Error };
             }).ToArray(),
             peers = Targets(),
             incoming = sites.Values.SelectMany(s => (options.Receiving ? Pending(s) : [])
@@ -174,11 +191,13 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
             while (!token.IsCancellationRequested)
             {
                 var options = settings.SharingSnapshot();
+                background.Refresh(options.Publications.Length > 0, token);
+                bool delegated = background.Reports != null;
                 var current = settings.SetupComplete ? settings.ServerSnapshot().Where(e => e.PresentedServerId != null)
                     .GroupBy(e => e.TrustedServerId!).Select(discovery.SelectEndpoint).ToArray() : [];
                 foreach (var s in sites.Values.Concat(publishers.Values))
                 {
-                    if (!s.Worker.IsCompleted && !s.Token.IsCancellationRequested &&
+                    if ((!delegated || s.Items.Length == 0) && !s.Worker.IsCompleted && !s.Token.IsCancellationRequested &&
                         current.Contains(s.Endpoint) && Matches(s, options)) continue;
                     (s.Items.Length == 0 ? sites : publishers).TryRemove(s.Id, out _);
                     draining.Add(s.DrainAsync());
@@ -193,9 +212,9 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
                     // Changing a drop destination or remounting a drive must not
                     // retire the publisher and all of its open remote handles.
                     var items = options.Publications.Where(p => p.ServerId == endpoint.TrustedServerId).ToArray();
-                    if (items.Length > 0 && !publishers.ContainsKey(endpoint.TrustedServerId!))
+                    if (!delegated && items.Length > 0 && !publishers.ContainsKey(endpoint.TrustedServerId!))
                     {
-                        var publication = new Session(endpoint, token) { Items = items, PublicationError = "Publishing…" };
+                        var publication = new Session(endpoint, token) { Items = items };
                         if (publishers.TryAdd(publication.Id, publication))
                             publication.Worker = Task.Run(() => RunSiteAsync(publication), CancellationToken.None);
                     }
@@ -227,7 +246,7 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
             var view = settings.ForServer(s.Endpoint);
             if (s.Items.Length != 0)
             {
-                await PublishAsync(s, view, token);
+                await PublishAsync([view], s.Items, report => s.Publication = report, logger, token);
                 return;
             }
             var existing = connections.ConnectionFor(s.Endpoint);
@@ -240,47 +259,73 @@ internal sealed class LocalSharing(ClientSettings settings, DriveConnections con
         finally { s.Rpc = null; }
     }
 
-    private async Task PublishAsync(Session s, ClientSettings view, CancellationToken token)
+    internal static async Task PublishAsync(ClientSettings[] routes, LocalPublication[] items, Action<PublicationReport> report,
+        ILogger? logger, CancellationToken token)
     {
+        string id = items[0].ServerId;
+        if (routes.Length == 0 || routes.Any(r => r.TrustedServerId != id) || items.Any(p => p.ServerId != id))
+            throw new ArgumentException("Publication routes and items must belong to the same server.");
+        var ids = items.Select(p => p.Id).ToArray();
+        report(new(ids, "Publishing…"));
         int delay = 1;
+        int route = 0;
         while (!token.IsCancellationRequested)
         {
+            var view = routes[route];
             try
             {
+                using var lane = MountAliasPipe.IsInstalledClient ? BackgroundPublisher.Claim(id) : null;
+                if (MountAliasPipe.IsInstalledClient && lane == null)
+                {
+                    await Task.Delay(400, token);
+                    continue;
+                }
                 var available = new List<PublishedShare>();
-                foreach (var item in s.Items)
+                var missing = new List<Guid>();
+                foreach (var item in items)
                 {
                     try { available.Add(item.Describe()); }
-                    catch (Exception) when (item.Kind == "Printer") { }
+                    catch (Exception) when (item.Kind == "Printer") { missing.Add(item.Id); }
                 }
-                var warning = available.Count == s.Items.Length ? null : "A shared printer is unavailable. Check the local printer and reconnect.";
+                var catalog = new PublicationReport(ids, null, missing.Count == 0 ? null : [..missing]);
                 if (available.Count > 0)
                 {
-                    using var publisher = new LocalPublisher(s.Items);
+                    using var publisher = new LocalPublisher(items);
                     await publisher.ServeAsync(view, [..available], token, () =>
                     {
-                        s.PublicationError = warning;
+                        report(catalog);
                         delay = 1;
-                    });
+                    }, routes.Length > 1);
                 }
-                else s.PublicationError = warning;
+                else report(catalog);
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                logger.LogWarning("Publication to {Server} interrupted ({Reason})", s.Name,
+                logger?.LogWarning("Publication to {Server} interrupted ({Reason})", view.Host,
                     ex is RemoteException remote ? remote.Code : ex.GetType().Name);
-                s.PublicationError = ex switch
+                report(new(ids, ex switch
                 {
+                    ServerIdentityMismatchException => "Server fingerprint mismatch. Check the connection link.",
+                    RemoteException { Code: "PendingApproval" } => "Waiting for server approval.",
+                    RemoteException { Code: "InviteRequired" } => "Reconnect with a valid invite link.",
+                    RemoteException { Code: "DeviceBlocked" or "DeviceRejected" } => "This device is blocked on the server.",
+                    RemoteException { Code: "EnrollmentReplaced" } => "Reconnect to renew this device’s enrollment.",
                     RemoteException { Code: "AccessDenied" } => "Publishing denied. Check this device’s access on the server.",
                     RemoteException { Code: "ServerBusy" } => "Server busy. Retrying publication…",
                     RemoteException { Code: "Unsupported" } => "Update the server to publish from this device.",
                     _ => "Reconnecting shared items…"
-                };
+                }));
+                if (routes.Length > 1 && CanTryAnotherRoute(ex))
+                    route = (route + 1) % routes.Length;
             }
             await Task.Delay(TimeSpan.FromSeconds(delay), token);
             delay = Math.Min(delay * 2, 15);
         }
     }
+
+    internal static bool CanTryAnotherRoute(Exception error) => error is
+        System.Net.Sockets.SocketException or OperationCanceledException or TimeoutException or
+        (IOException and not RemoteException) or RemoteException { Code: "Disconnected" or "Timeout" };
 
     private async Task PollAsync(Session s, IRemoteConnection rpc, CancellationToken token)
     {

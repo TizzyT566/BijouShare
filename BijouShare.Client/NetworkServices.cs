@@ -18,7 +18,7 @@ internal sealed class NetworkServices(ClientSettings settings, DriveConnections 
     private readonly HashSet<Task> draining = [];
     private readonly Dictionary<(string, Guid), string> errors = [];
     // A local UDP source or TCP connection consumes one slot before it can initiate a handshake.
-    private readonly SemaphoreSlim peerSlots = new(64, 64);
+    private readonly SemaphoreSlim peerSlots = new(RelaySockets.MaximumPerDevice, RelaySockets.MaximumPerDevice);
     private readonly SemaphoreSlim wake = new(0, 1);
     private readonly Dictionary<ServerEndpoint, RemoteConnection> standalone = [];
     private long watchUntil;

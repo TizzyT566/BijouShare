@@ -1,7 +1,6 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading.Channels;
+using System.Security.Cryptography;
 using BijouShare.Shared;
 
 namespace BijouShare.Client;
@@ -12,8 +11,8 @@ internal sealed class PortRelay : IDisposable
     private readonly ClientSettings client;
     private readonly CancellationTokenSource lifetime;
     private readonly Socket? tcp, udp;
-    private readonly SemaphoreSlim slots = new(24, 24);
-    private readonly ConcurrentDictionary<IPEndPoint, Channel<RelayRecord>> peers = new();
+    private readonly SemaphoreSlim slots;
+    private readonly Dictionary<IPEndPoint, RelayDatagramPeer> peers = [];
     internal readonly RelaySetting Setting;
     internal bool Stopped => stop.IsCancellationRequested;
     private readonly Action<string> report;
@@ -27,6 +26,7 @@ internal sealed class PortRelay : IDisposable
         if (setting.Port is < 1024 or > 65535 || !Enum.IsDefined(setting.Protocol))
             throw new ArgumentException("Choose a local port between 1024 and 65535.");
         client = directory.For(setting.Site);
+        slots = directory.RelaySlots;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(client.VerificationToken);
         stop = lifetime.Token;
         Setting = setting;
@@ -39,11 +39,12 @@ internal sealed class PortRelay : IDisposable
             {
                 tcp = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 tcp.Bind(endpoint);
-                tcp.Listen(16);
+                tcp.Listen(RelaySockets.DefaultPerDevice);
             }
             if (setting.Protocol.HasFlag(NetworkServiceProtocol.Udp))
             {
                 udp = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                udp.ReceiveBufferSize = RelayDatagramQueue.MaxBytes;
                 udp.Bind(endpoint);
             }
         }
@@ -68,12 +69,8 @@ internal sealed class PortRelay : IDisposable
         {
             while (!stop.IsCancellationRequested)
             {
-                Socket local;
-                try { local = await tcp!.AcceptAsync(stop); }
-                catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionAborted or SocketError.ConnectionReset)
-                { continue; }
-                if (local.RemoteEndPoint is not IPEndPoint remote || !IPAddress.IsLoopback(remote.Address) ||
-                    !slots.Wait(0)) { local.Dispose(); continue; }
+                var local = await RelaySockets.AcceptLoopbackAsync(tcp!, stop);
+                if (!slots.Wait(0)) { local.Dispose(); continue; }
                 _ = Task.Run(() => ServeTcp(local));
             }
         }
@@ -90,7 +87,7 @@ internal sealed class PortRelay : IDisposable
         catch (Exception ex)
         {
             // Don't let the local app mistake an interrupted transfer for EOF.
-            try { local.LingerState = new LingerOption(true, 0); } catch (SocketException) { }
+            RelaySockets.Abort(local);
             Failed(ex);
         }
         finally { local.Dispose(); slots.Release(); }
@@ -106,48 +103,41 @@ internal sealed class PortRelay : IDisposable
             {
                 SocketReceiveFromResult received;
                 try { received = await udp!.ReceiveFromAsync(buffer, SocketFlags.None, any, stop); }
-                catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset) { continue; }
-                var peer = (IPEndPoint)received.RemoteEndPoint;
-                if (!IPAddress.IsLoopback(peer.Address)) continue;
-                if (!peers.TryGetValue(peer, out var packets))
+                catch (SocketException e) when (RelayDatagramPeer.IsPacketError(e)) { continue; }
+                var source = (IPEndPoint)received.RemoteEndPoint;
+                if (!IPAddress.IsLoopback(source.Address)) continue;
+                lock (peers)
                 {
-                    if (!slots.Wait(0)) continue;
-                    packets = Channel.CreateBounded<RelayRecord>(new BoundedChannelOptions(32)
-                        { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest }, static dropped => dropped.Dispose());
-                    peers[peer] = packets;
-                    _ = Task.Run(() => ServeUdp(peer, packets));
+                    if (!peers.TryGetValue(source, out var peer) || peer.Idle.IsCancellationRequested)
+                    {
+                        if (!slots.Wait(0)) continue;
+                        peers[source] = peer = new();
+                        _ = Task.Run(() => ServeUdp(source, peer));
+                    }
+                    peer.Touch();
+                    peer.Queue.TryWrite(buffer.AsSpan(0, received.ReceivedBytes));
                 }
-                // Copy once into the encryption-ready rental, including for zero-length datagrams.
-                var packet = RelayRecord.CopyDatagram(buffer.AsSpan(0, received.ReceivedBytes));
-                if (!packets.Writer.TryWrite(packet)) packet.Dispose();
             }
         }
         catch (Exception ex) { Failed(ex); Dispose(); }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
     }
 
-    private async Task ServeUdp(IPEndPoint peer, Channel<RelayRecord> packets)
+    private async Task ServeUdp(IPEndPoint source, RelayDatagramPeer peer)
     {
-        using var idle = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        idle.CancelAfter(TimeSpan.FromMinutes(2));
-        async ValueTask<RelayRecord> Read(CancellationToken token)
-        {
-            var packet = await packets.Reader.ReadAsync(token);
-            idle.CancelAfter(TimeSpan.FromMinutes(2));
-            return packet;
-        }
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(stop, peer.Idle);
         async ValueTask Write(ReadOnlyMemory<byte> data, CancellationToken token)
         {
-            if (await udp!.SendToAsync(data, SocketFlags.None, peer, token) != data.Length)
+            if (await udp!.SendToAsync(data, SocketFlags.None, source, token) != data.Length)
                 throw new IOException("Incomplete UDP datagram.");
-            idle.CancelAfter(TimeSpan.FromMinutes(2));
+            peer.Touch();
         }
-        try { await Relay(NetworkServiceProtocol.Udp, rights => new(Read, Write, rights), idle.Token); }
+        try { await Relay(NetworkServiceProtocol.Udp, rights => new(peer.Queue.ReadAsync, Write, rights), idle.Token); }
         catch (Exception ex) { if (!idle.IsCancellationRequested) Failed(ex); }
         finally
         {
-            packets.Writer.TryComplete();
-            peers.TryRemove(peer, out _);
-            while (packets.Reader.TryRead(out var packet)) packet.Dispose();
+            lock (peers) peer.RemoveFrom(peers, source);
+            peer.Dispose();
             slots.Release();
         }
     }
@@ -200,13 +190,12 @@ internal sealed class PortRelay : IDisposable
         {
             var network = currentNetwork?.Invoke() ?? default;
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, network);
-            if (resume) attempt.CancelAfter(TimeSpan.FromSeconds(3));
             bool requested = false;
             try
             {
                 var cancel = attempt.Token;
                 cancel.ThrowIfCancellationRequested();
-                var (socket, secure) = await client.AuxiliaryAsync(cancel);
+                var (socket, secure) = await client.RelayOpenings.OpenAsync(client.AuxiliaryAsync, attempt, resume);
                 try
                 {
                     if (!secure.SupportsRelayResume) throw new RemoteException("Update server to enable relaying");

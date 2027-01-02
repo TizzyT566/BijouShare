@@ -128,8 +128,19 @@ internal static class CryptoSessionSelfTests
         using var secrets = new HandshakeSecrets();
         SecureTransport Candidate(bool primary) => new(Stream.Null, secrets.Keep(RandomNumberGenerator.GetBytes(72)), true,
             offer: registry.Propose(device, primary, policy), deviceIdentity: device.PublicIdentity, timeProvider: clock);
+        using (var transient = Candidate(true))
+        using (registry.Commit(device, transient))
+            Check(registry.ConnectedDeviceIds().SequenceEqual([device.Id]), "A connected device appears in Overview");
+        Check(registry.ConnectedDeviceIds().Length == 0 && registry.Snapshot().Length == 1,
+            "A reusable generation without live connections is offline in Overview");
         using var initial = Candidate(true);
         using var old = registry.Commit(device, initial);
+        using (var secondChannel = Candidate(false))
+        using (registry.Commit(device, secondChannel))
+            Check(registry.ConnectedDeviceIds().SequenceEqual([device.Id]),
+                "Overview counts a device once across multiple active connections");
+        Check(registry.ConnectedDeviceIds().SequenceEqual([device.Id]),
+            "Closing a secondary channel keeps the device online");
         clock.Advance(45);
         using var stale = Candidate(false);
         using var left = Candidate(true);

@@ -33,9 +33,9 @@ internal sealed partial class PublisherHub
         {
             var completion = new TaskCompletionSource<RpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
             var work = new Work(new(id, request), completion);
-            // A disconnect can release hundreds of handles together. Backpressure
-            // their closes rather than losing them once the command queue fills.
-            if (request.Operation == "Close") await queue.Writer.WriteAsync(work, token);
+            // Bursts of new sockets and handle closes can exceed the queue.
+            // Wait within the caller's deadline instead of losing commands.
+            if (request.Operation is "Close" or "ConnectNetwork") await queue.Writer.WriteAsync(work, token);
             else if (!queue.Writer.TryWrite(work)) throw new RemoteException("ServerBusy");
             // Compete for the reply itself, not a separate WaitAsync task. If an
             // Open completes as its deadline fires, exactly one side owns the
@@ -144,11 +144,12 @@ internal sealed partial class PublisherHub
         && publisher.Device.HasSameIdentity(device) && !publisher.Closed.IsCancellationRequested
         ? publisher.Shares.Values.ToArray() : [];
 
-    internal async Task ServeAsync(StateStore store, Device device, SecureTransport link, RpcRequest request, CancellationToken token)
+    internal async Task ServeAsync(StateStore store, Device device, SecureTransport link, RpcRequest request,
+        CancellationToken token, ConnectionAdmission.Ticket? admission = null)
     {
         if (request.Operation == "AttachPublisher" && request.RelayVersion == RelayChannel.Version)
         {
-            await ReturnAsync(store, device, request, link, token);
+            await ReturnAsync(device, request, link, token);
             return;
         }
         var header = request with { Data = null, DataOffset = 0, BorrowedCount = -1, OwnsFrame = false };
@@ -159,10 +160,25 @@ internal sealed partial class PublisherHub
         if (request.Operation == "AttachPublisher")
         {
             if (request.Data != null || !waiting.TryGetValue(request.Handle, out var slot) ||
-                !slot.Owner.Device.HasSameIdentity(device) || !waiting.TryRemove(new(request.Handle, slot)))
+                !slot.Owner.Device.HasSameIdentity(device) || admission == null || !waiting.TryRemove(new(request.Handle, slot)))
                 throw new UnauthorizedAccessException();
-            await link.SendAsync(new RpcResponse { RequestId = 1, Handle = slot.Share }, token);
-            if (slot.Ready.TrySetResult(link)) await slot.Finished.Task.WaitAsync(token);
+            try
+            {
+                if (!admission.TryStartRelay(device.Id))
+                {
+                    slot.Ready.TrySetCanceled();
+                    await link.SendAsync(RpcResponse.Fail("ServerBusy") with { RequestId = 1 }, token);
+                    return;
+                }
+                await link.SendAsync(new RpcResponse { RequestId = 1, Handle = slot.Share }, token);
+                if (slot.Attach(link, admission.TransferRelaySlot())) await slot.Finished.Task.WaitAsync(token);
+            }
+            finally
+            {
+                // Once claimed, a failed handshake cannot be retried. Wake
+                // the waiting consumer now instead of waiting for its timeout.
+                slot.Ready.TrySetCanceled();
+            }
             return;
         }
         if (request.Operation != "OpenPublisher" || request.Handle != Guid.Empty && request.PublisherVersion == 0 ||
@@ -231,7 +247,7 @@ internal sealed partial class PublisherHub
         {
             while (await timer.WaitForNextTickAsync(token))
             {
-                SweepBridges(store);
+                SweepBridges();
                 foreach (var entry in active)
                 {
                     var publisher = entry.Value;
@@ -249,7 +265,7 @@ internal sealed partial class PublisherHub
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
         {
-            SweepBridges(store, shutdown: true);
+            SweepBridges(shutdown: true);
             foreach (var entry in active) if (active.TryRemove(entry)) entry.Value.Close();
         }
     }
@@ -262,12 +278,32 @@ internal sealed partial class PublisherHub
         internal readonly Guid Share = share;
         internal readonly TaskCompletionSource<SecureTransport> Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public void Dispose() { Ready.TrySetCanceled(); Finished.TrySetResult(); }
+        // Only the winner of waiting.TryRemove can attach. Publish ownership
+        // before waking the consumer, even if cancellation races the handoff.
+        private IDisposable? quota;
+        internal bool Attach(SecureTransport wire, IDisposable slot)
+        {
+            quota = slot;
+            if (Ready.TrySetResult(wire)) return true;
+            Interlocked.Exchange(ref quota, null)?.Dispose();
+            return false;
+        }
+
+        internal IDisposable TakeSlot() => Interlocked.Exchange(ref quota, null)
+            ?? throw new InvalidOperationException("Missing publisher relay slot.");
+
+        public void Dispose()
+        {
+            Ready.TrySetCanceled();
+            Interlocked.Exchange(ref quota, null)?.Dispose();
+            Finished.TrySetResult();
+        }
     }
 
-    private async Task<Pending> ConnectAsync(PeerShare share, RpcRequest command, CancellationToken token)
+    private async Task<Pending> ConnectAsync(PeerShare share, RpcRequest command, CancellationToken token, Publisher? expected = null)
     {
         var owner = Find(share) ?? throw new RemoteException("Disconnected");
+        if (expected != null && owner != expected) throw new RemoteException("Disconnected");
         var id = Guid.NewGuid();
         var slot = new Pending(owner, share.Source!.Id, id);
         if (!waiting.TryAdd(id, slot)) throw new IOException();
@@ -308,27 +344,36 @@ internal sealed partial class PublisherHub
 
     // A return ticket identifies the original publisher and source across key
     // renewals. The endpoint RelayChannels retain unacknowledged TCP records.
-    private abstract class PublisherRoute(PeerShare share, NetworkServiceProtocol protocol, Pending initial)
+    private abstract class PublisherRoute(RoutePolicy policy, Pending initial)
     {
         internal readonly Guid ReturnId = initial.Id;
+        // Keep the original publisher slot through all reattachments, just
+        // like the consumer's slot. New work cannot take it during renewal.
+        internal readonly IDisposable PublisherSlot = initial.TakeSlot();
         internal readonly Publisher Owner = initial.Owner;
-        internal readonly PeerShare Configured = share;
+        internal readonly RoutePolicy Policy = policy;
         internal readonly Guid Source = initial.Share;
-        internal Guid Share => Configured.Id;
-        internal readonly NetworkServiceProtocol Protocol = protocol;
+        internal Guid Share => Policy.Configured.Id;
+        internal NetworkServiceProtocol Protocol => Policy.Protocol;
         internal readonly CancellationTokenSource Closed = new();
         internal TaskCompletionSource<Pending>? Next;
         internal long DetachedAt;
     }
 
-    private sealed class Bridge(Device consumer, PeerShare share, NetworkServiceProtocol protocol,
-        NetworkServiceAccess access, Pending initial, IDisposable slot) : PublisherRoute(share, protocol, initial)
+    private sealed class Bridge(StateStore store, Device consumer, PeerShare share, NetworkServiceProtocol protocol,
+        NetworkServiceAccess access, Pending initial, IDisposable slot)
+        : PublisherRoute(new(store, initial.Owner, share, protocol, consumer, access), initial)
     {
         internal readonly Guid Id = Guid.NewGuid();
         internal readonly Device Consumer = consumer;
         internal readonly NetworkServiceAccess Access = access;
         internal readonly IDisposable Slot = slot;
         internal bool Busy = true;
+        internal long LastActive = Environment.TickCount64;
+        internal bool Idle => NetworkRelayServer.IdleRemaining(Protocol, Interlocked.Read(ref LastActive), Environment.TickCount64) == 0;
+        // FIN sequence numbers survive transport handover, just like the
+        // endpoints' cumulative delivery counters. Each has a single writer.
+        internal long ConsumerFin, PublisherFin;
     }
 
     // Only remote consumers can present a consumer ticket. Local listeners
@@ -336,18 +381,41 @@ internal sealed partial class PublisherHub
     private readonly Dictionary<Guid, Bridge> consumers = [];
     private readonly Dictionary<Guid, PublisherRoute> returns = [];
 
-    private void DemandBridge(StateStore store, PublisherRoute route)
+    // A grant belongs to one route and one committed configuration. Publishing
+    // and withdrawing do not change the configuration, so check the exact
+    // live publisher even when we can skip a second scan of the rule table.
+    internal sealed class RoutePolicy(StateStore store, Publisher owner, PeerShare configured,
+        NetworkServiceProtocol protocol, Device? consumer, NetworkServiceAccess access)
     {
-        if (route is not Bridge bridge)
+        internal readonly PeerShare Configured = configured;
+        internal readonly NetworkServiceProtocol Protocol = protocol;
+        internal readonly Publisher Owner = owner;
+        private long revision = -1;
+
+        internal bool IsCurrent => !Owner.Closed.IsCancellationRequested &&
+            store.Publishers.active.TryGetValue(Configured.DeviceId, out var current) && current == Owner;
+
+        internal void Demand()
         {
-            if (route is not LocalRoute || Find(route.Configured) != route.Owner ||
-                !store.CanUseLocalListener(route.Configured, route.Protocol))
-                throw new UnauthorizedAccessException();
-            return;
+            // Sample before authorization. A concurrent edit can at most cause
+            // another full check, never stamp a stale grant with a later revision.
+            var observed = store.Revision;
+            if (!IsCurrent) throw new UnauthorizedAccessException();
+            if (Volatile.Read(ref revision) == observed) return;
+            if (consumer == null)
+            {
+                if (!store.CanUseLocalListener(Configured, Protocol) || store.Publishers.Find(Configured) != Owner)
+                    throw new UnauthorizedAccessException();
+            }
+            else
+            {
+                var (current, grant) = store.AuthorizePublishedService(consumer, Configured.Id, Protocol);
+                if (store.Publishers.Find(current) != Owner || current.Source?.Id != Configured.Source?.Id ||
+                    (grant & access) != access)
+                    throw new UnauthorizedAccessException();
+            }
+            Volatile.Write(ref revision, observed);
         }
-        var (current, grant) = store.AuthorizePublishedService(bridge.Consumer, bridge.Share, bridge.Protocol);
-        if (Find(current) != bridge.Owner || current.Source?.Id != bridge.Source || (grant & bridge.Access) != bridge.Access)
-            throw new UnauthorizedAccessException();
     }
 
     private void Release(PublisherRoute route)
@@ -359,27 +427,29 @@ internal sealed partial class PublisherHub
             if (route is Bridge bridge) consumers.Remove(bridge.Id);
         }
         route.Closed.Cancel();
+        route.PublisherSlot.Dispose();
         if (route is Bridge remote) remote.Slot.Dispose();
     }
 
-    private void SweepBridges(StateStore store, bool shutdown = false)
+    private void SweepBridges(bool shutdown = false)
     {
         PublisherRoute[] snapshot;
         lock (gate) snapshot = returns.Values.ToArray();
         foreach (var bridge in snapshot)
         {
             bool expired;
-            lock (gate) expired = bridge.DetachedAt != 0 && Environment.TickCount64 - bridge.DetachedAt >= GraceMs;
+            lock (gate) expired = bridge is Bridge { Idle: true } ||
+                bridge.DetachedAt != 0 && Environment.TickCount64 - bridge.DetachedAt >= GraceMs;
             if (!shutdown && !expired)
             {
-                try { DemandBridge(store, bridge); continue; }
+                try { bridge.Policy.Demand(); continue; }
                 catch (UnauthorizedAccessException) { }
             }
             Release(bridge);
         }
     }
 
-    private async Task ReturnAsync(StateStore store, Device owner, RpcRequest request, SecureTransport wire, CancellationToken token)
+    private async Task ReturnAsync(Device owner, RpcRequest request, SecureTransport wire, CancellationToken token)
     {
         if (request != new RpcRequest { Operation = "AttachPublisher", RequestId = 1,
             RelayVersion = RelayChannel.Version, Handle = request.Handle, RelayReceived = request.RelayReceived } ||
@@ -392,7 +462,7 @@ internal sealed partial class PublisherHub
             await wire.SendAsync(RpcResponse.Fail("NetworkServiceExpired") with { RequestId = 1 }, token);
             return;
         }
-        DemandBridge(store, bridge);
+        bridge.Policy.Demand();
         using var attachment = new Pending(bridge.Owner, bridge.Source, request.Handle) { Received = request.RelayReceived };
         attachment.Ready.SetResult(wire);
         bool claimed;
@@ -405,7 +475,16 @@ internal sealed partial class PublisherHub
             return;
         }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, bridge.Closed.Token, bridge.Owner.Closed.Token);
-        await attachment.Finished.Task.WaitAsync(stop.Token);
+        try { await attachment.Finished.Task.WaitAsync(stop.Token); }
+        finally
+        {
+            // The publisher can arrive first and retire again before the
+            // consumer arrives. Never pair a later consumer with that wire.
+            lock (gate)
+                if (bridge is Bridge { Busy: false } && bridge.Next?.Task is { IsCompletedSuccessfully: true } next &&
+                    next.Result == attachment)
+                    bridge.Next = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
     }
 
     internal async Task RelayAsync(StateStore store, Device consumer, RpcRequest request, SecureTransport client,
@@ -430,7 +509,7 @@ internal sealed partial class PublisherHub
                 timeout.CancelAfter(TimeSpan.FromSeconds(15));
                 var connected = await initial.ReceiveAsync<RpcResponse>(timeout.Token);
                 if (connected.RequestId != 1 || connected.Error != null) throw new IOException();
-                bridge = new(consumer, share, request.NetworkProtocol, access, attachment, admission.TransferRelaySlot());
+                bridge = new(store, consumer, share, request.NetworkProtocol, access, attachment, admission.TransferRelaySlot());
                 lock (gate)
                 {
                     consumers.Add(bridge.Id, bridge);
@@ -441,28 +520,32 @@ internal sealed partial class PublisherHub
             else
             {
                 Task<Pending> next;
+                long remaining;
                 lock (gate)
                 {
                     if (!consumers.TryGetValue(request.RelayTicket, out var candidate) ||
                         !candidate.Consumer.HasSameIdentity(consumer) || candidate.Share != share.Id ||
-                        candidate.Protocol != request.NetworkProtocol)
+                        candidate.Protocol != request.NetworkProtocol || candidate.Idle)
                         throw new RemoteException("NetworkServiceExpired");
                     if (candidate.Busy || candidate.Next == null) throw new RemoteException("NetworkServiceBusy");
-                    if (Environment.TickCount64 - candidate.DetachedAt >= GraceMs)
+                    remaining = GraceMs - (Environment.TickCount64 - candidate.DetachedAt);
+                    if (remaining <= 0)
                         throw new RemoteException("NetworkServiceExpired");
                     bridge = candidate;
                     bridge.Busy = true;
                     next = bridge.Next.Task;
                 }
                 using var reconnect = CancellationTokenSource.CreateLinkedTokenSource(token, bridge.Closed.Token);
-                reconnect.CancelAfter(TimeSpan.FromSeconds(2));
+                // Either side may renew first. A slow publisher needs room
+                // for a full handshake without restarting the viewer's one.
+                reconnect.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(4500, remaining)));
                 attachment = await next.WaitAsync(reconnect.Token);
             }
 
             var remote = await attachment.Ready.Task;
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, remote.Retired, bridge.Owner.Closed.Token, bridge.Closed.Token);
             stop.CancelAfter(TimeSpan.FromSeconds(5));
-            DemandBridge(store, bridge);
+            bridge.Policy.Demand();
             if (resume)
                 await remote.SendAsync(new RpcResponse { RequestId = 1, Handle = bridge.Source,
                     RelayTicket = bridge.ReturnId, RelayVersion = RelayChannel.Version, RelayReceived = request.RelayReceived }, stop.Token);
@@ -474,24 +557,55 @@ internal sealed partial class PublisherHub
                 bridge.DetachedAt = 0;
                 bridge.Next = null;
             }
-            var idle = TimeSpan.FromSeconds(bridge.Protocol == NetworkServiceProtocol.Tcp ? 7200 : 120);
-            stop.CancelAfter(idle);
+            var tcp = bridge.Protocol == NetworkServiceProtocol.Tcp;
+            // SweepBridges enforces the original idle deadline across renewals.
+            stop.CancelAfter(Timeout.InfiniteTimeSpan);
             async Task Pump(SecureTransport from, SecureTransport to, NetworkServiceAccess direction)
             {
+                var upstream = direction == NetworkServiceAccess.Send;
+                var acknowledged = upstream ? request.RelayReceived : attachment.Received;
+                var delivered = upstream ? attachment.Received : request.RelayReceived;
+                var finSent = delivered != 0 && delivered == (upstream ? bridge.ConsumerFin : bridge.PublisherFin);
                 while (true)
                 {
+                    // Each leg must forward both its own FIN and the ACK of
+                    // the opposite FIN. A half-closed socket can still receive.
+                    if (finSent && acknowledged != 0 && acknowledged == (upstream
+                        ? Volatile.Read(ref bridge.PublisherFin) : Volatile.Read(ref bridge.ConsumerFin))) return;
                     using var frame = await from.ReceiveAsync<RelayRecord>(stop.Token);
                     if (frame.Kind == RelayKind.Data && (bridge.Access & direction) == 0) throw new UnauthorizedAccessException();
-                    DemandBridge(store, bridge);
-                    stop.CancelAfter(idle);
+                    bridge.Policy.Demand();
+                    if (tcp && frame.Kind == RelayKind.Fin)
+                    {
+                        // Publish before sending, so a fast ACK cannot race the marker.
+                        if (upstream) Volatile.Write(ref bridge.ConsumerFin, frame.Number);
+                        else Volatile.Write(ref bridge.PublisherFin, frame.Number);
+                        finSent = true;
+                    }
+                    else if (tcp && frame.Kind == RelayKind.Ack) acknowledged = frame.Number;
+                    if (frame.Kind is RelayKind.Data or RelayKind.Fin)
+                        Interlocked.Exchange(ref bridge.LastActive, Environment.TickCount64);
                     await to.SendAsync(frame, stop.Token);
                 }
             }
             var send = Pump(client, remote, NetworkServiceAccess.Send);
             var receive = Pump(remote, client, NetworkServiceAccess.Receive);
-            await Task.WhenAny(send, receive);
-            await stop.CancelAsync();
-            await Task.WhenAll(send, receive);
+            var first = await Task.WhenAny(send, receive);
+            if (!first.IsCompletedSuccessfully) await stop.CancelAsync();
+            var both = Task.WhenAll(send, receive);
+            try { await both; }
+            catch
+            {
+                // A sibling pump unwinding after cancellation must not turn a
+                // terminal protocol or authorization failure into a retry.
+                if (both.Exception?.InnerExceptions.Any(e => e is UnauthorizedAccessException or
+                    InvalidDataException or CryptographicException) == true) Release(bridge);
+                throw;
+            }
+            // A fully acknowledged connection cannot resume. Return its quota
+            // immediately so short HTTP requests do not occupy detached slots.
+            Release(bridge);
+            bridge = null;
         }
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or
             UnauthorizedAccessException or ObjectDisposedException or CryptographicException or InvalidDataException)

@@ -32,7 +32,20 @@ var renewal = args.SingleOrDefault(a => a == "--publisher-renewal" || a.StartsWi
 int renewalAge = 6;
 if (renewal?.Split('=') is [_, var age] && (!int.TryParse(age, out renewalAge) || renewalAge is < 5 or > 60))
     throw new ArgumentException("Use --publisher-renewal or --publisher-renewal=5 through 60.");
-string exe = Path.GetFullPath(args.FirstOrDefault(arg => arg != renewal) ??
+var capacity = args.SingleOrDefault(a => a == "--relay-capacity" || a.StartsWith("--relay-capacity=", StringComparison.Ordinal));
+int relayCount = 0;
+if (capacity != null && (capacity.Split('=') is not [_, var count] ||
+    !int.TryParse(count, out relayCount) || relayCount is < 1 or > RelaySockets.DefaultPerDevice))
+    throw new ArgumentException($"Use --relay-capacity=1 through {RelaySockets.DefaultPerDevice}.");
+var video = args.Contains("--relay-video");
+var benchmarkArg = args.SingleOrDefault(a => a == "--relay-benchmark" || a.StartsWith("--relay-benchmark=", StringComparison.Ordinal));
+var benchmark = benchmarkArg != null;
+int delay = 0;
+if (benchmarkArg?.Split('=') is [_, var ms] && (!int.TryParse(ms, out delay) || delay is < 0 or > 75))
+    throw new ArgumentException("Use --relay-benchmark or --relay-benchmark=0 through 75 ms per hop.");
+if (video && capacity != null || benchmark && (video || capacity != null || renewal != null))
+    throw new ArgumentException("Run video, capacity and benchmark tests separately.");
+string exe = Path.GetFullPath(args.FirstOrDefault(arg => arg != renewal && arg != capacity && arg != benchmarkArg && arg != "--relay-video") ??
     "BijouShare.Server/bin/Release/net10.0-windows/BijouShare.Server.exe");
 using (var maker = Start(exe, "--create-test-fixture", dir))
 {
@@ -65,7 +78,9 @@ phone.SaveDrive(drive, "Lab");
 var port = Port();
 int web;
 do { web = Port(); } while (web == port);
-var id = phone.Connect(drive, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"));
+await using var link = delay == 0 ? null : new DelayedLoopback(port, delay);
+var connection = WadUri.Parse($"wad://127.0.0.1:{link?.Port ?? port}/{pin}");
+var id = phone.Connect(drive, connection);
 var files = new RemoteFiles(phone);
 var statePath = Path.Combine(dir, "state", "state.json");
 var fixtureState = JsonNode.Parse(File.ReadAllBytes(statePath))!;
@@ -89,11 +104,11 @@ var peers = new PeerChecks(fixtureState, second, port, web);
 File.WriteAllText(statePath, fixtureState.ToJsonString());
 string[] serverArgs = ["--no-browser", "--data-dir", Path.Combine(dir, "state"),
     "--Server:ListenAddress", "127.0.0.1", "--Server:Port", port.ToString(), "--urls", $"http://127.0.0.1:{web}"];
-if (renewal != null) serverArgs = [.. serverArgs, "--Server:Crypto:MaxAgeSeconds", renewalAge.ToString()];
+if (renewal != null || video) serverArgs = [.. serverArgs, "--Server:Crypto:MaxAgeSeconds", renewalAge.ToString()];
 using var service = Start(exe, serverArgs);
 try
 {
-    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(renewal == null ? 75 : 135));
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(capacity != null || video || benchmark ? 180 : renewal != null ? 135 : 75));
     while (true)
     {
         if (service.HasExited) throw new IOException("Fixture server stopped.");
@@ -103,6 +118,18 @@ try
     await phone.RefreshAsync(deadline.Token);
     var state = phone.Catalogs[id];
     Check(state.Failure == null, state.Failure ?? "Android ML-KEM, P-256, SHA3 and AES-GCM interoperate with the Windows server");
+    if (video || benchmark)
+    {
+        await peers.CheckStreamAsync(phone, id, peer, connection, renewalAge,
+            benchmark ? service : null, delay, Check, deadline.Token);
+        return;
+    }
+    if (capacity != null)
+    {
+        await peers.CheckRelayCapacityAsync(phone, id, peer, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"),
+            relayCount, renewal != null, Check, deadline.Token);
+        return;
+    }
     if (renewal != null)
     {
         await peers.CheckRenewalAsync(phone, id, peer, WadUri.Parse($"wad://127.0.0.1:{port}/{pin}"), renewalAge, Check, deadline.Token);

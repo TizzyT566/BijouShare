@@ -107,6 +107,14 @@ internal sealed class CryptoSessionRegistry(TimeProvider clock)
         }
     }
 
+    // A generation may outlive its last connection. Report only devices with a live transport.
+    internal Guid[] ConnectedDeviceIds()
+    {
+        lock (gate)
+            return active.Values.Where(g => g.Fence.Remaining > TimeSpan.Zero &&
+                g.Members.Any(t => t.RetirementReason is null)).Select(g => g.Device.Id).ToArray();
+    }
+
     internal object[] Snapshot()
     {
         lock (gate)

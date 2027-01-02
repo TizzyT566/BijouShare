@@ -6,8 +6,8 @@ The Android client speaks the same [v7 protocol](client-protocol.md) as the Wind
   <img src="screenshots/android-overview.png" width="19%" alt="Overview with connection status, file transfer rates and shortcuts">
   <img src="screenshots/android-drives.png" width="19%" alt="Drives and their connected servers">
   <img src="screenshots/android-files.png" width="19%" alt="Browsing a shared folder and its files on Android">
-  <img src="screenshots/android-services.png" width="19%" alt="An enabled TCP and UDP listener and a shared printer">
-  <img src="screenshots/android-vpn.png" width="19%" alt="A joined private network with its assigned IP address">
+  <img src="screenshots/android-services.png" width="19%" alt="Available network services and suggested local ports">
+  <img src="screenshots/android-vpn.png" width="19%" alt="Private networks available to join">
 </p>
 
 ## Connect a phone

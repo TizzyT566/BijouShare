@@ -18,24 +18,32 @@ public sealed partial class MainActivity
 
     private void SharingChanged() => RunOnUiThread(() =>
     {
-        if (foreground && ready && !IsFinishing && !IsDestroyed && tab is Tab.Sharing or Tab.Device or Tab.Overview)
+        if (foreground && ready && !IsFinishing && !IsDestroyed && tab is Tab.Sharing or Tab.Device or Tab.Overview or Tab.Hosted or Tab.Receiving)
             Guard(() => Render(true));
     });
 
     private void SharingShortcut(Profile profile)
     {
         var count = DataDrops.Receiving(profile) ? DataDrops.Servers(profile).Sum(s => DataDrops.Incoming(s).Length) : 0;
-        var row = Stack(Card(vertical: 8), true);
+        var row = Stack(Card(vertical: 7, accent: Violet), true);
         row.SetMinimumHeight(Dp(48));
-        Icon(row, Icons.bs_upload, 30, 12, true);
+        Icon(row, Icons.bs_drop, 35, 11, true, Violet);
         var copy = Expand(row);
-        Label(copy, "Data Drop & sharing", 16, true);
+        Label(copy, "Data Drop & sharing", 15, true);
         Label(copy, count > 0 ? $"{count} waiting for approval" : "Send files or share from this device", 13);
-        Icon(row, Icons.bs_next, 18, tint: Muted);
+        if (count > 0) Badge(row, count.ToString(), Violet);
+        Icon(row, Icons.bs_next, 17, tint: Muted);
         Tappable(row, $"Data Drop and sharing. {count} requests", () => Navigate(Tab.Sharing));
     }
 
-    private void Sharing(Profile profile)
+    private static string HostedSummary(Profile profile) => profile.Hosted.Length switch
+    {
+        0 => "Share files or folders",
+        1 => "1 item",
+        _ => $"{profile.Hosted.Length} items"
+    };
+
+    private void WatchRecipients()
     {
         void Discover()
         {
@@ -45,8 +53,13 @@ public sealed partial class MainActivity
         }
         onTick += Discover;
         Discover();
-        var heading = Heading("Data Drop");
-        if (outgoing.Length == 0) ActionButton(heading, "Choose files", () => PickForDrop(), true, icon: Icons.bs_plus);
+    }
+
+    private void Sharing(Profile profile)
+    {
+        WatchRecipients();
+        var heading = BackHeading("Data Drop", BackFromDetails);
+        if (outgoing.Length == 0) ActionButton(heading, Compact ? "Files" : "Choose files", () => PickForDrop(), true, icon: Icons.bs_plus);
         else ActionButton(heading, "Clear", () => { outgoing = []; Render(); }, outlined: true);
         var servers = DataDrops.Servers(profile).ToArray();
         if (DataDrops.Receiving(profile))
@@ -54,17 +67,20 @@ public sealed partial class MainActivity
                 foreach (var offer in DataDrops.Incoming(site))
                     Incoming(profile, site, offer);
 
-        Label(content, outgoing.Length == 0 ? "Choose files or select a receiving device." :
-            $"{outgoing.Length} {(outgoing.Length == 1 ? "file" : "files")} selected. Choose a recipient.");
+        if (outgoing.Length > 0)
+            Label(content, $"{outgoing.Length} {(outgoing.Length == 1 ? "file" : "files")} selected. Choose a recipient.");
+        var send = Section("Send to");
+        var count = 0;
         LinearLayout? group = null;
         foreach (var site in servers)
         {
             foreach (var peer in DataDrops.Peers(site))
             {
-                var (row, detail) = Entry(group ??= Card(vertical: 5), Icons.device, peer.Name,
+                count++;
+                var (row, detail) = Entry(group ??= Card(7, 1), Icons.device, peer.Name,
                     $"{profile.ServerLabel(site)}  ·  {peer.DropName}");
                 Label(detail, ShortId(peer.Fingerprint), 12);
-                Icon(row, Icons.bs_next, 17, tint: Muted);
+                Icon(row, Icons.bs_send, 18, tint: Blue);
                 Tappable(row, $"Send to {peer.Name}, {peer.DropName}, {ShortId(peer.Fingerprint)}", () =>
                 {
                     if (outgoing.Length == 0) PickForDrop(site, peer);
@@ -75,63 +91,101 @@ public sealed partial class MainActivity
         if (group == null)
             Empty(Icons.device, "No recipients available", servers.Length == 0 ? "Connect a server in Drives first." :
                 "Only online devices with receiving enabled in a shared Data Drop appear here.");
+        else Badge(send, $"{count} available", Mint);
         foreach (var site in servers)
             if (DataDrops.Failure(site) is { } error) Hint($"{profile.ServerLabel(site)}  ·  {error}");
         if (DataDrops.LastResult is { } status) Hint(status);
 
-        ReceiveSettings(profile);
-        HostedSettings(profile, servers);
+        Section("Sharing settings");
+        var settings = Card(7, 1);
+        MenuLink(settings, Icons.bs_download, Mint, "Receiving",
+            DataDrops.Receiving(profile) ? $"On  ·  {profile.Destination!.Name}" : "Off", () => Navigate(Tab.Receiving));
+        MenuLink(settings, Icons.bs_folder, Amber, "Shared by me", HostedSummary(profile), () => Navigate(Tab.Hosted));
     }
 
     private static string ShortId(string fingerprint) => fingerprint.Length > 16 ? fingerprint[..16] : fingerprint;
 
     private void Incoming(Profile profile, Site site, DropOffer offer)
     {
-        var card = Card();
-        Label(card, $"From {offer.Sender.Name}", 17, true);
-        Label(card, $"{profile.ServerLabel(site)}  ·  {offer.Sender.DropName}", 13);
-        Label(card, offer.Sender.Fingerprint, 12);
-        Divider(card, 8);
-        Label(card, offer.FileName, 16, true);
-        Label(card, $"{Bytes(offer.Size)}  ·  Save to {profile.Destination!.Name}", 13);
+        var card = Card(vertical: 6, accent: Violet);
+        var (sender, detail) = Entry(card, Icons.device, $"From {offer.Sender.Name}",
+            $"{profile.ServerLabel(site)}  ·  {offer.Sender.DropName}", Violet);
+        Badge(Narrow ? detail : sender, "Incoming", Violet);
+        Label(card, offer.Sender.Fingerprint, 12).Typeface = Android.Graphics.Typeface.Monospace;
+        var (symbol, tone) = FileIcon(offer.FileName, false);
+        Entry(card, symbol, offer.FileName, $"{Bytes(offer.Size)}  ·  Save to {profile.Destination!.Name}", tone);
         var row = Stack(card, true);
-        ActionButton(row, "Decline", () => DataDrops.Respond(site, offer, profile.Destination!, false), flex: true);
+        ActionButton(row, "Decline", () => DataDrops.Respond(site, offer, profile.Destination!, false), flex: true, outlined: true);
+        row.AddView(new Space(this), Dp(10), 1);
         ActionButton(row, "Accept", () => DataDrops.Respond(site, offer, profile.Destination!, true), true, true);
-        ActionButton(card, "Always accept from this device", () => Trust(site, offer.Sender));
+        ActionButton(card, "Always accept from this device", () => Trust(site, offer.Sender), flex: true);
     }
 
     private void ReceiveSettings(Profile profile)
     {
-        Heading("Receiving", 19, 14);
-        var settings = Card(5);
-        var row = Stack(settings, true);
-        var detail = Expand(row);
+        WatchRecipients();
+        BackHeading("Receiving", BackFromDetails);
+        var settings = Card(vertical: 1);
         var enabled = DataDrops.Receiving(profile);
-        Label(detail, "Receive files", 16, true);
-        Label(detail, profile.Destination?.Name ?? "Choose a destination to enable", 13);
-        if (profile.Destination != null)
-            ActionButton(row, enabled ? "Disable" : "Enable", () =>
-            {
-                ChangeSharing(p => p with { ReceiveDrops = !enabled && p.Destination != null });
-                if (!enabled) Notifications();
-            }, !enabled, outlined: enabled);
-        ActionButton(settings, profile.Destination == null ? "Choose destination" : "Change destination", Destination, outlined: true);
-        Divider(settings);
-        row = Stack(settings, true);
-        detail = Expand(row);
-        Label(detail, "Auto-accept", 16, true);
-        Label(detail, profile.AcceptAllDrops ? "All devices" : profile.TrustedSenders.Length == 0 ?
-            "Ask every time" : $"Trusted devices only  ·  {profile.TrustedSenders.Length}", 13);
-        ActionButton(row, "Edit", () => Acceptance(profile));
-        if (profile.AcceptAllDrops) return;
-        foreach (var sender in profile.TrustedSenders)
+        var (row, _) = Entry(settings, Icons.bs_download, "Receive files",
+            profile.Destination == null ? "Choose a destination to enable" : "Data Drop", Mint);
+        var toggle = new Switch(this)
         {
-            var server = profile.Servers.FirstOrDefault(s => s.Pin == sender.Server);
-            var (line, info) = Entry(settings, Icons.device, sender.Name, server == null ? ShortId(sender.Server) : profile.ServerLabel(server));
-            Label(info, ShortId(sender.Fingerprint), 12);
-            IconAction(line, Icons.bs_remove, $"Remove {sender.Name}", () =>
-                ChangeSharing(p => p with { TrustedSenders = p.TrustedSenders.Except([sender]).ToArray() }));
+            ContentDescription = "Receive files", Checked = enabled, Enabled = profile.Destination != null
+        };
+        row.AddView(toggle, Fit, Dp(48));
+        toggle.CheckedChange += (_, e) => Guard(() =>
+        {
+            ChangeSharing(p => p with { ReceiveDrops = e.IsChecked && p.Destination != null });
+            if (e.IsChecked) Notifications();
+        });
+        MenuLink(settings, Icons.bs_folder, Amber, profile.Destination?.Name ?? "Choose destination",
+            "Save files on this device", Destination);
+        Section("Accept incoming files");
+        var choices = Card(7, 1);
+        void Choice(string label, bool selected, Action action)
+        {
+            if (choices.ChildCount > 0) Divider(choices, 0);
+            var option = Stack(choices, true);
+            option.SetMinimumHeight(Dp(55));
+            Label(option, label, 15, true, true);
+            var radio = new RadioButton(this) { Checked = selected, Clickable = false, Focusable = false,
+                ImportantForAccessibility = Android.Views.ImportantForAccessibility.No };
+            option.AddView(radio, Fit, Fit);
+            Tappable(option, selected ? label + ", selected" : label, action);
         }
+        var trusted = !profile.AcceptAllDrops && profile.TrustedSenders.Length > 0;
+        Choice("Ask every time", !profile.AcceptAllDrops && !trusted, () =>
+        {
+            if (profile.TrustedSenders.Length == 0)
+                ChangeSharing(p => p with { AcceptAllDrops = false });
+            else Confirm("Ask every time?", "This also clears the trusted device list.", "Clear list", () =>
+                ChangeSharing(p => p with { AcceptAllDrops = false, TrustedSenders = [] }));
+        });
+        Choice("Trust selected devices", trusted, () =>
+        {
+            if (profile.TrustedSenders.Length == 0) ChooseTrustedDevice(profile);
+            else ChangeSharing(p => p with { AcceptAllDrops = false });
+        });
+        Choice("Accept from everyone", profile.AcceptAllDrops, () =>
+            Confirm("Accept all files?", "Any device in a shared Data Drop can save files to your destination without asking.",
+                "Allow all", () => ChangeSharing(p => p with { AcceptAllDrops = true })));
+        if (profile.AcceptAllDrops) return;
+        var heading = Heading("Trusted devices", 16, 5);
+        ActionButton(heading, "Add", () => ChooseTrustedDevice(profile), icon: Icons.bs_plus);
+        if (trusted)
+        {
+            var list = Card(2, 1);
+            foreach (var sender in profile.TrustedSenders)
+            {
+                var server = profile.Servers.FirstOrDefault(s => s.Pin == sender.Server);
+                var (line, info) = Entry(list, Icons.device, sender.Name, server == null ? ShortId(sender.Server) : profile.ServerLabel(server));
+                Label(info, ShortId(sender.Fingerprint), 12);
+                IconAction(line, Icons.bs_remove, $"Remove {sender.Name}", () =>
+                    ChangeSharing(p => p with { TrustedSenders = p.TrustedSenders.Except([sender]).ToArray() }));
+            }
+        }
+        Hint("Verify each device fingerprint before trusting it. Files from trusted devices save automatically.");
     }
 
     private void ChangeSharing(Func<Profile, Profile> change)
@@ -143,13 +197,12 @@ public sealed partial class MainActivity
 
     private void Destination()
     {
-        new AlertDialog.Builder(this)!.SetTitle("Save received files to")!
-            .SetItems(["Downloads (default)", "Choose another folder…"], (_, e) => Guard(() =>
-            {
-                if (e.Which == 0) SaveDestination(new("Downloads"));
-                else Launch(new Intent(Intent.ActionOpenDocumentTree).AddFlags(ActivityFlags.GrantReadUriPermission |
-                    ActivityFlags.GrantWriteUriPermission | ActivityFlags.GrantPersistableUriPermission)!, PickInbox);
-            }))!.SetNegativeButton("Cancel", (_, _) => { })!.Show();
+        Choose("Save received files to", ["Downloads (default)", "Choose another folder…"], i =>
+        {
+            if (i == 0) SaveDestination(new("Downloads"));
+            else Launch(new Intent(Intent.ActionOpenDocumentTree).AddFlags(ActivityFlags.GrantReadUriPermission |
+                ActivityFlags.GrantWriteUriPermission | ActivityFlags.GrantPersistableUriPermission)!, PickInbox);
+        });
     }
 
     private void SaveDestination(DropDestination destination)
@@ -164,38 +217,22 @@ public sealed partial class MainActivity
         }
     }
 
-    private void Acceptance(Profile profile)
+    private void ChooseTrustedDevice(Profile profile)
     {
-        new AlertDialog.Builder(this)!.SetTitle("Accept incoming files")!
-            .SetItems(["Ask every time", "Choose trusted devices…", "Automatically from everyone"], (_, e) => Guard(() =>
-            {
-                if (e.Which == 0)
-                    ChangeSharing(p => p with { AcceptAllDrops = false, TrustedSenders = [] });
-                else if (e.Which == 1)
-                {
-                    var options = DataDrops.Servers(profile).SelectMany(s => DataDrops.Peers(s)
-                        .Concat(DataDrops.Incoming(s).Select(i => i.Sender))
-                        .DistinctBy(p => p.Fingerprint).Select(p => (Site: s, Peer: p))).ToArray();
-                    if (options.Length == 0)
-                    {
-                        Hint("Add a trusted device when it appears online or sends a file.");
-                        Toast.MakeText(this, "Trust a device when it sends you a file.", ToastLength.Long)!.Show();
-                        return;
-                    }
-                    var names = options.Select(o => $"{o.Peer.Name}  ·  {profile.ServerLabel(o.Site)}\n{ShortId(o.Peer.Fingerprint)}").ToArray();
-                    new AlertDialog.Builder(this)!.SetTitle("Trust a device")!.SetItems(names, (_, pick) =>
-                    {
-                        var choice = options[pick.Which];
-                        Guard(() => Trust(choice.Site, choice.Peer));
-                    })!.SetNegativeButton("Cancel", (_, _) => { })!.Show();
-                }
-                else Confirm("Accept all files?", "Any device in a shared Data Drop can save files to your destination without asking.",
-                    "Allow all", () => ChangeSharing(p => p with { AcceptAllDrops = true }));
-            }))!.SetNegativeButton("Cancel", (_, _) => { })!.Show();
+        var options = DataDrops.Servers(profile).SelectMany(s => DataDrops.Peers(s)
+            .Concat(DataDrops.Incoming(s).Select(i => i.Sender))
+            .DistinctBy(p => p.Fingerprint).Select(p => (Site: s, Peer: p))).ToArray();
+        if (options.Length == 0)
+        {
+            Toast.MakeText(this, "Trust a device when it comes online or sends a file.", ToastLength.Long)!.Show();
+            return;
+        }
+        var names = options.Select(o => $"{o.Peer.Name}  ·  {profile.ServerLabel(o.Site)}\n{ShortId(o.Peer.Fingerprint)}").ToArray();
+        Choose("Trust a device", names, i => Trust(options[i].Site, options[i].Peer));
     }
 
     private void Trust(Site site, DropPeer sender) =>
-        Confirm($"Trust {sender.Name}?", $"Automatically accept current and future files from this device on {Phone.Client.Current.ServerLabel(site)}. Verify its fingerprint first.\n\n{sender.Fingerprint}",
+        Confirm("Trust this device?", $"Automatically accept current and future files from {sender.Name} on {Phone.Client.Current.ServerLabel(site)}. Verify its fingerprint first.\n\n{sender.Fingerprint}",
             "Trust device", () =>
             {
                 if (Phone.Client.Find(site.Id).Pin != site.Pin) throw new UnauthorizedAccessException();
@@ -206,29 +243,34 @@ public sealed partial class MainActivity
 
     private void HostedSettings(Profile profile, Site[] servers)
     {
-        var heading = Heading("Share from this device", 19, 14);
-        if (servers.Length > 0) ActionButton(heading, "Add", () => ChooseHost(profile, servers), outlined: true, icon: Icons.bs_plus);
+        var heading = BackHeading("Shared by me", BackFromDetails);
+        if (servers.Length > 0) ActionButton(heading, "Add", () => ChooseHost(profile, servers), primary: true, icon: Icons.bs_plus);
         if (profile.Hosted.Length == 0)
             Label(content, servers.Length == 0 ? "Connect a server to share files." :
                 "Offer a read-only file, folder or available storage volume to a server. Its administrator controls who can read it.", 13);
         else
         {
-            var card = Card(5, 4);
-            foreach (var item in profile.Hosted)
+            foreach (var items in profile.Hosted.GroupBy(h => h.Site))
             {
-                var site = profile.Servers.FirstOrDefault(s => s.Id == item.Site);
+                var site = profile.Servers.FirstOrDefault(s => s.Id == items.Key);
                 if (site == null) continue;
-                var (row, info) = Entry(card, item.Directory ? Icons.bs_folder : Icons.bs_file, item.Name,
-                    $"{profile.ServerLabel(site)}  ·  Read only");
+                var card = Card(vertical: 4);
+                var (_, info) = Entry(card, Icons.bs_server, profile.ServerLabel(site), site.Location);
                 Label(info, DataDrops.Publisher(site), 13);
-                IconAction(row, Icons.bs_remove, "Stop sharing " + item.Name, () =>
-                    Confirm($"Stop sharing {item.Name}?", "This removes access through this server. Your local files stay on this device.",
-                        "Stop sharing", () =>
-                        {
-                            ChangeSharing(p => p with { Hosted = p.Hosted.Except([item]).ToArray() });
-                            DocumentStorage.ReleaseUnused(item.Uri);
-                        }));
+                foreach (var item in items)
+                {
+                    var (symbol, tone) = FileIcon(item.Name, item.Directory);
+                    var (row, _) = Entry(card, symbol, item.Name, item.Directory ? "Folder  ·  Read only" : "File  ·  Read only", tone);
+                    IconAction(row, Icons.bs_remove, "Stop sharing " + item.Name, () =>
+                        Confirm("Stop sharing?", $"{item.Name}\n\nThis removes access through this server. Your local files stay on this device.",
+                            "Stop sharing", () =>
+                            {
+                                ChangeSharing(p => p with { Hosted = p.Hosted.Except([item]).ToArray() });
+                                DocumentStorage.ReleaseUnused(item.Uri);
+                            }));
+                }
             }
+            Hint("Server administrators control who can read these items. Stopping a share keeps your local files.");
         }
     }
 
@@ -236,25 +278,22 @@ public sealed partial class MainActivity
     {
         void Pick(Site site)
         {
-            new AlertDialog.Builder(this)!.SetTitle("Share with " + profile.ServerLabel(site))!
-                .SetItems(["File", "Folder or storage volume"], (_, choice) => Guard(() =>
-                {
-                    pendingHost = site.Id;
-                    var tree = choice.Which == 1;
-                    var intent = tree ? new Intent(Intent.ActionOpenDocumentTree) : OpenFiles();
-                    Launch(intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantPersistableUriPermission)!, tree ? PickSharedTree : PickSharedFile);
-                }))!.SetNegativeButton("Cancel", (_, _) => { })!.Show();
+            Choose("Share with " + profile.ServerLabel(site), ["File", "Folder or storage volume"], choice =>
+            {
+                pendingHost = site.Id;
+                var tree = choice == 1;
+                var intent = tree ? new Intent(Intent.ActionOpenDocumentTree) : OpenFiles();
+                Launch(intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantPersistableUriPermission)!, tree ? PickSharedTree : PickSharedFile);
+            });
         }
         if (servers.Length == 1) Pick(servers[0]);
-        else new AlertDialog.Builder(this)!.SetTitle("Choose a server")!
-            .SetItems(servers.Select(profile.ServerLabel).ToArray(), (_, e) => Guard(() => Pick(servers[e.Which])))!
-            .SetNegativeButton("Cancel", (_, _) => { })!.Show();
+        else Choose("Choose a server", servers.Select(profile.ServerLabel).ToArray(), i => Pick(servers[i]));
     }
 
     private void OfferDocument(Site site, Uri uri, bool tree, string name)
     {
         var server = Phone.Client.Current.ServerLabel(site);
-        Ask("Share with " + server, name, "Share name", label =>
+        Ask("Share item", name, "Share name", label =>
         {
             var item = new HostedDocument(site.Id, Guid.NewGuid(), label, uri.ToString()!, tree);
             if (label.Length > 80 || !PeerProtocol.ValidName(label))
@@ -273,7 +312,7 @@ public sealed partial class MainActivity
                 Notifications();
             }
             finally { DocumentStorage.ReleaseUnused(item.Uri); }
-        }, message: $"Offer read-only access to {name}{(tree ? " and its contents" : "")}. The server administrator chooses who can read it.",
+        }, message: $"Offer {server} read-only access to {name}{(tree ? " and its contents" : "")}. The server administrator chooses who can read it.",
             submit: "Share");
     }
 
@@ -292,7 +331,6 @@ public sealed partial class MainActivity
         {
             outgoing = Selection(data);
             var choice = pendingRecipient;
-            pendingRecipient = null;
             Render();
             if (choice != null) ReviewDrop(choice.Value.Site, choice.Value.Peer);
             return true;
@@ -301,6 +339,7 @@ public sealed partial class MainActivity
         var uri = DocumentStorage.Local(data.Data ?? throw new ArgumentException("Choose a local document."));
         bool tree = code != PickSharedFile;
         var host = pendingHost;
+        int opened = navigationId;
         string name = "";
         Work(_ =>
         {
@@ -308,6 +347,7 @@ public sealed partial class MainActivity
             return Task.CompletedTask;
         }, () =>
         {
+            if (opened != navigationId) return;
             if (code == PickInbox) SaveDestination(new(name, uri.ToString()));
             else OfferDocument(Phone.Client.Find(host), uri, tree, name);
         }, "Checking selection…");
@@ -345,9 +385,12 @@ public sealed partial class MainActivity
         try
         {
             if (intent.Action != DataDrops.Show) outgoing = Selection(intent);
+            navigationId++;
+            pendingRecipient = null;
             incoming = null;
             folder = null;
             tab = Tab.Sharing;
+            sharingOrigin = Tab.Overview;
             if (ready) Render();
         }
         catch (Exception)
@@ -361,6 +404,8 @@ public sealed partial class MainActivity
     {
         if (busy) return;
         var selected = outgoing;
+        var opened = navigationId;
+        bool StillSelected() => tab == Tab.Sharing && opened == navigationId && ReferenceEquals(outgoing, selected);
         List<DocumentStorage.Source> files = [];
         List<string> skipped = [];
         Work(ct =>
@@ -378,15 +423,30 @@ public sealed partial class MainActivity
             return Task.CompletedTask;
         }, () =>
         {
+            // Inspecting several provider-backed files can outlive this page or
+            // overlap a replacement Share intent. Review exactly one selection.
+            if (!StillSelected()) return;
             if (files.Count == 0)
             {
                 ShowDropResult("No files available to send", skipped);
                 return;
             }
-            var names = string.Join("\n", files.Select(f => $"{f.Name}  ·  {Bytes(f.Size)}"));
-            if (skipped.Count > 0) names += $"\n\nSkipped {skipped.Count}\n" + string.Join("\n", skipped);
-            Confirm($"Send to {peer.Name}?", $"{Phone.Client.Current.ServerLabel(site)}  ·  {peer.DropName}\n{peer.Fingerprint}\n\n{names}",
-                "Send", () => SendDrop(site, peer, selected, files, skipped));
+            var body = Stack();
+            Entry(body, Icons.device, peer.Name, $"{Phone.Client.Current.ServerLabel(site)}  ·  {peer.DropName}", Violet);
+            Fingerprint(body, "Recipient fingerprint", peer.Fingerprint);
+            Divider(body, 10);
+            Label(body, files.Count == 1 ? "1 file" : $"{files.Count} files", 15, true);
+            Label(body, string.Join("\n", files.Select(f => $"{f.Name}  ·  {Bytes(f.Size)}")), 13).SetLineSpacing(0, 1.3f);
+            if (skipped.Count > 0)
+            {
+                Label(body, $"Skipped {skipped.Count}", 14, true).SetTextColor(Amber);
+                Label(body, string.Join("\n", skipped), 13);
+            }
+            ReviewDetails("Send files", body, "Send", () =>
+            {
+                if (!StillSelected()) throw new IOException("The selection changed. Choose a recipient again.");
+                SendDrop(site, peer, selected, files, skipped);
+            });
         }, "Checking files…");
     }
 
@@ -421,8 +481,11 @@ public sealed partial class MainActivity
         }, () =>
         {
             var remaining = files.Where((_, i) => failed[i] != null).Select(f => f.Uri).ToArray();
-            if (ReferenceEquals(outgoing, selected)) outgoing = remaining;
-            Render(true);
+            if (ReferenceEquals(outgoing, selected))
+            {
+                outgoing = remaining;
+                if (tab == Tab.Sharing) Render(true);
+            }
             var sent = files.Count - remaining.Length;
             if (remaining.Length > 0 || skipped.Count > 0)
                 ShowDropResult($"Sent {sent} of {selected.Length} to {peer.Name}", failed.OfType<string>().Concat(skipped));

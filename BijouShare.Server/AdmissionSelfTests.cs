@@ -16,8 +16,10 @@ internal static class AdmissionSelfTests
 
     internal static async Task RunAsync()
     {
+        ServerConnectionDefaultsTests.Run(Check);
         foreach (var (option, max) in new[]
         {
+            (nameof(ServerOptions.MaxConnections), 4096),
             (nameof(ServerOptions.MaxPendingHandshakes), 1024),
             (nameof(ServerOptions.MaxPendingHandshakesPerAddress), 1024),
             (nameof(ServerOptions.MaxConcurrentHandshakes), 128),
@@ -33,6 +35,7 @@ internal static class AdmissionSelfTests
             }
         }
         Check(true, "Admission startup validation identifies each invalid option");
+        CheckDefaultCapacity();
 
         var pool = new ConnectionAdmission(new()
         {
@@ -71,6 +74,39 @@ internal static class AdmissionSelfTests
         }
         using (await pool.AcquireCryptoAsync(token)) { }
         await CheckServerAsync(token);
+    }
+
+    private static void CheckDefaultCapacity()
+    {
+        var pool = new ConnectionAdmission(new());
+        var tickets = new List<ConnectionAdmission.Ticket>();
+        ConnectionAdmission.Ticket Connect()
+        {
+            var item = pool.TryAccept("127.0.0.1", out _) ?? throw new InvalidOperationException("Pending limit reached");
+            tickets.Add(item);
+            if (!item.TryPromote(false)) throw new InvalidOperationException("Connection limit reached");
+            return item;
+        }
+        var device = Guid.NewGuid();
+        try
+        {
+            for (int i = 0; i < 128; i++)
+                if (!Connect().TryStartRelay(device)) throw new InvalidOperationException($"Relay {i + 1} rejected");
+            var next = Connect();
+            using (var detached = tickets[0].TransferRelaySlot())
+            {
+                tickets[0].Dispose();
+                Check(!next.TryStartRelay(device) && Connect().TryStartRelay(Guid.NewGuid()),
+                    "A detached relay counts toward the 128 relays per device without blocking another device");
+            }
+            Check(next.TryStartRelay(device), "Closing a detached relay makes its slot available immediately");
+            while (pool.Counts.Established < 512) Connect();
+            using var excess = pool.TryAccept("127.0.0.1", out _)!;
+            Check(!excess.TryPromote(false) && pool.Counts.Established == 512,
+                "The server default admits 512 authenticated transports and rejects excess connections");
+        }
+        finally { foreach (var ticket in tickets) ticket.Dispose(); }
+        Check(pool.Counts == (0, 0, 0, 0), "A full connection pool drains without leaking device or address quota");
     }
 
     private static async Task CheckServerAsync(CancellationToken token)

@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Threading.Channels;
 
 namespace BijouShare.Shared;
@@ -6,6 +8,8 @@ internal static class RpcSessionSelfTests
 {
     public static async Task RunAsync(byte[] material, Action<bool, string> check)
     {
+        await CheckDuplexRelayAsync(material, check);
+        await CheckPausedReaderAsync(material, check);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using (var stream = new MemoryStream())
         using (var transport = new SecureTransport(stream, material, false))
@@ -287,6 +291,125 @@ internal static class RpcSessionSelfTests
         }
     }
 
+    private static async Task CheckDuplexRelayAsync(byte[] material, Action<bool, string> check)
+    {
+        // Only one encrypted frame fits in each direction. A reader waiting
+        // on a synchronous ACK would stop draining the other side's writes.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var app = new TcpClient(AddressFamily.InterNetwork);
+        await app.ConnectAsync((IPEndPoint)listener.LocalEndpoint, token);
+        using var socket = await listener.AcceptSocketAsync(token);
+        var (outbound, inbound) = DuplexStream.Pair(bounded: true);
+        using var client = new SecureTransport(outbound, material, false, true);
+        using var server = new SecureTransport(inbound, material, true, true);
+        using var relay = new RelayChannel(socket, NetworkServiceProtocol.Tcp, NetworkServiceAccess.Both, false);
+        var stream = app.GetStream();
+        var upload = new byte[256 * 1024 + 1];
+        var download = new byte[24 * 1024];
+        Random.Shared.NextBytes(upload);
+        Random.Shared.NextBytes(download);
+        async Task ApplicationAsync()
+        {
+            var received = new byte[download.Length];
+            await stream.WriteAsync(upload, token);
+            app.Client.Shutdown(SocketShutdown.Send);
+            await stream.ReadExactlyAsync(received, token);
+            if (!received.AsSpan().SequenceEqual(download) || await stream.ReadAsync(received.AsMemory(0, 1), token) != 0)
+                throw new IOException("Unexpected data in bidirectional relay.");
+        }
+        async Task PeerAsync()
+        {
+            // Send a burst within the replay window before draining the
+            // opposite direction. The first ACK must not block our next write.
+            for (int n = 1; n <= 24; n++)
+                await server.SendAsync(new RelayRecord(RelayKind.Data, n, download.AsMemory((n - 1) * 1024, 1024)), token);
+            await server.SendAsync(new RelayRecord(RelayKind.Fin, 25, default), token);
+            bool ended = false, acknowledged = false;
+            int offset = 0;
+            while (!ended || !acknowledged)
+            {
+                using var frame = await server.ReceiveAsync<RelayRecord>(token);
+                if (frame.Kind == RelayKind.Ack) { acknowledged = frame.Number == 25; continue; }
+                if (ended || !frame.Data.Span.SequenceEqual(upload.AsSpan(offset, frame.Data.Length)))
+                    throw new IOException("Unexpected TCP upload bytes.");
+                offset += frame.Data.Length;
+                ended = frame.Kind == RelayKind.Fin;
+                if (ended || frame.Number % 8 == 0)
+                    await server.SendAsync(new RelayRecord(RelayKind.Ack, frame.Number, default), token);
+            }
+            if (offset != upload.Length) throw new IOException("Incomplete TCP upload.");
+        }
+        var pump = relay.PumpAsync(client, token);
+        // With no new local reads, an ACK must still release the completed
+        // payload. A following burst uses the same open application socket.
+        await stream.WriteAsync(new byte[] { 42 }, token);
+        using (var probe = await server.ReceiveAsync<RelayRecord>(token))
+        {
+            if (probe.Data.Span is not [42] || relay.RetainedBytes == 0)
+                throw new IOException("Unacknowledged TCP delivery was not retained.");
+            await server.SendAsync(new RelayRecord(RelayKind.Ack, probe.Number, default), token);
+        }
+        while (relay.RetainedBytes != 0) await Task.Delay(1, token);
+        check(!pump.IsCompleted, "A TCP acknowledgement releases idle replay storage without waiting for more application data");
+        await Task.WhenAll(pump, ApplicationAsync(), PeerAsync());
+        check(await pump, "Concurrent TCP data and FINs drain even when the peer defers reading acknowledgements");
+    }
+
+    private static async Task CheckPausedReaderAsync(byte[] material, Action<bool, string> check)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var app = new TcpClient(AddressFamily.InterNetwork) { ReceiveBufferSize = 32768 };
+        await app.ConnectAsync((IPEndPoint)listener.LocalEndpoint, token);
+        using var socket = await listener.AcceptSocketAsync(token);
+        socket.SendBufferSize = 32768;
+        var (outbound, inbound) = DuplexStream.Pair();
+        using var client = new SecureTransport(outbound, material, false, true);
+        using var server = new SecureTransport(inbound, material, true, true);
+        using var relay = new RelayChannel(socket, NetworkServiceProtocol.Tcp, NetworkServiceAccess.Both, false);
+        var pump = relay.PumpAsync(client, token);
+        var stream = app.GetStream();
+        await stream.WriteAsync(new byte[] { 42 }, token);
+        using var probe = await server.ReceiveAsync<RelayRecord>(token);
+        if (probe.Data.Span is not [42] || relay.RetainedBytes == 0)
+            throw new IOException("Missing unacknowledged TCP probe.");
+
+        // The local app will not read until the peer confirms its request.
+        // Put that ACK behind a response larger than both socket buffers.
+        const int blocks = 32, size = 32768;
+        var data = new byte[blocks * size];
+        Random.Shared.NextBytes(data);
+        for (var n = 0; n < blocks; n++)
+            await server.SendAsync(new RelayRecord(RelayKind.Data, n + 1, data.AsMemory(n * size, size)), token);
+        await server.SendAsync(new RelayRecord(RelayKind.Fin, blocks + 1, default), token);
+        await server.SendAsync(new RelayRecord(RelayKind.Ack, probe.Number, default), token);
+        while (relay.RetainedBytes != 0 && !pump.IsCompleted) await Task.Delay(1, token);
+        check(!pump.IsCompleted && relay.Received < blocks,
+            "A paused TCP reader can still receive a delivery acknowledgement behind queued data");
+
+        var copy = new byte[data.Length];
+        await stream.ReadExactlyAsync(copy, token);
+        if (!copy.AsSpan().SequenceEqual(data) || await stream.ReadAsync(copy.AsMemory(0, 1), token) != 0)
+            throw new IOException("Unexpected data after resuming the TCP reader.");
+        while (true)
+        {
+            using var ack = await server.ReceiveAsync<RelayRecord>(token);
+            if (ack.Kind != RelayKind.Ack) throw new IOException("Expected a delivery acknowledgement.");
+            if (ack.Number == blocks + 1) break;
+        }
+        app.Client.Shutdown(SocketShutdown.Send);
+        using var fin = await server.ReceiveAsync<RelayRecord>(token);
+        if (fin.Kind != RelayKind.Fin) throw new IOException("Expected TCP half-close.");
+        await server.SendAsync(new RelayRecord(RelayKind.Ack, fin.Number, default), token);
+        check(await pump && relay.Received == blocks + 1,
+            "Resuming a paused TCP reader drains queued data and FIN in order");
+    }
+
     private sealed class DuplexStream(Channel<byte[]> input, Channel<byte[]> output) : Stream
     {
         private byte[]? current;
@@ -297,10 +420,10 @@ internal static class RpcSessionSelfTests
             get; set;
         }
         public TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public static (DuplexStream Client, DuplexStream Server) Pair()
+        public static (DuplexStream Client, DuplexStream Server) Pair(bool bounded = false)
         {
-            var left = Channel.CreateUnbounded<byte[]>();
-            var right = Channel.CreateUnbounded<byte[]>();
+            var left = bounded ? Channel.CreateBounded<byte[]>(1) : Channel.CreateUnbounded<byte[]>();
+            var right = bounded ? Channel.CreateBounded<byte[]>(1) : Channel.CreateUnbounded<byte[]>();
             return (new(left, right), new(right, left));
         }
         public override bool CanRead => true;
@@ -342,8 +465,8 @@ internal static class RpcSessionSelfTests
             WriteStarted.TrySetResult();
             if (PauseWrites is not null)
                 await PauseWrites.Task.WaitAsync(cancellationToken);
-            if (!output.Writer.TryWrite(buffer.ToArray()))
-                throw new IOException("Peer closed.");
+            try { await output.Writer.WriteAsync(buffer.ToArray(), cancellationToken); }
+            catch (ChannelClosedException ex) { throw new IOException("Peer closed.", ex); }
         }
         protected override void Dispose(bool disposing)
         {

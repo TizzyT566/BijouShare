@@ -91,9 +91,23 @@ public sealed record RelayFrame(byte[] Data, bool End = false)
     public const int MaxDatagramPayload = 65507;
 }
 
+internal enum UpdateTarget { Windows11, Windows10, Android }
+
 // The server derives group permissions from the authenticated device. RPCs cannot select an identity.
 public sealed record RpcRequest
 {
+    // Derive the target from a fixed operation. A request can never supply an
+    // installer path, and older clients keep the original Windows operations.
+    [JsonIgnore] internal (UpdateTarget Target, bool Read)? Update => Operation switch
+    {
+        "GetClientUpdate" => (UpdateTarget.Windows11, false),
+        "ReadClientUpdate" => (UpdateTarget.Windows11, true),
+        "GetWin10ClientUpdate" => (UpdateTarget.Windows10, false),
+        "ReadWin10ClientUpdate" => (UpdateTarget.Windows10, true),
+        "GetAndroidUpdate" => (UpdateTarget.Android, false),
+        "ReadAndroidUpdate" => (UpdateTarget.Android, true),
+        _ => null
+    };
     // Full identity of the selected filesystem namespace. Omitted by legacy clients.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? FileRoot { get; init; }
@@ -285,9 +299,9 @@ public sealed record RpcRequest
             IfReadHash != null && (Operation != "Read" || IfReadHash.Length != 32 || PagingIo && ArchiveReadAhead) ||
             PrefetchBytes != 0 && (Operation != "Read" || !ArchiveReadAhead || PrefetchBytes <= Count || PrefetchBytes > Wire.ArchiveReadSize))
             throw new ArgumentException("Invalid file transfer options.");
-        if (Operation is "GetClientUpdate" or "ReadClientUpdate" or "GetAndroidUpdate" or "ReadAndroidUpdate")
+        if (Operation != null && Update is { } update)
         {
-            var read = Operation is "ReadClientUpdate" or "ReadAndroidUpdate";
+            var read = update.Read;
             if (this != new RpcRequest { Operation = Operation, RequestId = RequestId,
                     Offset = read ? Offset : 0, Count = read ? Count : 0 } ||
                 read && (Offset is < 0 or >= Wire.MaxUpdateBytes || Count is <= 0 or > Wire.MaxChunk))
@@ -371,6 +385,8 @@ public sealed record RpcResponse
     public bool SupportsVpnDatagrams { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ClientUpdateVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Win10ClientUpdateVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? AndroidUpdateBuild { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

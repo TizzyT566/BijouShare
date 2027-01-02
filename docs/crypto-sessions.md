@@ -18,7 +18,7 @@ Invariants throughout: no unauthenticated revocation, no downgrade, no old-key g
 
 ## Protocol and ownership (phases 3–6)
 
-**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 3.1.6 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
+**Upgrade both endpoints when moving from v6.** Versions 2.3.x through 3.1.18 use v7 for files and network services. There is no v6 fallback. Profiles, device approvals, WAD links and persistent private keys stay valid. Version 2.4.0 adds optional enrollment policy and pending source fields to server state. Server restart discards all generations and in-memory file leases.
 
 ### Authenticated negotiation
 
@@ -70,7 +70,9 @@ An attacker with a live directional key and the required transport state can rea
 
 Starting with 2.9.0, both peers can negotiate relay resumption. Each generation change still fences every old encrypted transport. The local application socket and the server's target socket survive a brief detach. A fresh handshake proves the same identity, then an opaque ticket and cumulative delivery counters bind the new transport to the original relay. The server enforces one owner, the original endpoint, current access, a 12-second detached timeout and the existing resource limits. The client retries for up to nine seconds. A server restart loses these in-memory leases.
 
-TCP retains at most 64 unacknowledged records per direction and only retransmits records above the peer's committed count. The receiver advances that count after a complete socket write or half-close. UDP associations keep their address and port without retransmitting uncertain datagrams. A legacy relay still terminates when its generation changes. See the [relay protocol](client-protocol.md#tcp-and-udp) for wire details.
+Each TCP sender retains at most 1,024 unacknowledged records. The initial allowance is 4 MiB of pooled storage per direction. After the first confirmed delivery, a stream can use up to 16 MiB on Windows or 8 MiB on Android while total replay storage in the process is below 64 MiB or 16 MiB respectively. No memory is preallocated for this allowance. Every new read reserves room for a full block. Once above that shared threshold, each sender returns to the initial allowance as outstanding records drain. At 128 MiB across the process (32 MiB on Android), each sender pauses at 64 KiB or 64 records, whichever comes first, while allowing at least eight records to reach the next acknowledgement. These process thresholds trigger backpressure and are not hard memory caps.
+
+A receiver acknowledges a complete socket write or half-close. The sender releases confirmed buffers as soon as outstanding encryption and replay operations finish using them, including while the application is idle. Only records above the peer's committed count are retransmitted. UDP associations keep their address and port without retransmitting uncertain datagrams. A legacy relay still terminates when its generation changes. See the [relay protocol](client-protocol.md#tcp-and-udp) for wire details.
 
 From 2.6.0, printer discovery requires both sides to advertise raster version 2. Authorized printers include a verified default and up to 128 supported horizontal and vertical DPI pairs. The first print RPC is `OpenRasterPrintJobV2`. The manifest starts with `BSBGRX02`, followed by the page count, job DPI X and Y, and each page’s width and height as little-endian 32-bit integers. The server validates the DPI pair against the queue, checks the declared byte total against the bounded dimensions, and checks the effective Windows driver DPI again before starting the document. Only top-down BGRX32 bytes in 64 KiB frames (with a final short frame if necessary) and an empty commit marker are accepted. The server constructs all GDI metadata itself. Version 1 raster uploads and old PDF upload operations fail.
 
@@ -137,6 +139,68 @@ Three alternating runs of each published Windows x64 build used the same PC, war
 | 256 MiB across renewals with a 16 MiB budget | 174.7 | 183.6 | 261.8 | 4.9 |
 
 Parallel read rates varied from 256 to 380 MiB/s on 2.9.0 and 270 to 430 MiB/s on 2.9.1. Small random reads were essentially flat. These measurements exclude Dokan, physical network latency and storage cache misses.
+
+### 3.1.16 network service performance
+
+Run the [relay benchmark](../tests/AndroidProtocol/RelayBenchmark.cs) on Windows with a Release server. The test starts a temporary server, a publisher and a consumer. Both clients use the Android protocol code on the host. To compare versions, build each version's client and server with the same benchmark code.
+
+```powershell
+$server = "path\to\BijouShare.Server.exe"
+dotnet run --project tests/AndroidProtocol -c Release -- $server --relay-benchmark
+dotnet run --project tests/AndroidProtocol -c Release -- $server --relay-benchmark=30
+```
+
+The first command measures 128-byte echo latency, one-way throughput, simultaneous transfers in both directions and CPU time. The second adds 30 ms each way on both links for 120 ms of extra round-trip latency. After an 8 MiB warmup, it times three 128 MiB transfers. Both modes check every block for correct order and contents and require a single connection to the target.
+
+The table reports medians on one Windows 11 host. Each version ran 12 loopback trials with the test clients above and the packaged server, reversing the version order halfway through. The six delayed trials per version used a separate probe with both packaged Windows clients and the matching server. All transfers used a client-published TCP service.
+
+| Measurement | 3.1.14 | 3.1.16 |
+| --- | ---: | ---: |
+| Loopback, median echo latency | 0.891 ms | 0.960 ms |
+| Loopback, 95th percentile echo latency | 1.177 ms | 1.264 ms |
+| Loopback, one direction | 201.6 MiB/s | 196.3 MiB/s |
+| Loopback, both directions combined | 412.2 MiB/s | 416.8 MiB/s |
+| Loopback, managed allocations across both clients per trial | 4.78 MiB | 5.90 MiB |
+| Windows clients, 120 ms added round trip, one direction | 29.7 MiB/s | 94.4 MiB/s |
+
+Keeping more data in flight helped sustained transfers on the delayed link. Local results varied with host load. Median echo time rose by 0.069 ms and local one-way throughput fell by 2.6%. The delay simulation does not model packet loss, congestion or the bandwidth of an Internet connection. These measurements cover network services only.
+
+The six-second renewal test below also interrupts a 24 MiB transfer after the first MiB reaches the consumer. It verifies the entire payload and checks that recovery keeps the original target connection. The self-tests cover returning acknowledged buffers during idle periods, throttling under memory pressure and revoking a previously authorized route.
+
+With a sequential echo server and 128 concurrent connections, the earlier relay could stop making progress when readers paused for 500 ms. The publisher waited for the target to read while the target waited for its reply to drain. Version 3.1.16 keeps reading confirmations while a bounded queue delivers incoming data to the local socket. Both Windows builds and the Android protocol harness transferred 384 MiB each way in this test with all 128 original sockets intact.
+
+The headless VLC checks used generated H.264 over interleaved TCP with 180 ms of simulated round-trip delay. Byte counts and hashes matched in both the 125-second Windows 11 build run and the 80-second Windows 10 build run. The native test player crashed during shutdown after both runs. The same failure occurred during a direct connection between the player and the generated camera without BijouShare. These runs verified playback and delivery only.
+
+### 3.1.14 network service checks
+
+The client and server self-tests include a bidirectional TCP test with room for just one frame on each transport. The peer sends a burst and a FIN before reading the reply. The receiving loop must continue delivering data while a cumulative acknowledgement waits for space.
+
+Run these checks on Windows against a built server. Each creates temporary loopback endpoints and its own test state.
+
+```powershell
+$server = "path\to\BijouShare.Server.exe"
+dotnet run --project tests/AndroidProtocol -c Release -- $server
+dotnet run --project tests/AndroidProtocol -c Release -- $server --publisher-renewal=6
+dotnet run --project tests/AndroidProtocol -c Release -- $server --relay-capacity=128 --publisher-renewal=30
+```
+
+- The default suite sends 80 datagrams each way for each of two local senders and checks that a late reply to a closed sender leaves the other association usable. UDP remains best effort.
+- The six-second test breaks the publisher transport, checks the next bytes for duplication, then holds two half-closed connections across renewals. It also withdraws an unfinished upload and checks for a reset at the target.
+- The capacity test sends 3 MiB per stream to a sequential echo server, pauses the readers for half a second, then verifies every block. At 128 streams this moves 384 MiB each way. It also renews the streams, verifies that no target socket reopened and checks that closing one stream frees a slot for new work.
+
+Separate headless VLC 3.0.24 tests used generated H.264 video, 60-second renewals and 180 ms of simulated round-trip delay across both legs. Both editions ran on a Windows 11 host. The Windows 11 build ran for 125 seconds with automatic transport selection and the Windows 10 build ran for 80 seconds with interleaved TCP forced. Each run used one target connection. The byte counts and hashes matched at the camera and viewer. VLC reported no lost or corrupt pictures, with one frame still outstanding at the final demux sample. These tests cover relay delivery and software playback. They do not measure physical cameras, hardware decoding or real Internet packet loss.
+
+### 3.1.13 streaming checks
+
+The [two-device video test](../tests/AndroidProtocol/RelayVideoChecks.cs) sends interleaved RTP and RTSP control traffic through a publishing client, the server and a separate viewer. It compares every packet and checks that the original camera connection stays open. Run it on Windows against a built server with the normal 60-second lifetime, or use `--publisher-renewal=5` for a shorter stress test.
+
+```powershell
+dotnet run --project tests/AndroidProtocol -c Release -- "path\to\BijouShare.Server.exe" --relay-video --publisher-renewal=60
+```
+
+The 3.1.12 server could return a publisher request buffer to the pool twice during renewal. The test reproduced a malformed record and connection reset. With the fix, a 123-second loopback run delivered 265,680 intact packets through two publisher renewals. Renewal still requires fresh authentication. On a slow link the viewer may exhaust its playback buffer before the stream resumes.
+
+A separate 85-second test used the packaged Windows 11 binaries, a synthetic H.264 camera and headless VLC 3.0.24. With 180 ms of simulated round-trip delay across the two links, the camera and viewer recorded identical byte counts and hashes for the RTSP replies and video. VLC received 2,125 frames on a single connection and reported no lost pictures. Tests with an accelerated nine-second expiry sometimes showed dropped pictures on both releases. These checks do not cover a physical camera or real network loss.
 
 ### 2.9.0 streaming checks
 

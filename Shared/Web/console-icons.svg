@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="144" height="120" viewBox="0 0 144 120"
-     fill="none" stroke="#fff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="144" height="168" viewBox="0 0 144 168"
+     fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <!-- Each cell is 24px square; the icon names and coordinates are in console.css. -->
   <g id="home">
     <rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.4"/>
@@ -38,4 +38,14 @@
   <g id="layers" transform="translate(48 96)"><path d="m2.7 8 9.3-4.7L21.3 8 12 12.8 2.7 8zm.7 4.4L12 17l8.6-4.6m-17.2 4.3L12 21l8.6-4.3"/></g>
   <g id="printer" transform="translate(72 96)"><path d="M6.5 8V3h11v5M6.5 17H4a1.5 1.5 0 0 1-1.5-1.5V10A2 2 0 0 1 4.5 8h15a2 2 0 0 1 2 2v5.5a1.5 1.5 0 0 1-1.5 1.5h-2.5"/><path d="M6.5 14h11v7h-11zM17.5 11h1"/></g>
   <g id="drop" transform="translate(96 96)"><path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></g>
+  <g id="search" transform="translate(120 96)"><circle cx="10.3" cy="10.3" r="7"/><path d="m15.5 15.5 5 5"/></g>
+  <g id="share" transform="translate(0 120)"><circle cx="5.5" cy="12" r="2.8"/><circle cx="18" cy="5" r="2.8"/><circle cx="18" cy="19" r="2.8"/><path d="m8 10.5 7.5-4.2M8 13.5l7.5 4.2"/></g>
+  <g id="edit" transform="translate(24 120)"><path d="m3 21 1.1-5 12.7-12.6a1.8 1.8 0 0 1 2.5 0l1.3 1.3a1.8 1.8 0 0 1 0 2.5L8 19.9zM14.7 5.6l3.7 3.7"/></g>
+  <g id="play" transform="translate(48 120)"><path d="M6 4a1 1 0 0 1 1.5-.85L20 11.1a1 1 0 0 1 0 1.8L7.5 20.8A1 1 0 0 1 6 20z"/></g>
+  <g id="stop" transform="translate(72 120)"><rect x="4" y="4" width="16" height="16" rx="2.4"/></g>
+  <g id="upload" transform="translate(96 120)"><path d="M12 15V3m-4.5 4.5L12 3l4.5 4.5M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></g>
+  <g id="signal" transform="translate(120 120)"><path d="M4 19v-2m5 2v-6m5 6V9m5 10V5" stroke-width="2.5"/></g>
+  <g id="file" transform="translate(0 144)"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h8m-8 3h5"/></g>
+  <g id="bell" transform="translate(24 144)"><path d="M12 3c-4 0-6 2.8-6 6 0 4-2.6 6-2.6 7 0 .7.7 1.2 1.3 1.2h14.6c.6 0 1.3-.5 1.3-1.2 0-1-2.6-3-2.6-7 0-3.2-2-6-6-6Zm-2 17a2.4 2.4 0 0 0 4 0"/></g>
+  <g id="trash" transform="translate(48 144)"><path d="M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4 0v-7"/></g>
 </svg>

@@ -44,11 +44,18 @@ internal sealed partial class PeerChecks
         var request = new byte[sample.Length];
         var reply = new byte[sample.Length];
         using var receiver = await target.AcceptTcpClientAsync(token);
-        await sender.GetStream().WriteAsync(sample, token);
-        await receiver.GetStream().ReadExactlyAsync(request, token);
-        await receiver.GetStream().WriteAsync(request, token);
-        await sender.GetStream().ReadExactlyAsync(reply, token);
-        check(sample.SequenceEqual(request) && sample.SequenceEqual(reply), $"TCP echo through the {route} and device publisher");
+        var outgoing = sender.GetStream();
+        var incoming = receiver.GetStream();
+        await outgoing.WriteAsync(sample, token);
+        sender.Client.Shutdown(SocketShutdown.Send);
+        await incoming.ReadExactlyAsync(request, token);
+        check(await incoming.ReadAsync(new byte[1], token) == 0,
+            $"The {route} forwards a TCP half-close before the response");
+        await incoming.WriteAsync(request, token);
+        receiver.Client.Shutdown(SocketShutdown.Send);
+        await outgoing.ReadExactlyAsync(reply, token);
+        check(await outgoing.ReadAsync(new byte[1], token) == 0 &&
+            sample.SequenceEqual(request) && sample.SequenceEqual(reply), $"TCP echo through the {route} and device publisher");
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         // Start with an empty packet to exercise channel creation and follow

@@ -104,7 +104,7 @@ try
         ContentRootPath = AppContext.BaseDirectory
     });
     builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 128 * 1024);
-    var options = builder.Configuration.GetSection("Server").Get<ServerOptions>() ?? new();
+    var options = ServerConnectionDefaults.Load(builder.Configuration);
     if (dataArgument is not null)
         options.DataDirectory = dataArgument;
     var interactive = !isService && Environment.UserInteractive && !args.Contains("--no-browser");

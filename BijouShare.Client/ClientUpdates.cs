@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using BijouShare.Shared;
@@ -14,8 +15,38 @@ namespace BijouShare.Client;
 internal static class UpdatePolicy
 {
     private const string Key = @"SOFTWARE\BijouShare\Client\Updates";
-    internal static bool Installed => MountAliasPipe.IsInstalledClient && MLDsa.IsSupported &&
-        File.Exists(Path.Combine(AppContext.BaseDirectory, ClientRelease.KeyFile));
+    internal static bool Installed => UnavailableReason == null;
+    internal static string? UnavailableReason
+    {
+        get
+        {
+            if (!MountAliasPipe.IsInstalledClient)
+                return "Install BijouShare Client to use automatic updates.";
+            var issue = EditionIssue(ClientRelease.InstalledTarget, Environment.OSVersion.Version.Build,
+                RuntimeInformation.OSArchitecture);
+            if (issue != null) return issue;
+            if (!ReleaseSignature.IsSupported)
+                return "Install the latest Windows updates and restart to enable update signature verification.";
+            return File.Exists(Path.Combine(AppContext.BaseDirectory, ClientRelease.KeyFile))
+                ? null : "The update verification key is missing. Repair BijouShare Client with its installer.";
+        }
+    }
+
+    // An OS upgrade can leave an older edition installed. Both the service and
+    // the desktop worker must pause before staging or applying its signed MSI.
+    internal static string? EditionIssue(UpdateTarget target, int build, Architecture architecture)
+    {
+        if (architecture != Architecture.X64)
+            return "Automatic updates require x64 Windows on an Intel or AMD processor.";
+        if (build < 17763)
+            return "Update to Windows 10 version 1809 or Windows Server 2019 or later.";
+        if (build < 22000)
+            return target == UpdateTarget.Windows10 ? null : "Install the win10 edition of BijouShare Client to resume automatic updates.";
+        if (build < 26100)
+            return "Update to Windows 11 version 24H2 or later, then install the win11 edition of BijouShare Client.";
+        return target == UpdateTarget.Windows11 ? null : "Install the win11 edition of BijouShare Client to resume automatic updates.";
+    }
+
     internal static bool Enabled => Read("Enabled") is null or 1;
     internal static Version? Pending => Version.TryParse(Read("Pending") as string, out var version) &&
         version > ClientRelease.Current ? version : null;
@@ -72,7 +103,29 @@ internal static class UpdatePolicy
 
     internal static async Task<bool> RequestAsync(string action, string? reviewed, CancellationToken token)
     {
-        if (!Installed || !ValidAction(action, reviewed, Pending) || action == "install" && !Enabled) return false;
+        if (!Installed) return false;
+        var pending = Pending;
+        if (!ValidAction(action, reviewed, pending) || action == "install" && !Enabled) return false;
+        if (action == "install" && Environment.GetCommandLineArgs().Contains("--session-worker"))
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                await using var pipe = await ElevatedDriveRestoreService.OpenVerifiedPipeAsync(ClientUpdateService.PipeName, timeout.Token);
+                await pipe.WriteAsync(ClientUpdateService.InstallRequest(pending!), timeout.Token);
+                var reply = new byte[1];
+                await pipe.ReadExactlyAsync(reply, timeout.Token);
+                if ((ClientUpdateService.InstallReply)reply[0] != ClientUpdateService.InstallReply.AdministratorRequired)
+                    return (ClientUpdateService.InstallReply)reply[0] == ClientUpdateService.InstallReply.Accepted;
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new IOException("The update service is busy.");
+            }
+        }
+        // Machine policy changes, standalone consoles and interruptions to
+        // other sessions still require explicit administrator approval.
         var info = new ProcessStartInfo(MountAliasPipe.InstalledClient)
         {
             UseShellExecute = true, Verb = "runas", WorkingDirectory = AppContext.BaseDirectory,
@@ -96,13 +149,14 @@ internal sealed class ClientUpdates(ClientSettings settings, ILoggerFactory logg
 
     internal object Snapshot()
     {
-        var available = UpdatePolicy.Installed;
+        var unavailableReason = UpdatePolicy.UnavailableReason;
+        var available = unavailableReason == null;
         var pending = available ? UpdatePolicy.Pending : null;
         return new
         {
-            available, enabled = UpdatePolicy.Enabled, current = ClientRelease.Current.ToString(),
+            available, unavailableReason, enabled = available && UpdatePolicy.Enabled, current = ClientRelease.Current.ToString(),
             pending = pending?.ToString(), changelog = pending == null ? null : ReadChangelog(pending),
-            progress, error = failure, status = UpdatePolicy.Status
+            progress, error = failure, status = available ? UpdatePolicy.Status : null
         };
     }
 
@@ -171,12 +225,13 @@ internal sealed class ClientUpdates(ClientSettings settings, ILoggerFactory logg
 
     private async Task DownloadAsync(IRemoteConnection remote, Version offered, CancellationToken token)
     {
-        var signature = (await remote.CallAsync(new() { Operation = "GetClientUpdate" }, token: token)).Response.Data;
+        var signature = (await remote.CallAsync(new() { Operation = ClientRelease.GetOperation }, token: token)).Response.Data;
         var release = ClientRelease.Verify(signature, ClientRelease.InstalledKey());
         if (release.Version != offered || release.Version <= ClientRelease.Current) throw new InvalidDataException();
         using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
         connect.CancelAfter(TimeSpan.FromSeconds(10));
         await using var pipe = await ElevatedDriveRestoreService.OpenVerifiedPipeAsync(ClientUpdateService.PipeName, connect.Token);
+        await pipe.WriteAsync(new byte[] { (byte)ClientUpdateService.Request.Stage }, connect.Token);
         await pipe.WriteAsync(signature!, connect.Token);
         var ack = new byte[1];
         await pipe.ReadExactlyAsync(ack, connect.Token);
@@ -194,12 +249,16 @@ internal sealed class ClientUpdates(ClientSettings settings, ILoggerFactory logg
     internal static async Task CopyAsync(IRemoteConnection remote, ClientRelease release, Stream destination,
         Action<int> progress, CancellationToken token)
     {
+#if BIJOU_WIN10
+        using var hash = new PortableSha3();
+#else
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA3_256);
+#endif
         for (var offset = 0; offset < release.Size;)
         {
             progress(offset);
             var count = Math.Min(Wire.MaxChunk, release.Size - offset);
-            var chunk = (await remote.CallAsync(new() { Operation = "ReadClientUpdate", Offset = offset, Count = count },
+            var chunk = (await remote.CallAsync(new() { Operation = ClientRelease.ReadOperation, Offset = offset, Count = count },
                 token: token)).Response.Data;
             if (chunk?.Length != count) throw new InvalidDataException("Invalid update block.");
             hash.AppendData(chunk);

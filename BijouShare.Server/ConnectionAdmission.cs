@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using BijouShare.Shared;
 
 namespace BijouShare.Server;
 
@@ -20,7 +21,7 @@ internal sealed class ConnectionAdmission
         pendingLimit = Limit(options.MaxPendingHandshakes, 1024, nameof(options.MaxPendingHandshakes));
         addressLimit = Limit(options.MaxPendingHandshakesPerAddress, 1024, nameof(options.MaxPendingHandshakesPerAddress));
         establishedLimit = Limit(options.MaxConnections, 4096, nameof(options.MaxConnections));
-        deviceLimit = Limit(options.MaxDeviceRelays, 256, nameof(options.MaxDeviceRelays));
+        deviceLimit = Limit(options.MaxDeviceRelays, RelaySockets.MaximumPerDevice, nameof(options.MaxDeviceRelays));
         var concurrency = Limit(options.MaxConcurrentHandshakes, 128, nameof(options.MaxConcurrentHandshakes));
         crypto = new(concurrency, concurrency);
     }

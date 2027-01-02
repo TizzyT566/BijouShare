@@ -23,18 +23,23 @@ function Open-ReleaseSigner {
     finally { [Array]::Clear($encoded) }
 }
 
-function New-ClientReleaseManifest([string]$package, [version]$version, $signer, [int]$AndroidBuild) {
+function New-ClientReleaseManifest([string]$package, [version]$version, $signer, [int]$AndroidBuild,
+                                  [ValidateSet('win10','win11')][string]$WindowsEdition = 'win11') {
     $stream = [IO.File]::OpenRead($package)
     try {
         if ($stream.Length -le 0 -or $stream.Length -gt 128MB) { throw 'Invalid update package size.' }
         if ($PSBoundParameters.ContainsKey('AndroidBuild')) {
+            if ($PSBoundParameters.ContainsKey('WindowsEdition')) { throw 'Choose a single target platform.' }
             if ($AndroidBuild -le 0) { throw 'Invalid Android version code.' }
             $header = [byte[]]::new(54)
             [Text.Encoding]::ASCII.GetBytes('BSAU0001').CopyTo($header, 0)
             [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder($AndroidBuild)).CopyTo($header, 50)
         } else {
             $header = [byte[]]::new(50)
-            [Text.Encoding]::ASCII.GetBytes('BSCU0001').CopyTo($header, 0)
+            # Bind the edition inside the signed data. Older Windows clients
+            # continue to accept only the original native Windows 11 format.
+            $magic = if ($WindowsEdition -eq 'win10') { 'BSCU0010' } else { 'BSCU0001' }
+            [Text.Encoding]::ASCII.GetBytes($magic).CopyTo($header, 0)
         }
         $offset = 8
         foreach ($part in $version.Major, $version.Minor, $version.Build) {

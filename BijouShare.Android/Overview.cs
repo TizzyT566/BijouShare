@@ -13,7 +13,6 @@ public sealed partial class MainActivity
         var heading = Heading("Overview");
         ActionButton(heading, "Connect", () => ConnectServer(), true, icon: Icons.bs_plus);
         UpdateNotice();
-        SharingShortcut(data);
         if (data.Servers.Length == 0)
         {
             Empty(Icons.drives, "No servers yet", data.Drives.Length == 0
@@ -21,26 +20,27 @@ public sealed partial class MainActivity
                 : "Use Connect to add a server to one of your drives.");
         }
         else ConnectionSummary(data);
+        SharingShortcut(data);
         Transfers();
 
-        Heading("Quick actions", 19, 14);
-        var actions = Card(5, 6);
-        var top = Stack(actions, true);
+        Section("Quick actions");
+        var actions = Card(7, 2);
+        var top = Narrow ? actions : Stack(actions, true);
         if (data.Servers.Length > 0)
             Shortcut(top, Icons.bs_folder, "Browse files", BrowseLocations);
         else
             Shortcut(top, Icons.drives, "View drives", () => Navigate(Tab.Drives));
         Shortcut(top, Icons.bs_plus, "Add drive", () => NewDrive());
-        Divider(actions, 2);
-        var bottom = Stack(actions, true);
+        if (!Narrow) Divider(actions, 0);
+        var bottom = Narrow ? actions : Stack(actions, true);
         Shortcut(bottom, Icons.bs_printer, "Print settings", PrintSettings);
         Shortcut(bottom, Icons.bs_copy, "Copy device ID", () => Copy("Device fingerprint", data.Fingerprint));
     }
 
     private void ConnectionSummary(Profile data)
     {
-        var card = Card(9, 12);
-        var row = Stack(card, true);
+        var card = Card(9, 9);
+        var row = Narrow ? card : Stack(card, true);
         bool offline = network?.Available == false;
         var online = offline ? 0 : data.Servers.Count(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id) is { Failure: null });
         Metric(Icons.bs_server, "Servers online", Tab.Drives, () => online);
@@ -55,7 +55,7 @@ public sealed partial class MainActivity
             Divider(card, 6);
             var status = Stack(card, true);
             status.SetMinimumHeight(Dp(48));
-            Icon(status, Icons.bs_info, 17, 8, tint: Muted);
+            Icon(status, Icons.bs_info, 17, 8, tint: Amber);
             var failed = data.Servers.Count(s => Phone.Client.Catalogs.GetValueOrDefault(s.Id)?.Failure != null);
             var message = offline ? "Offline. Waiting for network." : failed switch
             {
@@ -70,20 +70,22 @@ public sealed partial class MainActivity
 
         void Metric(int icon, string label, Tab destination, Func<int> count)
         {
-            if (row.ChildCount > 0)
+            if (Narrow && row.ChildCount > 0) Divider(row, 0);
+            else if (row.ChildCount > 0)
             {
                 var line = new View(this);
                 line.SetBackgroundColor(Edge);
                 row.AddView(line, Math.Max(1, Dp(1) / 2), Dp(38));
             }
-            var cell = Expand(row);
+            var cell = Narrow ? Stack(row, true) : Expand(row);
             cell.SetMinimumHeight(Dp(54));
-            cell.SetGravity(GravityFlags.Center);
-            var value = Stack(cell, true);
-            value.SetGravity(GravityFlags.Center);
-            Icon(value, icon, 19, 7, tint: Muted);
-            var number = Label(value, "", 23, true);
-            Label(cell, Compact ? label.Replace(' ', '\n') : label, 12).Gravity = GravityFlags.Center;
+            if (!Narrow) cell.SetGravity(GravityFlags.Center);
+            var value = Narrow ? cell : Stack(cell, true);
+            if (!Narrow) value.SetGravity(GravityFlags.Center);
+            Icon(value, icon, 19, 7, tint: destination == Tab.Drives ? Blue : destination == Tab.VPN ? Mint : Violet);
+            if (Narrow) Label(cell, label, 14, true, true);
+            var number = Label(value, "", Narrow ? 18 : 23, true);
+            if (!Narrow) Label(cell, Compact ? label.Replace(' ', '\n') : label, 12).Gravity = GravityFlags.Center;
             Tappable(cell, label, () => Navigate(destination));
             int last = -1;
             void Update()
@@ -101,11 +103,20 @@ public sealed partial class MainActivity
 
     private void Shortcut(LinearLayout row, int icon, string title, Action action)
     {
-        var cell = Expand(row, true);
-        cell.SetMinimumHeight(Dp(49));
-        cell.SetPadding(Dp(4), Dp(4), Dp(4), Dp(4));
-        Icon(cell, icon, 19, 9, tint: Muted);
-        Label(cell, title, 14, true, true);
+        if (Narrow && row.ChildCount > 0) Divider(row, 0);
+        var right = !Narrow && row.ChildCount > 0;
+        if (right)
+        {
+            var line = new View(this);
+            line.SetBackgroundColor(Edge);
+            row.AddView(line, Math.Max(1, Dp(1) / 2), Dp(42));
+        }
+        var cell = Narrow ? Stack(row, true) : Expand(row, true);
+        cell.SetMinimumHeight(Dp(48));
+        cell.SetPadding(Dp(right ? 12 : 1), Dp(4), Dp(4), Dp(4));
+        var tone = icon == Icons.bs_folder ? Amber : icon == Icons.bs_copy ? Mint : icon == Icons.bs_printer ? Violet : Blue;
+        Icon(cell, icon, 18, 8, tint: tone);
+        Label(cell, title, 13, true, true);
         Tappable(cell, title, action);
     }
 
@@ -116,9 +127,6 @@ public sealed partial class MainActivity
             .Select(l => (Label: $"{d.Name}  /  {l.Name}", l.Document))).ToArray();
         if (locations.Length == 0) { Navigate(Tab.Drives); return; }
         if (locations.Length == 1) { Navigate(Tab.Drives, locations[0].Document); return; }
-        new AlertDialog.Builder(this)!.SetTitle("Browse files")!
-            .SetItems(locations.Select(l => l.Label).ToArray(), (_, e) =>
-                Guard(() => Navigate(Tab.Drives, locations[e.Which].Document)))!
-            .SetNegativeButton("Cancel", (_, _) => { })!.Show();
+        Choose("Browse files", locations.Select(l => l.Label).ToArray(), i => Navigate(Tab.Drives, locations[i].Document));
     }
 }

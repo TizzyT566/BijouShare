@@ -68,6 +68,7 @@ const deviceWorkspace = (() => {
   function section(kind, label, devices) {
     if (!devices.length)
       return `<section class="panel device-section"><div class="panel-title"><h2>${label}</h2><span>0</span></div><p class="device-empty">${kind === 'pending' ? 'No device requests.' : 'No approved devices.'}</p></section>`;
+    const online = new Set(state.connectedIds);
     const rows = devices.map(device => {
       const key = keyFor(kind, device), safeKey = escapeHtml(key);
       const open = expanded === key, pending = kind === 'pending';
@@ -77,13 +78,13 @@ const deviceWorkspace = (() => {
       const summary = pending ? '' : groups.length ? groups.slice(0, 2).join(', ') + (groups.length > 2 ? ' +' + (groups.length - 2) : '') : 'No groups';
       return `<article class="device-row" data-${pending ? 'pending' : 'device'}-id="${escapeHtml(device.id)}">
         <button type="button" id="device-name-${safeKey}" class="device-toggle" data-device-expand="${safeKey}" aria-expanded="${open}" ${open ? `aria-controls="device-panel-${safeKey}"` : ''} aria-labelledby="device-label-${safeKey}" aria-describedby="device-status-${safeKey}${summary ? ' device-groups-' + safeKey : ''}">
-          ${icon('chevron')}<strong id="device-label-${safeKey}">${escapeHtml(device.name)}${device.adopted ? ' · Adopted' : ''}</strong><span class="device-summary" id="device-groups-${safeKey}">${escapeHtml(summary)}</span>
-          <span class="pill ${status === 'Blocked' ? 'off' : ''}" id="device-status-${safeKey}">${status}</span>
+          ${icon('chevron')}${tile(pending ? 'devices' : 'monitor', status === 'Blocked' ? 'gray' : pending ? 'amber' : deviceTone(fingerprintOf(device)))}<strong id="device-label-${safeKey}"><bdi>${escapeHtml(device.name)}</bdi>${device.adopted ? ' · Adopted' : ''}<small class="mono">${escapeHtml(shortFingerprint(fingerprintOf(device)))}</small></strong><span class="device-summary" id="device-groups-${safeKey}" title="${escapeHtml(groups.join(', '))}">${escapeHtml(summary)}</span>
+          <span class="device-state" id="device-status-${safeKey}">${!pending && device.enabled && online.has(device.id) ? badge('Online') : badge(status, status === 'Blocked' ? 'red' : pending ? 'amber' : 'gray')}</span>
         </button>
         ${open ? editor(kind, device, key, getDraft(key, device)) : ''}
       </article>`;
     }).join('');
-    return `<section class="panel device-section"><div class="panel-title"><h2>${label}</h2><span>${devices.length}</span></div>${rows}</section>`;
+    return `<section class="panel device-section"><div class="panel-title"><h2>${label}<span class="count">${devices.length}</span></h2>${kind === 'pending' ? '' : `<a class="text-link" href="#groups">Manage groups${icon('arrow')}</a>`}</div>${rows}</section>`;
   }
 
   function renderPage() {
@@ -99,7 +100,7 @@ const deviceWorkspace = (() => {
     const hint = state.inviteOnly ? 'Invite-only enrollment is on. New devices need a valid invite link.' +
       (state.pendingDevices.some(device => !device.rejected) ? ' Devices with earlier requests can enroll using an invite.' : '')
       : 'Select a device to manage its access groups or review its request.';
-    return heading('Devices', hint) +
+    return heading('Devices', hint, pageActions(pageLink('settings/enrollment', 'settings', 'Enrollment settings'), newButton('Create invite', 'invites'))) +
       '<div class="device-workspace">' + section('pending', 'Device requests', state.pendingDevices) + section('approved', 'Approved devices', state.devices) + '</div>';
   }
 
@@ -165,7 +166,8 @@ const deviceWorkspace = (() => {
     if (!draft || !device || draft.busy || draft.fingerprint !== fingerprintOf(device)) return;
     const pending = kind === 'pending';
     if (pending && state.inviteOnly) return;
-    const groupIds = selectedGroups(device, draft).filter(group => !group.inherited).map(group => group.id);
+    const selected = selectedGroups(device, draft);
+    const groupIds = selected.filter(group => !group.inherited).map(group => group.id);
     const enabled = draft.enabled ?? device.enabled;
     const message = pending ? 'Device approved. It can connect on its next attempt.' : 'Device changes saved.';
     draft.busy = true;
@@ -194,14 +196,15 @@ const deviceWorkspace = (() => {
         state.devices.push({ id, name: device.name, fingerprint: draft.fingerprint, publicIdentity: draft.fingerprint, enabled: true, groupIds });
     } else {
       const current = state.devices.find(item => item.id === id);
-      if (current) Object.assign(current, { enabled, groupIds });
+      if (current) Object.assign(current, { enabled, groupIds: selected.map(group => group.id) });
     }
     drafts.delete(key);
     if (expanded === key) expanded = null;
-    render();
+    if (tab === 'devices') render();
+    else updateSidebar();
     const epoch = viewEpoch;
     try {
-      await reload();
+      await reload(false, 'devices');
       if (epoch === viewEpoch) toast(message);
     } catch (error) {
       if (epoch === viewEpoch) toast(message + ' Refresh failed. ' + error.message);

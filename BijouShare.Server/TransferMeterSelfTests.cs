@@ -29,6 +29,13 @@ internal static class TransferMeterSelfTests
             "Idle or sleeping devices lose stale graph samples and keep cumulative totals");
         Parallel.For(0, 4096, _ => { meter.AddRead(2); meter.AddWrite(3); });
         check(meter.Totals() == new TransferSample(35 + 8192, 59 + 12288), "Concurrent transfers preserve both byte counters");
+        second++;
+        check(meter.SnapshotAt(second, compactIdle: true).Samples[^1] == new TransferSample(8192, 12288),
+            "The first active second after an idle minute appears in the graph");
+        second += 59;
+        check(meter.SnapshotAt(second, compactIdle: true).Samples[0] == new TransferSample(8192, 12288) &&
+              meter.SnapshotAt(second + 1, compactIdle: true).Samples.Length == 0,
+            "The final sample expires only after its full minute on the graph");
 
         string path = Path.Combine(root, "test-transfer-totals.json");
         TransferLedger Open() => new(path, NullLogger.Instance);

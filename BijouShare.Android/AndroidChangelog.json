@@ -1,5 +1,81 @@
 [
   {
+    "version": "3.1.18",
+    "changes": [
+      "Headings, transfer statistics and file actions adjust to smaller screens and larger text.",
+      "Long choices wrap across lines, and you can scroll through prompts when the keyboard is open."
+    ]
+  },
+  {
+    "version": "3.1.17",
+    "changes": [
+      "The open folder refreshes when your device wakes or reconnects to the network.",
+      "Finishing an upload, rename or deletion no longer takes you away from the folder or page you're viewing."
+    ]
+  },
+  {
+    "version": "3.1.16",
+    "changes": [
+      "The new compact layout makes connection status, file transfers and sharing controls easier to scan.",
+      "Fixes a stall in two-way TCP services when an app temporarily stops reading while sending a reply."
+    ]
+  },
+  {
+    "version": "3.1.15",
+    "changes": [
+      "TCP services can send more data over longer links when memory is available. The relay releases confirmed data while the connection is idle and uses smaller buffers for short messages."
+    ]
+  },
+  {
+    "version": "3.1.14",
+    "changes": [
+      "Fixes a stall when both ends of a TCP connection send large bursts at once.",
+      "Buffers larger UDP bursts while connecting or renewing. One sender's socket error no longer stops the listener for other apps. Update the server and publishing device as well."
+    ]
+  },
+  {
+    "version": "3.1.13",
+    "changes": [
+      "Improves live video playback through shared network services when the two devices reconnect at different speeds. Update the server and the publishing device as well."
+    ]
+  },
+  {
+    "version": "3.1.12",
+    "changes": [
+      "Use up to 128 simultaneous connections across local network service listeners. Connection renewals are paced and busy transfers adapt their memory use. Update the server and publishing device to use the higher limit."
+    ]
+  },
+  {
+    "version": "3.1.11",
+    "changes": [
+      "Improves HTTP and HTTPS page loading through network services shared by another device. Update the server and the publishing client as well."
+    ]
+  },
+  {
+    "version": "3.1.10",
+    "changes": [
+      "Network services shared by another device now show the listener port configured on the server. Enabling a service suggests that port. Existing listeners keep their local ports."
+    ]
+  },
+  {
+    "version": "3.1.9",
+    "changes": [
+      "Before you disconnect, see which shared files, network services, VPNs and trusted Data Drop senders will be affected. Your local files stay on the device."
+    ]
+  },
+  {
+    "version": "3.1.8",
+    "changes": [
+      "Access files shared from a Windows PC even while its owner is signed out. The PC needs BijouShare Client 3.1.8 with background publishing active."
+    ]
+  },
+  {
+    "version": "3.1.7",
+    "changes": [
+      "Connect to BijouShare servers running on Windows 10 or Windows 11 with the same Android app. Existing connections and device identities stay the same."
+    ]
+  },
+  {
     "version": "3.1.6",
     "changes": [
       "Canceling the trusted device picker keeps your previous Data Drop acceptance setting.",

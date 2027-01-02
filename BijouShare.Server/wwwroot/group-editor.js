@@ -50,7 +50,7 @@ function ruleSummary(rule, editing) {
     <div><strong>${protocolLabel(row.protocol)}</strong> · <small>Source</small> ${escapeHtml(row.sourcePort ?? 'Any')} → <small>Destination</small> ${escapeHtml(row.destinationPort ?? 'Any')}</div>
     <div><span class="pill${row.enabled ? '' : ' off'}">${row.enabled ? 'Enabled' : 'Disabled'}</span> ${row.broadcast ? 'UDP broadcasts included' : 'Unicast only'}</div></li>`).join('');
   return `<section class="group-rule" aria-label="${escapeHtml(targetName(share))} permissions">
-    <div class="group-rule-heading"><h3>${icon(shareIcon(share.kind))}${escapeHtml(targetName(share))}${share.enabled ? '' : '<span class="pill off">Disabled</span>'}</h3>
+    <div class="group-rule-heading"><h3>${tile(shareIcon(share.kind),shareColor(share.kind))}${escapeHtml(targetName(share))}${share.enabled ? '' : '<span class="pill off">Disabled</span>'}</h3>
     <div class="group-actions">${groupButton('edit-rule', 'Edit rule', {ruleId: rule.id, disabled: editing})}${groupButton('delete-rule', 'Delete rule', {ruleId: rule.id, disabled: editing})}</div></div>
     <ul class="group-path-list">${fileRules}${networkRule}${printerRule}${dropRule}${vpnRules}</ul></section>`;
 }
@@ -193,7 +193,7 @@ function renderGroup(group) {
   }
   return `<fieldset class="group-entry" data-group-key="${id}"${edit?.busy ? ' disabled aria-busy="true"' : ''}><legend class="sr-only">${escapeHtml(group.name)}</legend>
     <div class="group-row">${edit?.kind === 'name' ? groupNameForm(edit, false) :
-      `<button type="button" class="group-toggle" data-group-action="toggle" aria-expanded="${open}" aria-controls="group-detail-${id}">${icon('chevron')}<strong>${escapeHtml(group.name)}</strong></button>`}
+      `<button type="button" class="group-toggle" data-group-action="toggle" aria-expanded="${open}" aria-controls="group-detail-${id}">${icon('chevron')}${admin ? tile('shield','amber') : tile('users',group.inherited ? 'violet' : 'blue')}<strong>${escapeHtml(group.name)}</strong></button>`}
     <span class="group-counts">${groupCount(members, 'device')} <span aria-hidden="true">·</span> ${admin ? 'Full control' : groupCount(rules.length, 'rule')}</span>
     ${group.inherited ? `<span class="group-permanent" title="${escapeHtml(group.inherited.parent)}">${icon('lock')}Parent · ${escapeHtml(group.inherited.parent.slice(0,8))}</span>` : admin ? `<span class="group-permanent">${icon('lock')}Permanent</span>` : `<div class="group-actions">${edit?.kind === 'name' ? '' : groupButton('rename', 'Rename', {disabled: Boolean(edit)})}${groupButton('delete-group', 'Delete', {disabled: Boolean(edit)})}</div>`}</div>
     <div class="group-detail" id="group-detail-${id}" ${open ? '' : 'hidden'}>${detail}</div>${groupError(edit)}</fieldset>`;
@@ -216,7 +216,7 @@ function renderGroupWorkspace() {
   const edit = groupEdits.get('new');
   return heading('Groups', 'Manage share access for each group. VPNs use allow lists. For other shares, matching denies take precedence.',
     groupButton('new', `${icon('plus')}Add group`, {style: 'primary', disabled: Boolean(edit)})) +
-    `<div class="panel group-workspace">${edit ? `<fieldset class="group-entry group-create" data-group-key="new"${edit.busy ? ' disabled aria-busy="true"' : ''}><legend class="sr-only">New group</legend>${groupNameForm(edit, true)}${groupError(edit)}</fieldset>` : ''}
+    `<div class="panel group-workspace"><div class="panel-title"><h2>Access groups<span class="count">${state.groups.length}</span></h2><a class="text-link" href="#devices">Manage devices${icon('arrow')}</a></div>${edit ? `<fieldset class="group-entry group-create" data-group-key="new"${edit.busy ? ' disabled aria-busy="true"' : ''}><legend class="sr-only">New group</legend>${groupNameForm(edit, true)}${groupError(edit)}</fieldset>` : ''}
     ${state.groups.map(renderGroup).join('')}</div>`;
 }
 
@@ -470,11 +470,13 @@ groupsContent.addEventListener('submit', async event => {
   groupEdits.delete(key);
   if (edit.kind === 'delete-group') expandedGroups.delete(key);
   else if (key === 'new' || edit.kind === 'rule') expandedGroups.add(savedKey);
+  const epoch = viewEpoch;
   try {
-    await reload();
+    if (!await reload(false, 'groups')) return;
     if (state && tab === 'groups') refreshGroupEditor(savedKey);
     toast(message);
   } catch (error) {
+    if (epoch !== viewEpoch) return;
     if (state && tab === 'groups') refreshGroupEditor(key);
     toast(`${message} Refresh to load the latest changes. ${error.message}`);
   }

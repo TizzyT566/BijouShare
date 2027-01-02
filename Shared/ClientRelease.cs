@@ -11,15 +11,33 @@ internal sealed record ClientRelease(Version Version, int Size, byte[] Digest)
     internal const int HeaderSize = 50;
     internal const int ManifestSize = HeaderSize + 3309;
     internal const string KeyFile = "ClientUpdate.pub", PackageFile = "ClientUpdate.msi", ManifestFile = "ClientUpdate.sig";
+    internal const string Win10PackageFile = "ClientUpdate.win10.msi", Win10ManifestFile = "ClientUpdate.win10.sig";
+#if BIJOU_WIN10
+    internal const UpdateTarget InstalledTarget = UpdateTarget.Windows10;
+    internal const string GetOperation = "GetWin10ClientUpdate", ReadOperation = "ReadWin10ClientUpdate";
+#else
+    internal const UpdateTarget InstalledTarget = UpdateTarget.Windows11;
+    internal const string GetOperation = "GetClientUpdate", ReadOperation = "ReadClientUpdate";
+#endif
     internal static readonly Version Current = Version.Parse(typeof(ClientRelease).Assembly.GetName().Version!.ToString(3));
 
-    internal static ClientRelease Verify(ReadOnlySpan<byte> manifest, ReadOnlySpan<byte> publicKey)
+    // Every client-side check, including the elevated service and boot-time
+    // recheck, pins the signed edition to the installed build.
+    internal static ClientRelease Verify(ReadOnlySpan<byte> manifest, ReadOnlySpan<byte> publicKey) =>
+        VerifyFor(manifest, publicKey, InstalledTarget);
+
+    internal static ClientRelease VerifyFor(ReadOnlySpan<byte> manifest, ReadOnlySpan<byte> publicKey, UpdateTarget target)
     {
+        ReadOnlySpan<byte> magic = target switch
+        {
+            UpdateTarget.Windows11 => "BSCU0001"u8,
+            UpdateTarget.Windows10 => "BSCU0010"u8,
+            _ => throw new ArgumentOutOfRangeException(nameof(target))
+        };
         if (manifest.Length != ManifestSize || publicKey.Length != 1952 ||
-            !manifest[..8].SequenceEqual("BSCU0001"u8))
+            !manifest[..8].SequenceEqual(magic))
             throw new InvalidDataException("Invalid client update manifest.");
-        using var signer = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey);
-        if (!signer.VerifyData(manifest[..HeaderSize], manifest[HeaderSize..]))
+        if (!ReleaseSignature.Verify(publicKey, manifest[..HeaderSize], manifest[HeaderSize..]))
             throw new CryptographicException("Untrusted client update.");
         var version = new Version(BinaryPrimitives.ReadUInt16BigEndian(manifest[8..]),
             BinaryPrimitives.ReadUInt16BigEndian(manifest[10..]),

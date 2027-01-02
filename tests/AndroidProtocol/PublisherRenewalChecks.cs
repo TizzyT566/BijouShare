@@ -33,10 +33,13 @@ internal sealed partial class PeerChecks
         var entry = new RemoteEntry("sample.bin", FileAttributes.Normal, sample.Length, now, now, now, Permission.None);
         var opens = 0;
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TcpClient? firstAttachment = null;
 
         async Task<(TcpClient, SecureTransport)> Connect(CancellationToken cancel)
         {
             var connection = await source.AuxiliaryAsync(cancel);
+            if (Volatile.Read(ref publisherReady) == 1)
+                Interlocked.CompareExchange(ref firstAttachment, connection.Item1, null);
             var offer = connection.Transport.Offer;
             sessions.TryAdd(offer.Id, offer.Policy.MaxAgeSeconds);
             return connection;
@@ -60,9 +63,16 @@ internal sealed partial class PeerChecks
         {
             var bytes = RandomNumberGenerator.GetBytes(length);
             var received = new byte[bytes.Length];
-            await from.WriteAsync(bytes, token);
-            await to.ReadExactlyAsync(received, token);
+            await Task.WhenAll(from.WriteAsync(bytes, token).AsTask(), to.ReadExactlyAsync(received, token).AsTask());
             if (!bytes.SequenceEqual(received)) throw new IOException("TCP relay lost, repeated or reordered data.");
+        }
+
+        async Task SendAndFinishAsync(NetworkStream outgoing, NetworkStream incoming, int length)
+        {
+            await ExchangeAsync(outgoing, incoming, length);
+            outgoing.Socket.Shutdown(SocketShutdown.Send);
+            if (await incoming.ReadAsync(new byte[1], token) != 0)
+                throw new IOException("Unexpected bytes after TCP half-close.");
         }
 
         Task<RpcResponse> Serve(Guid publication, RpcRequest request, CancellationToken cancel)
@@ -82,13 +92,14 @@ internal sealed partial class PeerChecks
         }
 
         Task? publisher = null, delivery = null;
+        using var publishing = CancellationTokenSource.CreateLinkedTokenSource(token);
         var elapsed = Stopwatch.StartNew();
         try
         {
             // Both primary connections renew automatically while the publishing socket is active.
             await PeerClient.PollAsync(source.Rpc, true, token);
             var recipient = (await PeerClient.PollAsync(consumer, false, token)).Peers.Single();
-            publisher = PeerClient.PublishAsync(Connect, [files, network], Serve, token, ConnectTarget,
+            publisher = PeerClient.PublishAsync(Connect, [files, network], Serve, publishing.Token, ConnectTarget,
                 ready: () => Interlocked.Increment(ref publisherReady));
             while (true)
             {
@@ -113,12 +124,44 @@ internal sealed partial class PeerChecks
             targetSocket.NoDelay = true;
             var local = consumerSocket.GetStream();
             var remote = targetSocket.GetStream();
+            // Interrupt the publisher data transport while a larger transfer
+            // is in flight. The small request in the other direction is still
+            // below the ACK interval and must not be delivered twice.
+            await Task.WhenAll(ExchangeAsync(local, remote, 101), ExchangeAsync(remote, local, 137));
+            var burst = RandomNumberGenerator.GetBytes(24 * 1024 * 1024 + 1);
+            var copy = new byte[burst.Length];
+            var sending = remote.WriteAsync(burst, token);
+            const int prefix = 1024 * 1024;
+            await local.ReadExactlyAsync(copy.AsMemory(0, prefix), token);
+            (firstAttachment ?? throw new IOException("Missing publisher data transport.")).Dispose();
+            await local.ReadExactlyAsync(copy.AsMemory(prefix), token);
+            await sending;
+            if (!copy.AsSpan().SequenceEqual(burst)) throw new IOException("Interrupted TCP burst was corrupted.");
+            await Task.WhenAll(ExchangeAsync(local, remote, 131073), ExchangeAsync(remote, local, 131079));
+            check(targetConnections == 1 && !listener.Pending(),
+                "An abrupt publisher transport loss recovers with no duplicated bytes or second target connection");
             using var serverSocket = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
             await serverSocket.ConnectAsync(serverListener.Address, serverListener.Port, token);
             using var serverTarget = await listener.AcceptTcpClientAsync(token);
             serverTarget.NoDelay = true;
             var serverLocal = serverSocket.GetStream();
             var serverRemote = serverTarget.GetStream();
+            // Some protocols finish a request with FIN before the other side
+            // generates a response. Hold both orientations across key changes.
+            using var requestClient = new TcpClient(AddressFamily.InterNetwork);
+            await requestClient.ConnectAsync(endpoint, token);
+            using var requestTarget = await listener.AcceptTcpClientAsync(token);
+            using var greetingClient = new TcpClient(AddressFamily.InterNetwork);
+            await greetingClient.ConnectAsync(endpoint, token);
+            using var greetingTarget = await listener.AcceptTcpClientAsync(token);
+            var request = requestClient.GetStream();
+            var response = requestTarget.GetStream();
+            var greeting = greetingTarget.GetStream();
+            var answer = greetingClient.GetStream();
+            await Task.WhenAll(SendAndFinishAsync(request, response, 8193),
+                SendAndFinishAsync(greeting, answer, 253));
+            var generationsAtFin = sessions.Count;
+            check(generationsAtFin == 1, "Both TCP half-closes reached their peers before renewal");
             delivery = PeerClient.SendAsync(consumer, recipient, entry.Name, input.Length, input, token);
             DropOffer? offer = null;
             int reads = 0;
@@ -156,7 +199,11 @@ internal sealed partial class PeerChecks
             } while (sessions.Count < 3 || elapsed.Elapsed < TimeSpan.FromSeconds(Math.Min(renewalAge * 2, 90)));
             check(opens == 1 && !closed.Task.IsCompleted && reads > 2 && !publisher.IsCompleted && publisherReady >= 3,
                 $"One publisher handle served {reads} reads across {sessions.Count} authenticated generations");
-            check(targetConnections == 2 && !listener.Pending(),
+            await Task.WhenAll(SendAndFinishAsync(response, request, 512 * 1024 + 1),
+                SendAndFinishAsync(answer, greeting, 512 * 1024 + 7));
+            check(sessions.Count >= generationsAtFin + 2,
+                "Half-closed TCP streams return complete replies and EOF in both directions after two publisher renewals");
+            check(targetConnections == 4 && !listener.Pending(),
                 "Both client and server TCP listeners kept their original target sockets across two publisher renewals");
             if (offer == null) throw new IOException("Data Drop never reached the recipient.");
             using var output = new MemoryStream();
@@ -167,6 +214,16 @@ internal sealed partial class PeerChecks
                 opened.Generation, token);
             await closed.Task.WaitAsync(token);
             check(true, "Close releases the original device handle after renewal");
+
+            // The consumer never sent FIN. Withdrawal must not signal a
+            // successful upload to an application that uses EOF for framing.
+            await ExchangeAsync(local, remote, 4097);
+            await publishing.CancelAsync();
+            var reset = false;
+            try { if (await remote.ReadAsync(new byte[1], token) != 0) throw new InvalidDataException("Unexpected upload data."); }
+            catch (IOException ex) when (ex.InnerException is SocketException
+                { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted }) { reset = true; }
+            check(reset, "Withdrawing an incomplete TCP upload resets the target instead of reporting clean EOF");
         }
         catch (Exception error)
         {

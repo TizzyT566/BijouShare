@@ -4,7 +4,7 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
 let state, csrf = '', busy = false, selectedRemoval = null, toastTimer;
 const shortServerId = id => id.slice(0, state?.folderIdLength ?? 8);
 let stateSequence = 0, polling = false, activeView = '', stateSignature, letterSignature, pendingSignature;
-let transferChart, stopTransfers;
+let transferChart, stopTransfers, performanceDirty = false;
 const driveViews = new Map();
 const accessKey = 'bijoushare.managementAccess';
 const launch = new URLSearchParams(location.hash.slice(1));
@@ -28,7 +28,7 @@ const descriptions = {
   ServerIdentityConflict: ['Server identity conflict', 'A shortened folder ID conflicts with another server. Access remains blocked.', 'blocked'],
   ServerUpgradeRequired: ['Server update required', 'This server needs an update before it can appear on the drive.', 'blocked'],
   AuthenticationFailed: ['Authentication failed', 'The server could not prove its identity. Check the endpoint with its administrator.', 'blocked'],
-  HybridUnavailable: ['Windows update required', 'This connection requires native Windows support for ML-KEM-768 and SHA3-256.', 'blocked'],
+  HybridUnavailable: ['Cryptography unavailable', 'ML-KEM-768 or SHA3-256 is unavailable. Check your Windows updates and install the BijouShare edition for your operating system.', 'blocked'],
   ConfigurationError: ['Configuration error', 'The client or server could not access its saved configuration. Check the service log and data directory.', 'blocked'],
   Disconnected: ['Offline', 'Its drive folder is temporarily hidden. Retrying automatically; other connected servers stay available.', ''],
   Waiting: ['Connecting', 'Waiting for an authenticated connection.', 'waiting']
@@ -86,6 +86,27 @@ function newDriveView(mountPoint) {
   panel.id = id;
   panel.dataset.mountPoint = mountPoint;
   panel.setAttribute('aria-labelledby', tab.id);
+  const connect = panel.querySelector('.show-connect');
+  const connection = panel.querySelector('.add-panel');
+  connection.id = id + '-connect';
+  connect.setAttribute('aria-controls', connection.id);
+  function showConnect(open, focus = true) {
+    if (!open) {
+      connection.querySelector('form').reset();
+      connection.querySelector('.server-error').textContent = '';
+    }
+    connection.hidden = !open;
+    connect.setAttribute('aria-expanded', String(open));
+    if (focus) (open ? connection.querySelector('[name="uri"]') : connect).focus();
+  }
+  connect.addEventListener('click', () => {
+    if (!connection.querySelector('form').inert) showConnect(connection.hidden);
+  });
+  connection.querySelector('.cancel-connect').addEventListener('click', () => showConnect(false));
+  connection.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); showConnect(false); }
+  });
+  panel.querySelector('.copy-drive').addEventListener('click', () => copyText(panel.querySelector('.drive-path'), 'Drive path'));
   const rename = panel.querySelector('.rename-drive');
   const form = panel.querySelector('.rename-drive-form');
   form.id = id + '-rename';
@@ -100,7 +121,7 @@ function newDriveView(mountPoint) {
       form.elements.name.select();
     } else rename.focus();
   }
-  rename.addEventListener('click', () => toggleRename(form.hidden));
+  rename.addEventListener('click', () => { if (!form.inert) toggleRename(form.hidden); });
   form.querySelector('.cancel-rename').addEventListener('click', () => toggleRename(false));
   form.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); toggleRename(false); }
@@ -127,7 +148,7 @@ function newDriveView(mountPoint) {
     });
   });
   $('#drive-panels').append(panel);
-  return {tab, label, panel, signature:'', routes:[]};
+  return {tab, label, panel, showConnect, signature:'', routes:[]};
 }
 
 function selectView(id, remember = true, reviewUpdate = false) {
@@ -139,7 +160,10 @@ function selectView(id, remember = true, reviewUpdate = false) {
     tab.setAttribute('aria-selected', String(selected));
     tab.tabIndex = selected ? 0 : -1;
     document.getElementById(panelId).hidden = !selected;
-    if (selected) $('#view-name').textContent = tab.getAttribute('aria-label') || tab.textContent.trim();
+    if (selected) {
+      $('#view-name').textContent = tab.getAttribute('aria-label') || tab.textContent.trim();
+      if (changed) tab.scrollIntoView({block:'nearest', inline:'nearest'});
+    }
   }
   $('#refresh').hidden = !id.startsWith('drive-');
   monitorTransfers(id === 'transfers');
@@ -151,6 +175,7 @@ function selectView(id, remember = true, reviewUpdate = false) {
   if (!$('#update-review').hidden) $('#update-ready').textContent = 'BijouShare ' + state.pendingUpdate + ' is ready';
   if (id === 'settings' && (changed || reviewUpdate)) void refreshUpdates(reviewUpdate);
   if (remember) history.replaceState(null, '', '#' + id);
+  if (changed && remember) window.scrollTo(0, 0);
 }
 
 function monitorTransfers(visible) {
@@ -176,7 +201,7 @@ function updateRoutes(view, servers) {
     const {route, pingMs} = servers[index];
     const timing = Number.isFinite(pingMs) && pingMs >= 0 ? pingMs + ' ms ping'
       : Number.isFinite(route?.setupMs) ? route.setupMs + ' ms setup' : '';
-    const text = route ? [route.type, timing].filter(Boolean).map(part => ' · ' + part).join('') : '';
+    const text = [route?.type, timing].filter(Boolean).join(' · ');
     if (node.textContent !== text) node.textContent = text;
   });
 }
@@ -185,8 +210,9 @@ function renderDrive(view, drive, servers) {
   const panel = view.panel;
   // Latency and route changes must not replace the user's selected fingerprint or focused actions.
   const signature = JSON.stringify([drive, servers.map(({pingMs, route, ...server}) => server),
-    state.mountPoint, state.drives.length, state.canOfferElevatedAccess]);
+    state.mountPoint, state.drives.length, state.deviceName, state.canOfferElevatedAccess]);
   if (signature === view.signature) return updateRoutes(view, servers);
+  if (!view.signature) view.showConnect(!servers.length, false);
   view.signature = signature;
   const name = drive.name ?? 'BijouShare';
   const title = name + ' (' + drive.mountPoint.slice(0, 2) + ')';
@@ -194,8 +220,13 @@ function renderDrive(view, drive, servers) {
   view.tab.title = title;
   view.tab.setAttribute('aria-label', title);
   panel.querySelector('.drive-title').textContent = title;
-  panel.querySelector('.drive-status').textContent = drive.error ? 'Mount needs attention' : drive.mounted ? 'Mounted in File Explorer' : 'Mounting…';
-  panel.querySelector('.mount-icon').className = 'mount-icon bi bi-' + (drive.error ? 'alert' : drive.mounted ? 'check' : 'clock');
+  panel.querySelector('.drive-name').textContent = name;
+  panel.querySelector('.drive-path').textContent = drive.mountPoint;
+  panel.querySelector('.drive-status').textContent = drive.error ? 'Check your drive settings.' :
+    drive.mounted ? 'Mounted in File Explorer on ' + state.deviceName + '.' : 'Preparing the drive in File Explorer…';
+  const mount = panel.querySelector('.mount-state');
+  mount.className = 'mount-state ui-badge ' + (drive.error ? 'red' : drive.mounted ? 'mint' : 'amber');
+  mount.textContent = drive.error ? 'Mount needs attention' : drive.mounted ? 'Mounted' : 'Mounting';
   const notice = panel.querySelector('.drive-notice');
   notice.hidden = !drive.error;
   notice.textContent = drive.error || '';
@@ -205,8 +236,12 @@ function renderDrive(view, drive, servers) {
   const enabled = drive.elevatedAccess === 'Enabled';
   const saved = drive.elevatedAccessSaved;
   elevated.hidden = !(saved || (state.canOfferElevatedAccess && drive.mounted));
+  panel.querySelector('.elevated-row').hidden = elevated.hidden;
+  if (pending) elevated.removeAttribute('aria-pressed');
+  else elevated.setAttribute('aria-pressed', String(Boolean(enabled || saved)));
   elevated.dataset.action = pending || enabled || saved ? 'disable' : 'enable';
   elevated.textContent = pending ? 'Cancel request' : enabled || saved ? 'Turn off elevated access' : 'Allow elevated apps';
+  elevated.title = elevated.textContent;
   elevatedStatus.hidden = elevated.hidden;
   elevatedStatus.textContent = drive.elevatedError || (pending ? 'Waiting for Windows approval…' :
     enabled ? (drive.explorerElevation ? 'Elevated apps can use this drive. Access is restored when you sign in again.' :
@@ -214,18 +249,20 @@ function renderDrive(view, drive, servers) {
     saved ? (drive.mounted ? 'Restoring saved elevated access for this Windows account…' : 'Approval saved. Access will resume when the drive mounts.') :
     'Allow elevated apps under your Windows account to use this drive after restart. Windows will ask for approval.');
   const connected = servers.filter(server => server.connected).length;
-  panel.querySelector('.count').textContent = connected + (connected === 1 ? ' server connected' : ' servers connected');
-  panel.querySelector('.server-total').textContent = String(servers.length);
+  const count = panel.querySelector('.count');
+  count.className = 'count ui-badge ' + (connected ? 'mint' : 'gray');
+  count.textContent = `${connected} of ${servers.length} connected`;
   const linkTarget = panel.querySelector('.link-target');
   linkTarget.hidden = state.drives.length < 2;
   linkTarget.textContent = state.drives.length < 2 ? '' : 'Links opened outside this page target drive ' + state.mountPoint.slice(0, 2) + ' after you confirm.';
   panel.querySelector('.remove-drive').disabled = servers.length > 0;
-  panel.querySelector('.remove-help').textContent = servers.length ? 'Disconnect the servers on this drive before removing it.' : '';
+  panel.querySelector('.remove-help').textContent = servers.length ? 'Disconnect all servers to remove this drive.' : '';
   const list = panel.querySelector('.server-list');
+  const firstRender = !list.childElementCount;
   const openDetails = new Set([...list.querySelectorAll('.server-card details[open]')].map(details => {
     const card = details.closest('.server-card'); return `${card.dataset.host}\n${card.dataset.port}`;
   }));
-  const actions = ['[data-remove]', '[data-restore-children]', '[data-copy-path]', 'summary'];
+  const actions = ['[data-copy-fingerprint]', '[data-remove]', '[data-restore-children]', '[data-copy-path]', 'summary'];
   const focusedControl = list.contains(document.activeElement) ? document.activeElement.closest(actions.join(',')) : null;
   const focusedCard = focusedControl?.closest('.server-card');
   const focusedKey = focusedCard ? `${focusedCard.dataset.host}\n${focusedCard.dataset.port}` : null;
@@ -238,24 +275,42 @@ function renderDrive(view, drive, servers) {
     const endpointAttributes = `data-host="${escapeHtml(server.host)}" data-port="${server.port}"`;
     const folder = server.folderName ? `<div class="folder"><span class="bi bi-folder" aria-hidden="true"></span>
       <code>${escapeHtml(drive.mountPoint)}${escapeHtml(server.folderName)}\\</code>
-      <button type="button" data-copy-path title="Copy folder path" aria-label="Copy folder path for ${escapeHtml(server.serverName || server.host)}"><span class="bi bi-copy" aria-hidden="true"></span></button>
+      <button type="button" class="quiet icon-button" data-copy-path title="Copy folder path" aria-label="Copy folder path for ${escapeHtml(server.serverName || server.host)}"><span class="bi bi-copy" aria-hidden="true"></span></button>
       ${server.connected ? '' : '<span class="folder-note">Available when connected</span>'}</div>` : '';
-    const trustDetails = server.trustedServerId ? `<details${openDetails.has(`${server.host}\n${server.port}`) ? ' open' : ''}><summary>${server.connected ? 'Verified server fingerprint' : 'Server fingerprint from link'}</summary><p class="server-digest">${escapeHtml(server.trustedServerId)}</p></details>` : '';
-    const icon = {connected:'check', waiting:'clock', blocked:'alert'}[style] || 'network';
+    const expanded = openDetails.has(`${server.host}\n${server.port}`) || (firstRender && servers.length === 1);
+    const trustDetails = server.trustedServerId ? `<details${expanded ? ' open' : ''}>
+      <summary>${server.connected ? 'Verified server fingerprint' : 'Server fingerprint from link'}</summary>
+      <div class="folder"><code class="server-digest">${escapeHtml(server.trustedServerId)}</code>
+      <button type="button" data-copy-fingerprint class="quiet icon-button" title="Copy fingerprint" aria-label="Copy server fingerprint"><span class="bi bi-copy" aria-hidden="true"></span></button></div>
+    </details>` : '';
+    const tone = {connected:'mint', waiting:'amber', blocked:'red'}[style] || 'gray';
     return `<article class="server-card" ${endpointAttributes}>
-      <span class="server-icon"><span class="bi bi-server" aria-hidden="true"></span></span>
-      <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint">${escapeHtml(origin)}<span data-route></span></p></div>
-      <span class="status ${style}"><span class="bi bi-${icon}" aria-hidden="true"></span>${label}</span>
-      <div class="server-info">${folder}${detail ? `<p class="server-description">${escapeHtml(detail)}</p>` : ''}
-        <div class="server-actions">${trustDetails}${server.hiddenChildren ? `<button type="button" data-restore-children ${endpointAttributes}>Restore linked servers (${server.hiddenChildren})</button>` : ''}
-          <button type="button" data-remove ${endpointAttributes} aria-label="Disconnect ${escapeHtml(server.serverName || server.host)}">Disconnect</button></div>
-      </div></article>`;
-  }).join('') : '<div class="empty"><span class="tile"><span class="bi bi-server" aria-hidden="true"></span></span><div><strong>No servers on this drive</strong><p>Connect a server to see its folders in File Explorer.</p></div></div>';
+      <div class="server-heading">
+        <div class="item"><span class="ui-tile ${tone}"><span class="bi bi-server" aria-hidden="true"></span></span>
+          <div class="server-identity"><h3>${escapeHtml(server.serverName || server.host)}</h3><p class="server-endpoint muted">${escapeHtml(origin)}</p></div></div>
+        <div class="server-actions">
+          <span data-route aria-live="off"></span>
+          <span class="ui-badge status ${tone} ${style}">${label}</span>
+          <button type="button" data-remove ${endpointAttributes} aria-label="Disconnect ${escapeHtml(server.serverName || server.host)}">Disconnect</button>
+        </div>
+      </div>
+      ${detail ? `<p class="server-description">${escapeHtml(detail)}</p>` : ''}
+      <div class="server-info">${folder}${trustDetails}${server.hiddenChildren ? `<button type="button" data-restore-children ${endpointAttributes}>Restore linked servers (${server.hiddenChildren})</button>` : ''}</div>
+      </article>`;
+  }).join('') : '<div class="empty item"><span class="ui-tile blue"><span class="bi bi-server" aria-hidden="true"></span></span><div><strong>No servers on this drive</strong><p>Connect a server to see its folders in File Explorer.</p></div></div>';
   view.routes = list.querySelectorAll('[data-route]');
   updateRoutes(view, servers);
   if (focusedKey) [...list.querySelectorAll('.server-card')]
     .find(card => `${card.dataset.host}\n${card.dataset.port}` === focusedKey)?.querySelector(focusSelector)?.focus({preventScroll:true});
 }
+
+function previewDrive() {
+  const name = $('#new-drive-name').value.trim() || 'Drive name';
+  const letter = $('#new-letter').value.slice(0, 2);
+  $('#drive-preview-name').textContent = letter ? `${name} (${letter})` : name;
+}
+$('#new-drive-name').addEventListener('input', previewDrive);
+$('#new-letter').addEventListener('change', previewDrive);
 
 function renderAddDrive() {
   const available = state.availableDriveLetters;
@@ -265,6 +320,7 @@ function renderAddDrive() {
     letterSignature = signature;
     const chosen = select.value;
     select.replaceChildren(...available.map(letter => new Option(letter, letter)));
+    if (!available.length) select.add(new Option('No letters available', ''));
     if (available.includes(chosen)) select.value = chosen;
   }
   select.disabled = !available.length;
@@ -272,7 +328,11 @@ function renderAddDrive() {
   $('#letter-help').hidden = available.length > 0;
   $('#add-title').textContent = state.drives.length ? 'Add a drive' : 'Add your first drive';
 
+  previewDrive();
   const pending = state.servers.filter(server => !server.mountPoint);
+  $('#drive-preview-hint').textContent = pending.length
+    ? 'Servers without a drive will appear on your first drive.'
+    : 'After adding this drive, connect a server to see its shared folders.';
   $('#pending').hidden = !pending.length;
   const endpoints = JSON.stringify(pending.map(({host, port, parentId, serverName}) => [host, port, parentId, serverName]));
   if (endpoints === pendingSignature) return;
@@ -327,9 +387,14 @@ function render(next) {
     return;
   }
   $('#sidebar-name').textContent = state.deviceName;
-  $('#device-id').textContent = state.deviceId;
-  if (state.performance)
-    syncPerformance(!previous?.setupComplete || JSON.stringify(previous.performance) !== JSON.stringify(state.performance));
+  $('.profile').title = state.deviceName + ' · Device settings';
+  if ($('#device-id').textContent !== state.deviceId) $('#device-id').textContent = state.deviceId;
+  if (state.performance) {
+    const changed = JSON.stringify(previous?.performance) !== JSON.stringify(state.performance);
+    if (previous?.setupComplete && changed && performanceDirty && !$('#performance-form').inert)
+      $('#performance-conflict').hidden = false;
+    syncPerformance(!previous?.setupComplete || (changed && !performanceDirty));
+  }
   document.title = state.deviceName + ' · BijouShare';
   if (!previous?.setupComplete || $('#device-name').value === previous.deviceName)
     $('#device-name').value = state.deviceName;
@@ -421,19 +486,31 @@ function toast(message) {
   $('#toast').hidden = false;
   toastTimer = setTimeout(() => {$('#toast').hidden = true;}, 5500);
 }
+// Lock only the submitted form. The rest of the console remains usable during a slow save.
+function setSaving(form, saving) {
+  if (!form) return;
+  form.inert = saving;
+  if (saving) form.setAttribute('aria-busy', 'true');
+  else form.removeAttribute('aria-busy');
+}
 async function submit(button, errorElement, operation) {
-  if (busy) return;
+  if (busy) { toast('Another change is in progress. Try again when it finishes.'); return; }
   busy = true;
   stateSequence++;
+  const form = button.form;
+  setSaving(form, true);
   const dialog = button.closest('dialog');
   const controls = dialog ? dialog.querySelectorAll('button:enabled') : [button];
   dialog?.setAttribute('aria-busy', 'true');
   for (const control of controls) control.disabled = true;
   errorElement.textContent = '';
   try {await operation();}
-  catch (error) {errorElement.textContent = error.message;}
-  finally {
-    for (const control of controls) control.disabled = false;
+  catch (error) {
+    errorElement.textContent = error.message;
+    if (errorElement.closest('[hidden]')) toast(error.message);
+  } finally {
+    setSaving(form, false);
+    for (const control of controls) control.disabled = control.dataset.unavailable === 'true';
     dialog?.removeAttribute('aria-busy');
     if (dialog === linkDialog) checkLinkExpiry();
     if (state?.setupComplete) $('#add-drive-button').disabled = !state.availableDriveLetters.length;
@@ -450,6 +527,12 @@ syncTabOrientation();
 $('#sidebar-tabs').addEventListener('click', event => {
   const tab = event.target.closest('[role="tab"]');
   if (tab) selectView(tab.getAttribute('aria-controls'));
+});
+$('#dashboard').addEventListener('click', event => {
+  const button = event.target.closest('button[data-view]');
+  if (!button) return;
+  selectView(button.dataset.view);
+  document.getElementById('tab-' + activeView).focus();
 });
 $('#sidebar-tabs').addEventListener('keydown', event => {
   const tabs = [...$('#sidebar-tabs').querySelectorAll('[role="tab"]')];
@@ -531,7 +614,7 @@ function showChangelog(info) {
     else {
       const details = document.createElement('details');
       const summary = document.createElement('summary');
-      summary.textContent = 'Also included from ' + release.version + ' · ' + release.changes[0].title;
+      summary.textContent = 'Also included from ' + release.version;
       details.append(summary, list);
       history.append(details);
     }
@@ -539,6 +622,7 @@ function showChangelog(info) {
 }
 function showUpdates(info) {
   const toggle = $('#update-toggle');
+  toggle.dataset.unavailable = String(!info.available);
   toggle.disabled = !info.available;
   toggle.setAttribute('aria-checked', String(info.enabled));
   toggle.textContent = info.enabled ? 'On' : 'Off';
@@ -546,7 +630,7 @@ function showUpdates(info) {
   const install = $('#update-install');
   install.dataset.version = info.pending || '';
   $('#update-actions').hidden = install.hidden = !info.available || !info.enabled || !info.pending;
-  $('#update-status').textContent = !info.available ? 'Requires the installed client and Windows ML-DSA support.' :
+  $('#update-status').textContent = !info.available ? info.unavailableReason || 'Automatic updates are unavailable.' :
     !info.enabled ? 'Automatic downloads and installation are paused.' :
     [info.pending && 'Version ' + info.pending + ' is ready for the next Windows restart.', info.progress]
       .filter(Boolean).join(' ') || 'Waiting for a newer signed release from a connected server.';
@@ -602,6 +686,7 @@ function performanceValues() {
 function syncPerformance(reset = false) {
   const saved = state.performance;
   if (reset) {
+    $('#performance-conflict').hidden = true;
     $('#disk-cache').checked = saved.diskCache;
     $('#cache-folder').value = saved.folder;
     $('#cache-limit').value = saved.limitMiB;
@@ -617,9 +702,16 @@ function syncPerformance(reset = false) {
   showCacheUsage($('#disk-usage'), sameCache && saved.diskCache && state.cacheUsage, saved.limitMiB);
   const button = $('#performance-form button');
   const unchanged = sameCache && edit.prefetch === saved.prefetch;
+  performanceDirty = !unchanged;
+  if (unchanged) $('#performance-conflict').hidden = true;
   button.disabled = button.form.inert || (unchanged && !unavailable);
   button.textContent = unavailable && unchanged ? 'Retry disk cache' : 'Save file settings';
 }
+$('#reload-performance').addEventListener('click', () => {
+  syncPerformance(true);
+  $('#performance-error').textContent = '';
+  $('#disk-cache').focus();
+});
 $('#performance-form').addEventListener('input', () => {
   $('#performance-error').textContent = '';
   syncPerformance();
@@ -630,12 +722,9 @@ $('#performance-form').addEventListener('submit', async event => {
   if (busy || form.querySelector('button').disabled) return;
   const enablePrefetch = settings.prefetch && !state.performance.prefetch;
   await submit(form.querySelector('button'), $('#performance-error'), async () => {
-    form.inert = true;
-    try {
-      render(await api('/performance', 'PUT', settings));
-      syncPerformance(true);
-      toast(enablePrefetch ? 'File settings saved. Reopen files to use prefetching.' : 'File settings saved.');
-    } finally { form.inert = false; }
+    render(await api('/performance', 'PUT', settings));
+    syncPerformance(true);
+    toast(enablePrefetch ? 'File settings saved. Reopen files to use prefetching.' : 'File settings saved.');
   });
   syncPerformance();
 });
@@ -655,21 +744,18 @@ $('#add-drive').addEventListener('submit', async event => {
   await submit($('#add-drive-button'), $('#drives-error'), async () => {
     render(await api('/drives', 'POST', {mountPoint, name:$('#new-drive-name').value}));
     $('#new-drive-name').value = '';
+    previewDrive();
     const view = driveViews.get(mountPoint);
-    if (view) {
+    if (view && activeView === 'add') {
       selectView(view.panel.id);
       view.tab.focus();
     }
     toast('Drive ' + mountPoint.slice(0, 2) + ' added.');
   });
 });
-$('#pending-list').addEventListener('click', async event => {
+$('#pending-list').addEventListener('click', event => {
   const button = event.target.closest('button[data-host]');
-  if (!button) return;
-  await submit(button, $('#pending-error'), async () => {
-    render(await api('/servers/remove', 'POST', {host:button.dataset.host, port:Number(button.dataset.port)}));
-    toast('Server disconnected.');
-  });
+  if (button) confirmServerRemoval(button);
 });
 $('#drive-panels').addEventListener('submit', async event => {
   if (!event.target.matches('.connect-form')) return;
@@ -677,12 +763,12 @@ $('#drive-panels').addEventListener('submit', async event => {
   const form = event.target;
   const panel = form.closest('.drive-panel');
   const input = form.elements.uri;
-  await submit(form.querySelector('button'), form.querySelector('.server-error'), async () => {
+  await submit(form.querySelector('[type=submit]'), form.querySelector('.server-error'), async () => {
     const uri = input.value.trim();
     const next = await api('/servers', 'POST', {uri, mountPoint:panel.dataset.mountPoint});
     toast('Server saved. Checking the connection…');
     render(next);
-    form.reset();
+    driveViews.get(panel.dataset.mountPoint)?.showConnect(false, activeView === panel.id);
   });
 });
 $('#drive-panels').addEventListener('click', async event => {
@@ -690,12 +776,16 @@ $('#drive-panels').addEventListener('click', async event => {
   if (!panel) return;
   const copy = event.target.closest('[data-copy-path]');
   if (copy) return copyText(copy.closest('.folder').querySelector('code'), 'Folder path');
+  const key = event.target.closest('[data-copy-fingerprint]');
+  if (key) return copyText(key.closest('.folder').querySelector('code'), 'Server fingerprint');
   const removeDrive = event.target.closest('.remove-drive');
   if (removeDrive) {
     await submit(removeDrive, panel.querySelector('.remove-drive-error'), async () => {
       render(await api('/drives/remove', 'POST', {mountPoint:panel.dataset.mountPoint}));
-      selectView(activeView);
-      document.getElementById('tab-' + activeView).focus();
+      if (!document.activeElement || document.activeElement === document.body) {
+        selectView(activeView);
+        document.getElementById('tab-' + activeView).focus();
+      }
       toast('Drive removed.');
     });
     return;
@@ -709,13 +799,22 @@ $('#drive-panels').addEventListener('click', async event => {
     return;
   }
   const removeServer = event.target.closest('[data-remove]');
-  if (!removeServer) return;
-  selectedRemoval = {host:removeServer.dataset.host, port:Number(removeServer.dataset.port), mountPoint:panel.dataset.mountPoint};
-  $('#remove-name').textContent = removeServer.closest('.server-card').querySelector('h3').textContent;
+  if (removeServer) confirmServerRemoval(removeServer, panel.dataset.mountPoint);
+});
+function confirmServerRemoval(button, mountPoint = '') {
+  const server = state.servers.find(s => (s.mountPoint || '') === mountPoint &&
+    s.host === button.dataset.host && s.port === Number(button.dataset.port));
+  if (!server) return;
+  const otherConnection = state.servers.some(s => s !== server && s.trustedServerId === server.trustedServerId);
+  selectedRemoval = {host:server.host, port:server.port, mountPoint:mountPoint || undefined};
+  $('#remove-name').textContent = mountPoint + (server.folderName || server.serverName || server.host + ':' + server.port);
+  $('#remove-detail').textContent = (mountPoint ? 'This removes the folder from this drive and closes its open files. ' : '') +
+    (otherConnection ? 'Your other connection keeps your published shares, VPN memberships and trusted Data Drop senders.' :
+      'Your account will stop sharing items through this server and forget its VPN memberships and trusted Data Drop senders. Your local files and device approval stay intact.');
   $('#remove-error').textContent = '';
   $('#remove-dialog').showModal();
   $('#cancel-remove').focus();
-});
+}
 $('#cancel-remove').addEventListener('click', () => $('#remove-dialog').close());
 $('#remove-dialog').addEventListener('close', () => {selectedRemoval = null;});
 $('#confirm-remove').addEventListener('click', async () => {

@@ -8,6 +8,20 @@ namespace BijouShare.Client;
 
 internal static class NetworkListenerSelfTests
 {
+    private static UdpClient OccupyUdpOnly()
+    {
+        // A UDP-assigned ephemeral port may already be occupied or excluded
+        // for TCP. Establish that TCP can bind before testing its rollback.
+        for (int attempt = 0; attempt < 32; attempt++)
+        {
+            using var tcp = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
+            tcp.Start();
+            try { return new UdpClient((IPEndPoint)tcp.LocalEndpoint); }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied) { }
+        }
+        throw new IOException("No shared TCP/UDP loopback test port is available.");
+    }
+
     internal static void Run(Action<bool, string> check)
     {
         CheckRelayRecovery(check);
@@ -23,8 +37,13 @@ internal static class NetworkListenerSelfTests
             var service = new NetworkServiceDescriptor(Guid.NewGuid(), "Test service", NetworkServiceProtocol.Both, 9, NetworkServiceAccess.Both);
             using var routes = new DriveConnections(settings, NullLoggerFactory.Instance);
             bool allow = false;
-            IDisposable Guard(int port, NetworkServiceProtocol protocol) => allow ? new CancellationTokenSource()
-                : throw new IOException("Windows could not protect this test listener.");
+            int reservations = 0;
+            IDisposable Guard(int port, NetworkServiceProtocol protocol)
+            {
+                if (!allow) throw new IOException("Windows could not protect this test listener.");
+                reservations++;
+                return new CancellationTokenSource();
+            }
             using var manager = new NetworkServices(settings, routes, NullLoggerFactory.Instance, Guard);
             manager.ApplyCatalog(endpoint, [service], null);
             var alias = new ServerEndpoint { TrustedServerId = id, Host = "localhost", Port = 1 };
@@ -36,7 +55,7 @@ internal static class NetworkListenerSelfTests
                 catch (ArgumentException ex) { return ex.Message.Contains(message, StringComparison.OrdinalIgnoreCase); }
             }
             check(Reject(0, "65535") && Reject(65536, "65535"), "Network listeners reject local ports outside the TCP/UDP range");
-            using var occupied = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            using var occupied = OccupyUdpOnly();
             int port = ((IPEndPoint)occupied.Client.LocalEndPoint!).Port;
             check(Reject(port, "protect"), "Local listeners fail closed when per-user protection is unavailable");
             allow = true;
@@ -50,6 +69,12 @@ internal static class NetworkListenerSelfTests
                 var saved = ClientSettings.Load(path);
                 check(saved.NetworkListenerSnapshot().Single().LocalPort == port,
                     "A listener's fingerprint, share and port persist in its Windows profile");
+                int before = reservations;
+                manager.ApplyCatalog(endpoint, [service with { Port = 18080 }], null);
+                var updated = JsonSerializer.SerializeToElement(manager.Snapshot(), Wire.Json).GetProperty("services")[0];
+                check(updated.GetProperty("suggestedPort").GetInt32() == 18080 && updated.GetProperty("localPort").GetInt32() == port &&
+                    updated.GetProperty("listening").GetBoolean() && reservations == before,
+                    "A new suggested port is visible without rebinding the active listener");
                 manager.ApplyCatalog(endpoint, [], "Offline");
                 bool Listening(NetworkServices source) => JsonSerializer.SerializeToElement(source.Snapshot(), Wire.Json)
                     .GetProperty("services")[0].GetProperty("listening").GetBoolean();
@@ -101,6 +126,14 @@ internal static class NetworkListenerSelfTests
             !NetworkServiceListener.IsTransient(new InvalidDataException()),
             "Relay recovery retries generation races and busy servers but stops on expired tickets, denials and malformed records");
 
+        check(!RelayChannel.WindowFull(1023, 1023 * 2048, 0, true) && RelayChannel.WindowFull(1024, 1024 * 2048, 0, true) &&
+            !RelayChannel.WindowFull(63, 63 * 65536, 0, false) && RelayChannel.WindowFull(64, 4 << 20, 0, false) &&
+            !RelayChannel.WindowFull(64, 4 << 20, 0, true) && RelayChannel.WindowFull(256, 16 << 20, 0, true) &&
+            RelayChannel.WindowFull(64, 4 << 20, 64 << 20, true),
+            "Only confirmed TCP streams can grow beyond 4 MiB, within record, per-stream and shared limits");
+        check(!RelayChannel.WindowFull(7, 7 * 65536, long.MaxValue, true) && RelayChannel.WindowFull(8, 8 * 65536, long.MaxValue, true) &&
+            !RelayChannel.WindowFull(8, 8 * 4096, long.MaxValue, true) && RelayChannel.WindowFull(64, 64 * 32, long.MaxValue, true),
+            "TCP senders retain a full acknowledgement interval when aggregate replay buffers are busy");
         using var queue = new RelayDatagramQueue();
         bool ordered = true;
         for (var i = 0; i < RelayDatagramQueue.MaxPackets; i++)

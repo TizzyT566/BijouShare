@@ -31,7 +31,7 @@ function bindApplications() {
       other ? 'Resume when ' + esc(other.plan.settings.name) + ' starts' :
       processId ? 'PID ' + processId + ' · Started ' + time(started) : '';
     return `<section class="panel" data-application-id="${plan.id}">
-      <div class="panel-title"><h2>${icon('terminal')}${esc(app.name)}</h2><span class="pill${processId ? '' : ' off'}">${status}</span></div>
+      <div class="panel-title"><h2>${tile('terminal', processId ? 'blue' : 'gray')}${esc(app.name)}</h2>${badge(status, processId ? 'mint' : row.error ? 'red' : 'amber')}</div>
       <div class="panel-body">
         <div class="mono">${esc(app.executable)}</div>
         <p class="hint">${esc(policies[app.exitPolicy])} · ${app.enforceSingle ? 'Stop duplicate instances' : 'Report duplicates'}
@@ -49,10 +49,21 @@ function bindApplications() {
   }
 
   function show() {
+    const active = document.activeElement?.closest('[data-application]');
+    const id = active?.closest('[data-application-id]')?.dataset.applicationId;
     editing = false;
     add.disabled = false;
-    list.innerHTML = rows.length ? rows.map(card).join('') :
+    list.innerHTML = rows.length ? metrics([
+      [null,'play','mint','Running', rows.filter(row => row.processId).length],
+      [null,'clock','amber','Waiting or paused',rows.filter(row => !row.processId && !row.error).length],
+      [null,'shield','blue','Hashes recorded',rows.filter(row => row.plan.settings.hash).length],
+      [null,'refresh','violet','Automatic restarts',rows.reduce((total,row) => total + row.restarts, 0)]
+    ]) + rows.map(card).join('') :
       `<section class="panel">${empty('No applications configured', 'Add a trusted local executable to start it with BijouShare.')}</section>`;
+    if (id) {
+      const card = list.querySelector(`[data-application-id="${CSS.escape(id)}"]`);
+      card?.querySelector(`[data-application="${active.dataset.application}"]`)?.focus({preventScroll:true});
+    }
   }
 
   function form(title, fields, submit) {
@@ -99,7 +110,7 @@ function bindApplications() {
     const plan = row?.plan, app = plan?.settings;
     let pinned = app?.hash ?? '';
     const view = form(app ? 'Edit ' + app.name : 'Add application', `
-      <label>Application name<input name="name" maxlength="100" required value="${esc(app?.name)}"></label>
+      <div class="application-edit"><div><h3>Launch settings</h3><label>Application name<input name="name" maxlength="100" required value="${esc(app?.name)}"></label>
       <label>Local executable<input name="executable" required maxlength="2048" spellcheck="false"
         placeholder="D:\\Apps\\Example\\Server.exe" value="${esc(app?.executable)}"></label>
       <p class="hint">Use a trusted directory that other users and shared devices cannot change. Verification covers the executable only.</p>
@@ -107,7 +118,7 @@ function bindApplications() {
       <p class="hint" id="application-review"></p>
       <label>Launch arguments<input name="arguments" maxlength="4096" spellcheck="false" value="${esc(app?.arguments)}"></label>
       <p class="hint">Enter arguments only. Avoid passwords and tokens in command lines.</p>
-      <div class="application-pair">
+      </div><div><h3>Process control</h3><div class="application-pair">
         <label>After saving<select name="mode">${options({run: row?.processId ? 'Restart now' : 'Start now', startup: 'Start on next server launch', stopped: 'Keep stopped'},
           plan?.mode === 'startup' ? 'startup' : plan && plan.mode !== 'run' ? 'stopped' : 'run')}</select></label>
         <label>When it exits<select name="exitPolicy">${options(policies, app?.exitPolicy ?? 'startup')}</select></label>
@@ -119,7 +130,7 @@ function bindApplications() {
       </div>
       <label class="check"><input name="enforce" type="checkbox"${app?.enforceSingle ? ' checked' : ''}>Stop other instances of this executable</label>
       <p class="hint">Only matching desktop instances under the server account are eligible. This can interrupt work in other windows of the same application.</p>
-      <label id="application-confirm" class="check"><input name="trust" type="checkbox" required>I trust this executable and its SHA3-256 hash.</label>`,
+      <label id="application-confirm" class="check"><input name="trust" type="checkbox" required>I trust this executable and its SHA3-256 hash.</label></div></div>`,
       app ? 'Save changes' : 'Add application');
     const c = view.elements;
     const submit = view.querySelector('[type="submit"]');
@@ -179,9 +190,10 @@ function bindApplications() {
       if (error.dataset.poll) { error.textContent = ''; delete error.dataset.poll; }
     } catch (ex) {
       if (list.isConnected && request === sequence) {
-        if (add.disabled) list.replaceChildren();
+        if (force) show();
+        else if (add.disabled) list.replaceChildren();
         error.dataset.poll = '1';
-        error.textContent = ex.message;
+        error.textContent = (force ? 'Saved. Refresh failed. ' : '') + ex.message;
       }
     } finally { list.setAttribute('aria-busy','false'); }
   }

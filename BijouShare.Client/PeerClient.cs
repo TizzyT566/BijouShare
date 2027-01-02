@@ -142,7 +142,8 @@ internal static class PeerClient
         var catalog = Wire.Encode(shares);
         var ticket = Guid.Empty;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var running = new List<Task>();
+        var attachments = new RelaySockets();
+        var running = new List<(Task Work, bool Print)>();
         PublisherCall? lastCall = null;
         RpcResponse? lastReply = null;
         long retryUntil = 0;
@@ -166,7 +167,7 @@ internal static class PeerClient
         {
             if (lastReply?.Data is { } data) CryptographicOperations.ZeroMemory(data);
             await lifetime.CancelAsync();
-            await Task.WhenAll(running);
+            await Task.WhenAll(running.Select(item => item.Work));
         }
 
         async Task ServeConnectionAsync()
@@ -235,14 +236,16 @@ internal static class PeerClient
                     }
                     else
                     {
-                        running.RemoveAll(t => t.IsCompleted);
-                        if (running.Count >= 16 || r.Handle == Guid.Empty ||
+                        running.RemoveAll(item => item.Work.IsCompleted);
+                        bool printing = share.Kind == "Printer";
+                        if (running.Count >= RelaySockets.MaximumPerDevice || printing && running.Count(item => item.Print) >= 16 ||
+                            r.Handle == Guid.Empty ||
                             !(share.Kind == "Network" && network != null && r.Operation == "ConnectNetwork" &&
                             r.NetworkProtocol is NetworkServiceProtocol.Tcp or NetworkServiceProtocol.Udp &&
                             (share.Protocol & r.NetworkProtocol) != 0 && r.Access is >= 1 and <= 3 ||
                             share.Kind == "Printer" && print != null && r.Operation == "ConnectPrinter"))
                             throw new UnauthorizedAccessException();
-                        running.Add(AttachAsync(share, r, lifetime.Token));
+                        running.Add((AttachAsync(share, r, lifetime.Token), printing));
                         reply = new();
                     }
                 }
@@ -263,13 +266,28 @@ internal static class PeerClient
             }
         }
 
+        async Task<(TcpClient, SecureTransport)> OpenAttachmentAsync(CancellationTokenSource deadline)
+        {
+            var stop = deadline.Token;
+            for (int delayMs = 75; ; delayMs *= 2)
+            {
+                try { return await attachments.OpenAsync(connect, deadline); }
+                catch (Exception ex) when (!stop.IsCancellationRequested && delayMs <= 600 && Transient(ex))
+                {
+                    // Only retry before sending AttachPublisher. The target or
+                    // print job must never be opened twice after a lost reply.
+                }
+                await Task.Delay(Random.Shared.Next(delayMs, delayMs * 2), stop);
+            }
+        }
+
         async Task AttachAsync(PublishedShare share, RpcRequest r, CancellationToken stop)
         {
             try
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 deadline.CancelAfter(TimeSpan.FromSeconds(20));
-                var (tcp, secure) = await connect(deadline.Token);
+                var (tcp, secure) = await OpenAttachmentAsync(deadline);
                 using var attached = tcp;
                 using var wire = secure;
                 await wire.SendAsync(new RpcRequest { Operation = "AttachPublisher", Handle = r.Handle, RequestId = 1 }, deadline.Token);
@@ -278,19 +296,27 @@ internal static class PeerClient
                 if (share.Kind == "Network")
                 {
                     using var service = await network!(share.Id, r.NetworkProtocol, deadline.Token);
-                    using var channel = new RelayChannel(service, r.NetworkProtocol, (NetworkServiceAccess)r.Access, server: true);
-                    await wire.SendAsync(new RpcResponse { RequestId = 1 }, deadline.Token);
-                    var complete = await channel.PumpAsync(wire, stop);
-                    wire.Dispose();
-                    while (!complete && !stop.IsCancellationRequested && r.RelayVersion == RelayChannel.Version)
+                    var complete = false;
+                    try
                     {
-                        var (replacement, fresh, through) = await ReattachAsync(share.Id, r.Handle, channel.Received, stop);
-                        using (replacement)
-                        using (fresh)
+                        using var channel = new RelayChannel(service, r.NetworkProtocol, (NetworkServiceAccess)r.Access, server: true);
+                        await wire.SendAsync(new RpcResponse { RequestId = 1 }, deadline.Token);
+                        complete = await channel.PumpAsync(wire, stop);
+                        wire.Dispose();
+                        while (!complete && !stop.IsCancellationRequested && r.RelayVersion == RelayChannel.Version)
                         {
-                            channel.Acknowledge(through);
-                            complete = await channel.PumpAsync(fresh, stop);
+                            var (replacement, fresh, through) = await ReattachAsync(share.Id, r.Handle, channel.Received, stop);
+                            using (replacement)
+                            using (fresh)
+                            {
+                                channel.Acknowledge(through);
+                                complete = await channel.PumpAsync(fresh, stop);
+                            }
                         }
+                    }
+                    finally
+                    {
+                        if (!complete && r.NetworkProtocol == NetworkServiceProtocol.Tcp) RelaySockets.Abort(service);
                     }
                 }
                 else
@@ -327,10 +353,9 @@ internal static class PeerClient
                     for (int wait = 75; ; wait = Math.Min(500, wait * 2))
                     {
                         using var opening = CancellationTokenSource.CreateLinkedTokenSource(recovery.Token);
-                        opening.CancelAfter(TimeSpan.FromSeconds(3));
                         try
                         {
-                            var (socket, link) = await connect(opening.Token);
+                            var (socket, link) = await attachments.OpenAsync(connect, opening, resume: true);
                             try
                             {
                                 await link.SendAsync(new RpcRequest { RequestId = 1, Operation = "AttachPublisher",
@@ -345,7 +370,7 @@ internal static class PeerClient
                         }
                         catch (Exception ex) when (!recovery.IsCancellationRequested && Transient(ex))
                         {
-                            await Task.Delay(wait, recovery.Token);
+                            await Task.Delay(Random.Shared.Next(wait, wait * 2), recovery.Token);
                         }
                     }
                 }

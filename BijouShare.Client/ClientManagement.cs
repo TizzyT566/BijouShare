@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using BijouShare.Shared;
 
 namespace BijouShare.Client;
@@ -73,7 +74,7 @@ public sealed class ClientManagement(ClientSettings settings, DriveConnections c
             }).ToArray(),
             cryptoSuite = Wire.CryptoSuite,
             cryptoProvider = HybridKem.ProviderName,
-            cryptoSupported = HybridKem.IsSupported && System.Security.Cryptography.SHA3_256.IsSupported,
+            cryptoSupported = HybridKem.IsSupported && SHA3_256.IsSupported,
             availableDriveLetters = AvailableDriveLetters().Except(drives).ToArray(),
             servers = servers.Select(endpoint =>
             {

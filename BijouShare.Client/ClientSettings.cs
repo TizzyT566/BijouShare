@@ -9,6 +9,7 @@ namespace BijouShare.Client;
 
 public sealed class ServerEndpoint
 {
+    internal RelaySockets RelayOpenings { get; } = new();
     public string? ParentId { get; set; }
     public FederatedServer? Federation { get; set; }
     public HashSet<string> HiddenChildren { get; set; } = [];
@@ -175,11 +176,11 @@ public sealed partial class ClientSettings
         finally { CryptographicOperations.ZeroMemory(seed); }
     }
 
-    internal byte[] OpenPrivateKey() => UserSecrets.Unprotect(ProtectedPrivateKey);
+    internal byte[] OpenPrivateKey() => OpenSecret(ProtectedPrivateKey, (parent ?? this).PublisherKeys?.Ec);
 
     internal HybridKem OpenIdentityKem()
     {
-        var seed = UserSecrets.Unprotect(ProtectedMlKemPrivateSeed);
+        var seed = OpenSecret(ProtectedMlKemPrivateSeed, (parent ?? this).PublisherKeys?.Kem);
         try { return HybridKem.ImportPrivateSeed(seed); }
         finally { CryptographicOperations.ZeroMemory(seed); }
     }
@@ -532,7 +533,7 @@ public sealed partial class ClientSettings
         if (document.RootElement.ValueKind != JsonValueKind.Object ||
             !document.RootElement.TryGetProperty("identityFormat", out var format) || format.ValueKind != JsonValueKind.Number ||
             !format.TryGetInt32(out var version) || version != CurrentFormat)
-            throw new InvalidDataException("Unsupported client profile format. Keep a backup and configure a new v6 profile.");
+            throw new InvalidDataException("Unsupported client profile format. Back up the existing profile before setting up this device again.");
     }
 
     public void Save(string path)
@@ -542,11 +543,21 @@ public sealed partial class ClientSettings
         lock (persistenceGate)
         {
             Validate();
-            var bytes = Wire.Encode(this);
-            if (bytes.Length > MaximumSettingsBytes)
-                throw new InvalidDataException("The client settings exceed 1 MiB.");
-            PrivateStorage.AtomicWrite(path, bytes);
-            SettingsPath = Path.GetFullPath(path);
+            var previous = PublisherKeys;
+            if (Sharing.Publications.Length == 0) PublisherKeys = null;
+            try
+            {
+                var bytes = Wire.Encode(this);
+                if (bytes.Length > MaximumSettingsBytes)
+                    throw new InvalidDataException("The client settings exceed 1 MiB.");
+                PrivateStorage.AtomicWrite(path, bytes);
+                SettingsPath = Path.GetFullPath(path);
+            }
+            catch
+            {
+                PublisherKeys = previous;
+                throw;
+            }
         }
     }
 
@@ -569,7 +580,7 @@ public sealed partial class ClientSettings
         byte[] privateKey;
         try
         {
-            privateKey = UserSecrets.Unprotect(ProtectedPrivateKey);
+            privateKey = OpenPrivateKey();
         }
         catch (CryptographicException ex)
         {
@@ -652,7 +663,7 @@ public sealed partial class ClientSettings
             if (server.ProtectedInviteCode is { Length: 0 or > 4096 })
                 throw new InvalidDataException("Invalid protected invitation.");
             if (server.TrustedServerId is null)
-                throw new InvalidDataException("Each server entry must contain its expected v6 fingerprint.");
+                throw new InvalidDataException("Each server entry must contain its expected fingerprint.");
             var letter = server.MountPoint is null ? MountPoint : NormalizeMountPoint(server.MountPoint);
             if (letter.Length != 0 && !drives.Contains(letter))
                 throw new InvalidDataException("A server references an unknown drive.");

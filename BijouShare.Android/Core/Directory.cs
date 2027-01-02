@@ -81,6 +81,7 @@ internal sealed record DriveLocation(Site Site, string Name, PublishedFileRoot? 
 
 internal sealed class DirectoryClient(IProfileStore store)
 {
+    internal SemaphoreSlim RelaySlots { get; } = new(RelaySockets.DefaultPerDevice, RelaySockets.DefaultPerDevice);
     private readonly object gate = new();
     private Profile? current = Load(store);
     private readonly Dictionary<Guid, ClientSettings> connections = [];
@@ -421,6 +422,7 @@ internal sealed class DirectoryClient(IProfileStore store)
 
 public sealed class ClientSettings
 {
+    internal RelaySockets RelayOpenings { get; } = new();
     private readonly DirectoryClient owner;
     private readonly CancellationTokenSource stopped = new();
     internal Guid Id { get; }

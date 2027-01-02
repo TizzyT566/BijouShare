@@ -1,9 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 #if BIJOU_MOBILE
-using Org.BouncyCastle.Crypto.Digests;
-using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Crypto.Signers;
+using SHA3_256 = BijouShare.Shared.PortableSha3;
 #endif
 
 namespace BijouShare.Shared;
@@ -20,17 +18,8 @@ internal sealed record AndroidRelease(Version Version, int Build, int Size, byte
         if (manifest is not { Length: ManifestSize } || publicKey is not { Length: PublicKeySize } ||
             !manifest.AsSpan(0, 8).SequenceEqual("BSAU0001"u8))
             throw new InvalidDataException("Invalid Android update manifest.");
-#if BIJOU_MOBILE
-        var algorithm = MLDsaParameters.ml_dsa_65;
-        var signer = new MLDsaSigner(algorithm, false);
-        signer.Init(false, MLDsaPublicKeyParameters.FromEncoding(algorithm, publicKey));
-        signer.BlockUpdate(manifest, 0, HeaderSize);
-        var valid = signer.VerifySignature(manifest[HeaderSize..]);
-#else
-        using var signer = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey);
-        var valid = signer.VerifyData(manifest.AsSpan(0, HeaderSize), manifest.AsSpan(HeaderSize));
-#endif
-        if (!valid) throw new CryptographicException("Untrusted Android update.");
+        if (!ReleaseSignature.Verify(publicKey, manifest.AsSpan(0, HeaderSize), manifest.AsSpan(HeaderSize)))
+            throw new CryptographicException("Untrusted Android update.");
 
         var version = new Version(BinaryPrimitives.ReadUInt16BigEndian(manifest.AsSpan(8)),
             BinaryPrimitives.ReadUInt16BigEndian(manifest.AsSpan(10)),
@@ -45,16 +34,7 @@ internal sealed record AndroidRelease(Version Version, int Build, int Size, byte
     internal bool Matches(Stream input)
     {
         if (input.Length != Size || input.Position != 0) return false;
-#if BIJOU_MOBILE
-        var hash = new Sha3Digest(256);
-        var buffer = new byte[64 * 1024];
-        int count;
-        while ((count = input.Read(buffer)) != 0) hash.BlockUpdate(buffer, 0, count);
-        Span<byte> actual = stackalloc byte[32];
-        hash.DoFinal(actual);
-#else
         var actual = SHA3_256.HashData(input);
-#endif
         return CryptographicOperations.FixedTimeEquals(actual, Digest);
     }
 }

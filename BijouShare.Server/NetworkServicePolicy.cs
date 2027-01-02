@@ -75,8 +75,11 @@ public sealed partial class StateStore
         var current = CurrentEnrolledDevice(state, authenticated);
         return state.NetworkServices.Where(service => service.Enabled)
             .Select(service => new NetworkServiceDescriptor(service.Id, service.Name, service.Protocol, service.Port, NetworkAccess(state, current, service.Id)))
+            // Advertise the server's port as the client default. Source.Port
+            // stays pinned to the service on the publishing device.
             .Concat(state.PeerShares.Where(p => p.Source?.Kind == "Network" && Online(state, p))
-                .Select(p => new NetworkServiceDescriptor(p.Id, p.Name, p.Source!.Protocol, p.Source.Port, NetworkAccess(state, current, p.Id))))
+                .Select(p => new NetworkServiceDescriptor(p.Id, p.Name, p.Source!.Protocol,
+                    p.ListenerPort ?? p.Source.Port, NetworkAccess(state, current, p.Id))))
             .Where(service => service.Access != NetworkServiceAccess.None).ToArray();
     });
 

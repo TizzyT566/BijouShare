@@ -12,6 +12,7 @@ internal sealed class RelayRecord(RelayKind kind, long number, ReadOnlyMemory<by
 {
     internal const int Header = 10;
     internal RelayKind Kind => kind;
+    internal int BufferCapacity => rental?.Length ?? 0;
     internal long Number => number;
     internal ReadOnlyMemory<byte> Data { get; private set; } = data;
     private readonly int clearLength = Header + data.Length;

@@ -23,28 +23,21 @@ const networkServiceView = (() => {
     const form = document.createElement('form');
     form.className = 'network-service-row';
     form.noValidate = true;
-    form.innerHTML = '<div class="network-service-info"><h2></h2><p class="muted"></p>' +
-      '<div class="network-service-state"><span></span><button type="button" class="listener-address" hidden></button></div>' +
-      '<p class="listener-stats muted" hidden></p><p class="listener-issue" hidden></p></div>' +
-      '<label>Local port<input type="text" inputmode="numeric" maxlength="5" autocomplete="off" required></label>' +
-      '<button type="submit"></button>';
+    form.innerHTML = `<div class="network-service-info item"><span class="ui-tile"><span class="bi bi-network" aria-hidden="true"></span></span>
+      <div><h3></h3><p class="muted"></p></div></div>
+      <div class="service-protocol"><strong></strong><p class="muted"></p></div>
+      <label><span>Local port</span><input type="text" inputmode="numeric" maxlength="5" autocomplete="off" required></label>
+      <div class="network-service-state"><span></span><button type="button" class="listener-address" hidden></button></div>
+      <button type="submit"><span class="bi" aria-hidden="true"></span><span></span></button>
+      <p class="listener-stats muted" hidden></p><p class="listener-issue" hidden></p>`;
     const row = {form, input:form.querySelector('input'), button:form.querySelector('button[type=submit]'),
-      name:form.querySelector('h2'), description:form.querySelector('.muted'), state:form.querySelector('.network-service-state span'),
+      name:form.querySelector('h3'), description:form.querySelector('.muted'), state:form.querySelector('.network-service-state span'),
+      protocol:form.querySelector('strong'), access:form.querySelector('.service-protocol p'), tile:form.querySelector('.ui-tile'),
       address:form.querySelector('.listener-address'), stats:form.querySelector('.listener-stats'), issue:form.querySelector('.listener-issue')};
-    row.address.addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(row.address.textContent); toast('Local address copied.'); }
-      catch {
-        const range = document.createRange();
-        range.selectNodeContents(row.address);
-        const selection = window.getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        toast('Local address selected. Press Ctrl+C to copy it.');
-      }
-    });
+    row.address.addEventListener('click', () => copyText(row.address, 'Local address'));
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (busy) return;
+      if (busy) { toast('Another listener is changing. Try again when it finishes.'); return; }
       const service = row.service;
       const value = row.input.value.trim();
       if (!service.enabled && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535)) {
@@ -53,6 +46,8 @@ const networkServiceView = (() => {
         return;
       }
       busy = true;
+      text(row.issue, service.error || '');
+      row.issue.hidden = !service.error;
       cancelRefresh();
       form.setAttribute('aria-busy', 'true');
       row.button.disabled = true;
@@ -60,8 +55,14 @@ const networkServiceView = (() => {
       try {
         render(await api('/network-services', 'POST', {serverId:service.serverId, shareId:service.shareId,
           enabled:!service.enabled, localPort:service.enabled ? service.localPort : Number(value)}));
-      } catch (error) { showError(error.message); }
-      finally {
+      } catch (error) {
+        if (active && !document.hidden && !document.querySelector('dialog[open]')) showError(error.message);
+        else {
+          text(row.issue, error.message);
+          row.issue.hidden = false;
+          toast('Listener change failed for ' + service.name + '. Check Network services.');
+        }
+      } finally {
         busy = false;
         form.removeAttribute('aria-busy');
         row.button.disabled = false;
@@ -81,13 +82,21 @@ const networkServiceView = (() => {
       if (list.children[index] !== row.form) list.insertBefore(row.form, list.children[index] ?? null);
       const signature = JSON.stringify(service);
       if (row.signature === signature) continue;
-      if (!row.service || service.enabled || row.service.enabled)
+      // Follow changes to the proposed port without overwriting a local edit.
+      if (!row.service || service.enabled || row.service.enabled ||
+          (row.service.suggestedPort !== service.suggestedPort && row.input.value === String(row.service.suggestedPort ?? '')))
         row.input.value = service.localPort ?? service.suggestedPort ?? '';
+      row.input.placeholder = String(service.suggestedPort ?? '');
       row.service = service;
       text(row.name, service.name);
       const access = [service.send && 'Send', service.receive && 'Receive'].filter(Boolean).join(' + ');
-      text(row.description, [service.serverName, service.protocol === 'Both' ? 'TCP + UDP' : service.protocol, access].filter(Boolean).join(' · '));
-      text(row.state, service.listening ? 'Listening on' : service.enabled ? 'Waiting to reconnect' : 'Stopped');
+      const suggestion = service.enabled && service.suggestedPort && service.localPort !== service.suggestedPort &&
+        'Suggested port ' + service.suggestedPort;
+      text(row.description, [service.serverName, suggestion].filter(Boolean).join(' · '));
+      text(row.protocol, service.protocol === 'Both' ? 'TCP + UDP' : service.protocol);
+      text(row.access, access);
+      row.tile.className = 'ui-tile ' + (service.listening ? 'blue' : 'violet');
+      text(row.state, service.listening ? '' : service.enabled ? 'Waiting to reconnect' : 'Stopped');
       row.address.hidden = !service.listening;
       if (service.listening) {
         text(row.address, '127.0.0.1:' + service.localPort);
@@ -105,13 +114,17 @@ const networkServiceView = (() => {
       row.issue.hidden = !service.error;
       row.input.disabled = service.enabled;
       row.button.classList.toggle('primary', !service.enabled);
-      text(row.button, service.enabled ? 'Stop listener' : 'Start listener');
+      row.button.firstElementChild.className = service.enabled ? 'bi bi-stop' : 'bi bi-play';
+      text(row.button.lastElementChild, service.enabled ? 'Stop listener' : 'Start listener');
       const target = service.name + ' on ' + service.serverName;
       row.input.setAttribute('aria-label', 'Local port for ' + target);
       row.button.setAttribute('aria-label', row.button.textContent + ' for ' + target);
       row.signature = signature;
     }
     for (const [key, row] of rows) if (!seen.has(key)) { row.form.remove(); rows.delete(key); }
+    list.closest('.services-panel').hidden = !seen.size;
+    const active = snapshot.services.filter(s => s.listening).length;
+    text(document.querySelector('#service-summary'), active + ' of ' + seen.size + ' active');
     const empty = document.querySelector('#network-empty');
     text(empty, 'No network services are available from your connected servers.');
     if (empty.hidden !== (seen.size > 0)) empty.hidden = seen.size > 0;

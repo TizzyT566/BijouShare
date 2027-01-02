@@ -18,19 +18,18 @@ namespace BijouShare.Mobile;
     DataMimeType = "*/*", Label = "BijouShare Data Drop")]
 public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsListener
 {
-    private enum Tab { Overview, Drives, Services, VPN, Device, Sharing }
-    private static readonly Color White = Color.Rgb(244, 244, 246), Muted = Color.Rgb(177, 177, 184),
-        Edge = Color.Rgb(56, 56, 61), Dark = Color.Rgb(17, 17, 19);
+    private enum Tab { Overview, Drives, Services, VPN, Device, Sharing, Receiving, Hosted, Updates }
     private const int Fill = ViewGroup.LayoutParams.MatchParent, Fit = ViewGroup.LayoutParams.WrapContent;
     private const int PickUpload = 1, PickDownload = 2, ApproveVpn = 3;
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<Tab, (LinearLayout Target, ImageView Icon, TextView Label)> tabs = [];
     private LinearLayout content = null!, navigation = null!;
     private ScrollView scroll = null!;
-    private Button refresh = null!;
+    private ImageButton refresh = null!;
     private TextView workStatus = null!;
     private ProgressBar progress = null!;
-    private Tab tab;
+    private Tab tab, sharingOrigin;
+    private bool hostedFromDevice;
     private string? incoming;
     private bool busy, foreground, ready;
     private bool checking, checkAgain;
@@ -42,7 +41,8 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
     private Document? pendingUpload;
     private Item? pendingDownload;
     private Action? onTick;
-    private int page;
+    private int page, navigationId;
+    private int layoutWidth;
 
     private void Guard(Action action)
     {
@@ -74,7 +74,13 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         input.SetPadding(Dp(14), Dp(11), Dp(14), Dp(11));
         input.SetMinimumHeight(Dp(50));
         input.SetTextColor(White);
-        input.SetHintTextColor(Secondary);
+        input.SetHintTextColor(Muted);
+        input.FocusChange += (_, e) =>
+        {
+            var background = Tile(Dark, 11, true);
+            if (e.HasFocus) background.SetStroke(Dp(1), Blue);
+            input.Background = background;
+        };
         input.SetSingleLine(true);
         return input;
     }
@@ -83,23 +89,36 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         string? message = null, string submit = "Save")
     {
         var holder = Stack();
-        holder.SetPadding(Dp(22), Dp(12), Dp(22), Dp(6));
+        if (message != null)
+            Label(holder, message, 14).SetPadding(0, 0, 0, Dp(12));
         var input = Input(hint, number);
         input.Text = value;
         input.SelectAll();
         holder.AddView(input, Fill, Fit);
-        var dialog = new AlertDialog.Builder(this)!.SetTitle(title)!.SetView(holder)!
+        var dialog = new AlertDialog.Builder(this)!.SetTitle(title)!.SetView(DialogContent(holder))!
             .SetNegativeButton("Cancel", (_, _) => { })!.SetPositiveButton(submit, (_, _) => { })!;
-        if (message != null) dialog.SetMessage(message);
         var shown = dialog.Show()!;
-        var positive = shown.GetButton((int)DialogButtonType.Positive)!;
-        positive.Background = new Android.Graphics.Drawables.InsetDrawable(Touch(White, 10), 0, Dp(5), 0, Dp(5));
-        positive.SetTextColor(Dark);
+        var positive = HighlightAction(shown);
         positive.Click += (_, _) =>
         {
             try { apply(input.Text?.Trim() ?? ""); shown.Dismiss(); }
             catch (Exception ex) { input.Error = DirectoryClient.Describe(ex); }
         };
+        input.ImeOptions = Android.Views.InputMethods.ImeAction.Done;
+        input.EditorAction += (_, e) =>
+        {
+            if (e.ActionId != Android.Views.InputMethods.ImeAction.Done) return;
+            e.Handled = true;
+            positive.PerformClick();
+        };
+    }
+
+    private Button HighlightAction(AlertDialog dialog)
+    {
+        var button = dialog.GetButton((int)DialogButtonType.Positive)!;
+        button.Background = new Android.Graphics.Drawables.InsetDrawable(Touch(Blue, 10), 0, Dp(5), 0, Dp(5));
+        button.SetTextColor(Dark);
+        return button;
     }
 
     private void UpdateRefresh(string status = "Refresh")
@@ -107,7 +126,6 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         bool working = busy || checking && folder == null;
         if (!busy && working) status = "Checking servers";
         refresh.Enabled = !working;
-        refresh.Text = Compact ? "" : status;
         refresh.ContentDescription = refresh.TooltipText = status;
         progress.ContentDescription = status;
         refresh.Visibility = Phone.Client.Configured && !working ? ViewStates.Visible : ViewStates.Gone;
@@ -124,7 +142,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         try
         {
             await Task.Run(() => work(lifetime.Token), lifetime.Token);
-            if (!lifetime.IsCancellationRequested) finished?.Invoke();
+            if (!lifetime.IsCancellationRequested && !IsFinishing && !IsDestroyed) finished?.Invoke();
         }
         catch (Exception e) { if (!lifetime.IsCancellationRequested) Fail(e); }
         finally
@@ -142,15 +160,32 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
     {
         base.OnCreate(state);
         var root = Stack();
+        root.SetBackgroundColor(Shell);
         root.SetOnApplyWindowInsetsListener(this);
         var header = Stack(root, true);
-        header.SetPadding(Dp(18), Dp(4), Dp(8), Dp(4));
-        Icon(header, Icons.diamond, 28, 9);
-        Label(header, "BijouShare", 20, true);
+        header.SetPadding(Dp(14), Dp(3), Dp(6), Dp(3));
+        Icon(header, Icons.diamond, 30, 6);
+        var brand = Expand(header, true);
+        var title = Label(brand, "BijouShare", 18, true);
         var package = PackageManager!.GetPackageInfo(PackageName!, 0)!;
-        Label(header, $"v{package.VersionName}", 13, flex: true).SetPadding(Dp(8), Dp(5), 0, 0);
-        refresh = ActionButton(header, "Refresh", Reload, icon: Icons.bs_refresh);
-        refresh.SetTextColor(Muted);
+        var version = Label(brand, $"v{package.VersionName}", 12);
+        foreach (var text in new[] { title, version })
+        {
+            text.SetMaxLines(1);
+            text.Ellipsize = TextUtils.TruncateAt.End;
+        }
+        void LayoutBrand()
+        {
+            brand.Orientation = Narrow ? Android.Widget.Orientation.Vertical : Android.Widget.Orientation.Horizontal;
+            brand.SetGravity(GravityFlags.CenterVertical);
+            version.SetPadding(Narrow ? 0 : Dp(8), Narrow ? 0 : Dp(4), 0, 0);
+        }
+        LayoutBrand();
+        brand.LayoutChange += (_, e) =>
+        {
+            if (e.Right - e.Left != e.OldRight - e.OldLeft) LayoutBrand();
+        };
+        refresh = IconAction(header, Icons.bs_refresh, "Refresh", Reload);
         workStatus = Label(header, "", 13);
         progress = new ProgressBar(this) { Visibility = ViewStates.Gone };
         int inset = Dp(13);
@@ -158,9 +193,10 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         header.AddView(progress, Dp(48), Dp(48));
         Divider(root, 0);
         scroll = new ScrollView(this) { FillViewport = true };
+        scroll.SetBackgroundColor(Dark);
         root.AddView(scroll, new LinearLayout.LayoutParams(Fill, 0, 1));
         content = Stack();
-        content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(26));
+        content.SetPadding(Dp(16), Dp(11), Dp(16), Dp(22));
         scroll.AddView(content, Fill, Fit);
         BuildFileList(root);
         BuildNavigation(root);
@@ -171,6 +207,8 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             if (state != null && Phone.Client.Configured)
             {
                 if (Enum.TryParse<Tab>(state.GetString("tab"), out var saved)) tab = saved;
+                sharingOrigin = state.GetBoolean("sharingFromDevice") ? Tab.Device : Tab.Overview;
+                hostedFromDevice = state.GetBoolean("hostedFromDevice");
                 if (Guid.TryParse(state.GetString("hosting"), out var siteId)) pendingHost = siteId;
                 if (state.GetStringArray("send") is { } files)
                     outgoing = files.Select(s => Android.Net.Uri.Parse(s)!).ToArray();
@@ -192,10 +230,20 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         });
     }
 
+    public override void OnConfigurationChanged(Android.Content.Res.Configuration newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        if (!ready || !Phone.Client.Configured) return;
+        if ((layoutWidth < 300) != Narrow || (layoutWidth < 355) != Compact)
+            Guard(() => Render(true));
+    }
+
     protected override void OnSaveInstanceState(Bundle state)
     {
         base.OnSaveInstanceState(state);
         state.PutString("tab", tab.ToString());
+        state.PutBoolean("sharingFromDevice", sharingOrigin == Tab.Device);
+        state.PutBoolean("hostedFromDevice", hostedFromDevice);
         if (pendingHost != Guid.Empty) state.PutString("hosting", pendingHost.ToString());
         if (outgoing.Length != 0) state.PutStringArray("send", outgoing.Select(u => u.ToString()!).ToArray());
         if (folder is { } current) state.PutString("folder", current.ToString());
@@ -245,7 +293,9 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             if (wake) Phone.Client.PrepareAfterWake();
             if (!busy) UpdateRefresh();
             if (incoming != null) ShowInvite();
-            if (folder == null && (wake || checkAgain || lastCheck == 0 || now - lastCheck >= 15_000))
+            if (folder != null && wake && !busy && network?.Available != false)
+                Render(true);
+            else if (folder == null && (wake || checkAgain || lastCheck == 0 || now - lastCheck >= 15_000))
             {
                 if (!checking || wake) CheckServers();
             }
@@ -278,7 +328,11 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         {
             if (!foreground || network == null) return;
             Phone.Client.PrepareAfterWake();
-            if (network.Available) CheckServers();
+            if (network.Available)
+            {
+                CheckServers();
+                if (folder != null && !busy) Render(true);
+            }
             else if (folder == null) Render(true);
         }));
     }
@@ -318,6 +372,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             folder = current.Parent is { Site: not null } parent ? parent : null;
             Render();
         }
+        else if (tab is Tab.Sharing or Tab.Receiving or Tab.Hosted or Tab.Updates) BackFromDetails();
         else if (tab != Tab.Overview) Navigate(Tab.Overview);
         else base.OnBackPressed();
     }
@@ -336,13 +391,25 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             if (requestCode == PickDownload && pendingDownload is { } down) Download(down, uri);
         }
         catch (Exception e) { Fail(e); }
-        finally { pendingVpn = null; pendingUpload = null; pendingDownload = null; pendingHost = Guid.Empty; }
+        finally
+        {
+            // A result belongs to one picker. Other pending work may have been
+            // restored by Android, or started from a new sharesheet intent.
+            switch (requestCode)
+            {
+                case ApproveVpn: pendingVpn = null; break;
+                case PickUpload: pendingUpload = null; break;
+                case PickDownload: pendingDownload = null; break;
+                case PickDropFiles: pendingRecipient = null; break;
+                case PickSharedFile or PickSharedTree: pendingHost = Guid.Empty; break;
+            }
+        }
     }
 #pragma warning restore CS0618, CA1422
 
     private void Reload()
     {
-        if (tab == Tab.Sharing) DataDrops.Discover();
+        if (tab is Tab.Sharing or Tab.Receiving or Tab.Hosted) DataDrops.Discover();
         if (folder != null) { Render(true); return; }
         CheckServers();
     }
@@ -362,7 +429,8 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             if (Interlocked.Exchange(ref pending, 1) == 0)
                 content.PostDelayed(() =>
                 {
-                    if (Interlocked.Exchange(ref pending, 0) == 1 && foreground && folder == null && tab != Tab.Device)
+                    if (Interlocked.Exchange(ref pending, 0) == 1 && foreground && folder == null &&
+                        tab is not (Tab.Device or Tab.Updates or Tab.Receiving))
                         Guard(() => Render(true));
                 }, 250);
         }
@@ -386,8 +454,27 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         }
     }
 
+    private Tab ActiveTabForPage() => tab switch
+    {
+        Tab.Updates => Tab.Device,
+        Tab.Hosted when hostedFromDevice => Tab.Device,
+        Tab.Sharing or Tab.Receiving or Tab.Hosted => sharingOrigin,
+        _ => tab
+    };
+
+    private void BackFromDetails() => Navigate(tab switch
+    {
+        Tab.Updates => Tab.Device,
+        Tab.Hosted when hostedFromDevice => Tab.Device,
+        Tab.Receiving or Tab.Hosted => Tab.Sharing,
+        _ => sharingOrigin
+    });
+
     private void Navigate(Tab destination, Document? directory = null)
     {
+        navigationId++;
+        if (destination == Tab.Sharing && tab is Tab.Device or Tab.Overview) sharingOrigin = tab;
+        if (destination == Tab.Hosted) hostedFromDevice = tab == Tab.Device;
         bool firstCheck = tab == Tab.Device && destination != Tab.Device && lastCheck == 0 && !checking;
         tab = destination;
         folder = directory;
@@ -397,6 +484,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
 
     private void Render(bool keep = false)
     {
+        layoutWidth = TextWidth;
         var browsing = tab == Tab.Drives && folder != null;
         var y = keep && !browsing ? scroll.ScrollY : 0;
         scroll.Visibility = browsing ? ViewStates.Gone : ViewStates.Visible;
@@ -412,14 +500,23 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         if (!Phone.Client.Configured)
         {
             navigation.Visibility = ViewStates.Gone;
-            Heading("Welcome to BijouShare");
-            Label(content, "Access shared files, printers and private networks.");
-            var card = Card();
-            Label(card, "Name this device", 18, true);
-            Label(card, "Server owners will see this name when you request access.");
-            var input = Input("Device name");
+            var welcome = Stack(content);
+            welcome.SetGravity(GravityFlags.CenterHorizontal);
+            welcome.SetPadding(Dp(10), Dp(34), Dp(10), Dp(12));
+            var mark = Icon(welcome, Icons.diamond, 126);
+            mark.Background = Tile(Wash(Blue, 25), 63);
+            mark.SetScaleType(ImageView.ScaleType.FitCenter);
+            mark.SetPadding(Dp(26), Dp(26), Dp(26), Dp(26));
+            var title = Label(welcome, "Welcome to BijouShare", 25, true);
+            title.Gravity = GravityFlags.Center;
+            title.SetPadding(0, Dp(22), 0, Dp(9));
+            Label(welcome, "Connect to shared drives, printers and private networks from this device.").Gravity = GravityFlags.Center;
+            var card = Card(vertical: 15);
+            Label(card, "Device name", 14, true);
+            var input = Input("Name your phone or tablet");
             card.AddView(input, new LinearLayout.LayoutParams(Fill, Fit) { TopMargin = Dp(12), BottomMargin = Dp(7) });
-            ActionButton(card, "Set up device", () =>
+            Label(card, "Server owners see this name when you request access. You can change it later.", 13);
+            ActionButton(content, "Set up device", () =>
             {
                 var name = input.Text?.Trim() ?? "";
                 DirectoryClient.CheckName(name);
@@ -443,6 +540,9 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             case Tab.VPN: Networks(data); break;
             case Tab.Device: Account(data); break;
             case Tab.Sharing: Sharing(data); break;
+            case Tab.Receiving: ReceiveSettings(data); break;
+            case Tab.Hosted: HostedSettings(data, DataDrops.Servers(data).ToArray()); break;
+            case Tab.Updates: UpdateSettings(data); break;
         }
         UpdateTicker();
         int rendered = page;
@@ -462,9 +562,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
         var drives = Phone.Client.Current.Drives;
         if (drives.Length == 0) { NewDrive(d => Review(d, link)); return; }
         if (drives.Length == 1) { Review(drives[0], link); return; }
-        new AlertDialog.Builder(this)!.SetTitle("Choose a drive")!
-            .SetItems(drives.Select(d => d.Name).ToArray(), (_, e) => Guard(() => Review(drives[e.Which], link)))!
-            .SetNegativeButton("Cancel", (_, _) => { })!.Show();
+        Choose("Choose a drive", drives.Select(d => d.Name).ToArray(), i => Review(drives[i], link));
     }
 
     private void ConnectServer(Drive? drive = null) =>
@@ -477,43 +575,55 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
 
     private void Review(Drive drive, WadUri link)
     {
-        Confirm("Connect to " + link.Host + "?", $"Drive   {drive.Name}\nPort   {link.Port}\n\nConfirm this fingerprint with the server owner.\n\n{link.TrustedServerId}",
-            "Connect", () =>
-            {
-                Phone.Client.Connect(drive.Id, link);
-                Services.Apply(this);
-                Navigate(Tab.Drives);
-                Reload();
-            });
+        var body = Stack();
+        Entry(body, Icons.drives, drive.Name, "Drive on this device");
+        Entry(body, Icons.bs_server, link.Host, $"Port {link.Port}");
+        Divider(body, 1);
+        Fingerprint(body, "Server fingerprint", link.TrustedServerId);
+        Label(body, "Check that the fingerprint matches the one from the server owner.", 13)
+            .SetPadding(0, Dp(10), 0, Dp(6));
+        ReviewDetails("Connect server", body, "Connect", () =>
+        {
+            Phone.Client.Connect(drive.Id, link);
+            Services.Apply(this);
+            Navigate(Tab.Drives);
+            Reload();
+        });
     }
 
-    private void NewDrive(Action<Drive>? after = null) => Ask("New drive", "", "Drive name", name =>
+    private void ReviewDetails(string title, LinearLayout body, string action, Action apply)
+    {
+        var dialog = new AlertDialog.Builder(this)!.SetTitle(title)!.SetView(DialogContent(body))!
+            .SetNegativeButton("Cancel", (_, _) => { })!.SetPositiveButton(action, (_, _) => Guard(apply))!.Show()!;
+        HighlightAction(dialog);
+    }
+
+    private void NewDrive(Action<Drive>? after = null) => Ask("Add drive", "", "Drive name", name =>
     {
         var drive = new Drive(Guid.NewGuid(), name);
         Phone.Client.SaveDrive(drive.Id, name);
         Navigate(Tab.Drives);
         after?.Invoke(drive);
-    }, submit: "Add drive");
+    }, message: "A drive groups servers in the Android file picker. You can connect more servers later.", submit: "Add drive");
 
     private void Drives(Profile data)
     {
-        var row = Heading("Your drives");
+        var row = Heading("Drives");
         ActionButton(row, Compact ? "Drive" : "Add drive", () => NewDrive(), true, icon: Icons.bs_plus);
         if (data.Drives.Length == 0)
         {
             Empty(Icons.drives, "No drives yet", "Add a drive, then connect a server using its wad:// link.");
-            Hint("Your drives also appear in the Android file picker.");
         }
         foreach (var drive in data.Drives)
         {
             var locations = Phone.Client.Locations(drive.Id, includePending: true);
             int servers = locations.Count(l => l.Device == null), devices = locations.Length - servers;
-            var card = Card(vertical: 7);
+            var card = Card(vertical: 4);
             var title = Stack(card, true);
             title.SetPadding(0, Dp(3), 0, 0);
             Icon(title, Icons.drives, 40, 12, true);
             var name = Expand(title);
-            Label(name, drive.Name, 18, true);
+            Label(name, drive.Name, 17, true);
             var summary = servers switch { 0 => "No servers", 1 => "1 server", _ => $"{servers} servers" };
             if (devices > 0) summary += devices == 1 ? "  ·  1 device" : $"  ·  {devices} devices";
             Label(name, summary, 13);
@@ -536,7 +646,8 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
                 var state = Phone.Client.Catalogs.GetValueOrDefault(site.Id);
                 var line = Stack(card, true);
                 var open = Expand(line, true);
-                Icon(open, location.Device == null ? Icons.bs_server : Icons.device, 21, 11, tint: Muted);
+                Icon(open, location.Device == null ? Icons.bs_server : Icons.device, 35, 11, true,
+                    location.Device == null ? Blue : Violet);
                 var info = Expand(open);
                 Label(info, location.Name, 15, true);
                 if (location.Device != null)
@@ -553,11 +664,10 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
                 if (network?.Available == false) Label(meta, "Offline", 13, flex: true);
                 else if (state is { Failure: null })
                 {
-                    Icon(meta, Icons.bs_check, 15, 4);
-                    Label(meta, state.Route, 12, true);
-                    Label(meta, $"   ·   {state.Milliseconds:N0} ms", 12, flex: true);
+                    Icon(meta, Icons.bs_check, 15, 4, tint: Mint);
+                    Label(meta, $"{state.Route}  ·  {state.Milliseconds:N0} ms", 12, true, true).SetTextColor(Mint);
                 }
-                else Label(meta, state?.Failure ?? "Connecting…", 13, flex: true);
+                else Label(meta, state?.Failure ?? "Connecting…", 13, flex: true).SetTextColor(Amber);
                 Icon(open, Icons.bs_next, 17, tint: Muted);
                 var status = network?.Available == false ? "Offline" : state?.Failure ?? state?.Route ?? "Connecting";
                 Tappable(open, $"Open {location.Name}. {site.Location}. {status}",
@@ -568,40 +678,54 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
             var link = Stack(card, true);
             link.SetMinimumHeight(Dp(48));
             link.SetGravity(GravityFlags.Center);
-            Icon(link, Icons.bs_plus, 18, 6);
-            Label(link, "Connect server", 14, true);
+            Icon(link, Icons.bs_plus, 18, 6, tint: Blue);
+            Label(link, "Connect server", 14, true).SetTextColor(Blue);
             Tappable(link, "Connect server to " + drive.Name, () => ConnectServer(drive));
         }
+        Hint("Your drives also appear in the Android file picker.", Icons.bs_folder);
     }
 
     private void PublishedDetails(DriveLocation location)
     {
         var body = Stack();
-        body.SetPadding(Dp(22), Dp(12), Dp(22), Dp(6));
+        Label(body, location.Device!.FolderName, 16, true);
         Label(body, $"Read-only files shared through {location.Site.Folder}.");
-        Fingerprint(body, "Device fingerprint", location.Device!.Fingerprint);
+        Fingerprint(body, "Device fingerprint", location.Device.Fingerprint);
         Fingerprint(body, "Server fingerprint", location.Site.Pin);
-        var viewport = new ScrollView(this);
-        viewport.AddView(body, Fill, Fit);
-        new AlertDialog.Builder(this)!.SetTitle(location.Device.FolderName)!.SetView(viewport)!
+        new AlertDialog.Builder(this)!.SetTitle("Device details")!.SetView(DialogContent(body))!
             .SetPositiveButton("Done", (_, _) => { })!.Show();
+    }
+
+    private static string DisconnectMessage(Site site)
+    {
+        var profile = Phone.Client.Current;
+        var message = "This removes the server from this drive.";
+        if (profile.Listeners.Any(l => l.Site == site.Id) || profile.Networks.Any(n => n.Site == site.Id))
+            message += " Saved network services and VPNs for this connection will be removed.";
+        if (profile.Hosted.Any(h => h.Site == site.Id))
+            message += " Items published through this connection will stop being shared. Your local files stay on this device.";
+        if (profile.TrustedSenders.Any(t => t.Server == site.Pin) && !profile.Servers.Any(s => s.Id != site.Id && s.Pin == site.Pin))
+            message += " This device will forget trusted Data Drop senders for this server.";
+        return message;
     }
 
     private void ServerDetails(Site site)
     {
         var server = site.Name == null ? site.Location : site.Folder;
         var body = Stack();
-        body.SetPadding(Dp(22), Dp(12), Dp(22), Dp(6));
-        if (site.Name != null) Label(body, site.Location);
-        if (network?.Available == false) Label(body, "Offline");
+        Label(body, server, 16, true);
+        var drive = Phone.Client.Current.Drives.First(d => d.Id == site.Drive);
+        Entry(body, Icons.drives, drive.Name, "Drive on this device");
+        var (_, address) = Entry(body, Icons.bs_server, site.Location, "");
+        if (network?.Available == false) Label(address, "Offline").SetTextColor(Amber);
         else if (Phone.Client.Catalogs.GetValueOrDefault(site.Id) is { } catalog)
-            Label(body, catalog.Failure ?? $"{catalog.Route}  ·  {catalog.Milliseconds:N0} ms");
+            Label(address, catalog.Failure ?? $"{catalog.Route}  ·  {catalog.Milliseconds:N0} ms", 13)
+                .SetTextColor(catalog.Failure == null ? Mint : Amber);
+        Divider(body, 1);
         Fingerprint(body, "Pinned fingerprint", site.Pin);
-        var viewport = new ScrollView(this);
-        viewport.AddView(body, Fill, Fit);
-        new AlertDialog.Builder(this)!.SetTitle(server)!.SetView(viewport)!
-            .SetNeutralButton("Disconnect", (_, _) => Confirm($"Disconnect {server}?",
-                "This removes the server and its saved network services and VPNs from this device.", "Disconnect", () =>
+        var dialog = new AlertDialog.Builder(this)!.SetTitle("Server details")!.SetView(DialogContent(body))!
+            .SetNeutralButton("Disconnect", (_, _) => Confirm("Disconnect server?",
+                $"{server}\n\n{DisconnectMessage(site)}", "Disconnect", () =>
                 {
                     var removed = Phone.Client.Current.Hosted.Where(h => h.Site == site.Id).ToArray();
                     Phone.Client.Disconnect(site.Id);
@@ -609,6 +733,7 @@ public sealed partial class MainActivity : Activity, View.IOnApplyWindowInsetsLi
                     Services.Apply(this);
                     Render(true);
                 }))!
-            .SetPositiveButton("Done", (_, _) => { })!.Show();
+            .SetPositiveButton("Done", (_, _) => { })!.Show()!;
+        dialog.GetButton((int)DialogButtonType.Neutral)?.SetTextColor(Red);
     }
 }

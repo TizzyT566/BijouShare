@@ -12,11 +12,11 @@ public sealed class ServerOptions
     public int Port { get; set; } = 7443;
     public CryptoSessionPolicy Crypto { get; set; } = new();
     internal TimeProvider CryptoClock { get; set; } = TimeProvider.System;
-    public int MaxConnections { get; set; } = 128;
+    public int MaxConnections { get; set; } = 512;
     public int MaxPendingHandshakes { get; set; } = 32;
     public int MaxPendingHandshakesPerAddress { get; set; } = 4;
     public int MaxConcurrentHandshakes { get; set; } = 8;
-    public int MaxDeviceRelays { get; set; } = 16;
+    public int MaxDeviceRelays { get; set; } = RelaySockets.DefaultPerDevice;
 }
 
 public sealed record AppGroup(Guid Id, string Name);
@@ -270,7 +270,7 @@ public sealed partial class StateStore
         if (password is null || password.Length is < 14 or > 1024)
             throw new ArgumentException("Use an administrator password of 14 to 1024 characters.");
         var salt = RandomNumberGenerator.GetBytes(32);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA3_256, 32);
+        var hash = AdminHash(password, salt);
         Update(s =>
         {
             s.Admin = new(name, salt, hash);
@@ -287,7 +287,7 @@ public sealed partial class StateStore
         var admin = Read(s => s.Admin);
         if (admin is null)
             return null;
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, admin.Salt, 600_000, HashAlgorithmName.SHA3_256, 32);
+        var hash = AdminHash(password, admin.Salt);
         try
         {
             return KeyAgreement.Equals(admin.Hash, hash) && string.Equals(admin.Name, name, StringComparison.Ordinal) ? admin : null;
@@ -313,7 +313,7 @@ public sealed partial class StateStore
         if (newPassword is null || newPassword.Length is < 14 or > 1024)
             throw new ArgumentException("Use an administrator password of 14 to 1024 characters.");
         var salt = RandomNumberGenerator.GetBytes(32);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(newPassword, salt, 600_000, HashAlgorithmName.SHA3_256, 32);
+        var hash = AdminHash(newPassword, salt);
         Update(s =>
         {
             if (s.Admin is null || !KeyAgreement.Equals(verified.Hash, s.Admin.Hash) || s.Admin.Name != verified.Name)

@@ -18,6 +18,7 @@ public sealed class TransferMeter
     private readonly object gate = new();
     private readonly Func<long> clock;
     private (long Second, TransferSample Bytes)[]? history;
+    private long lastActiveSecond;
     private TransferSample totals;
 
     internal static long CurrentSecond => Environment.TickCount64 / 1000;
@@ -49,6 +50,7 @@ public sealed class TransferMeter
             ref var slot = ref history[(int)(second % Capacity)];
             var previous = slot.Second == second ? slot.Bytes : default;
             slot = (second, new(previous.ReadBytes + read, previous.WriteBytes + write));
+            lastActiveSecond = Math.Max(lastActiveSecond, second);
             totals = new(totals.ReadBytes + read, totals.WriteBytes + write);
         }
     }
@@ -65,6 +67,9 @@ public sealed class TransferMeter
         lock (gate)
         {
             long first = second - HistorySeconds;
+            // The server takes snapshots under the shared accounting lock. Once the
+            // whole ring has aged out, idle devices need neither a scan nor a buffer.
+            if (lastActiveSecond < first) history = null;
             // The overview polls every device. An empty array denotes an idle
             // minute there, while an active chart always gets all 60 seconds.
             TransferSample[]? samples = compactIdle ? null : new TransferSample[HistorySeconds];

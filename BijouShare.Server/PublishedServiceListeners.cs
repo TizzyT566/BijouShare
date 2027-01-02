@@ -13,7 +13,7 @@ internal sealed class PublishedServiceListeners(StateStore store, ServerOptions 
     private readonly ConcurrentDictionary<Guid, PublishedServiceListener> active = new();
     private readonly ConcurrentDictionary<Guid, string> failures = new();
     private readonly List<Task> draining = [];
-    private readonly SemaphoreSlim slots = new(Math.Clamp(options.MaxConnections, 1, 128));
+    private readonly SemaphoreSlim slots = new(Math.Clamp(options.MaxConnections, 1, RelaySockets.MaximumPerDevice));
     private bool stopped;
 
     // Called under the store read lock. Never take the change lock in this direction.

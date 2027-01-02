@@ -1,5 +1,169 @@
 [
   {
+    "version": "3.1.18",
+    "changes": [
+      {
+        "title": "Read printer options and connection details",
+        "description": "Printer resolution choices, connection fields and alerts now fit smaller windows. Long names stay readable as you resize the console."
+      },
+      {
+        "title": "Check Data Drop recipients before sending",
+        "description": "The client shows more information about the receiving device and keeps long file names readable."
+      }
+    ]
+  },
+  {
+    "version": "3.1.17",
+    "changes": [
+      {
+        "title": "Keep your place while saving",
+        "description": "A slow reply no longer takes you back to a page you have left. Refreshes preserve unsaved cache settings and selected fingerprints."
+      },
+      {
+        "title": "Refresh transfer data when you return",
+        "description": "The Transfers page requests current readings as soon as you return to the tab. Late replies from an earlier visit are ignored."
+      },
+      {
+        "title": "Review Data Drop selections",
+        "description": "Expand the list of selected files to check a multi-file Data Drop before sending it."
+      }
+    ]
+  },
+  {
+    "version": "3.1.16",
+    "changes": [
+      {
+        "title": "Find drives and services faster",
+        "description": "The client console has a more compact layout and clearer connection status. Press Ctrl+K to find a drive or page. Transfers now uses separate colors for reads and writes."
+      },
+      {
+        "title": "Keep two-way transfers moving",
+        "description": "Fixes a TCP relay stall when an app pauses reading while it sends a reply. Network services can now process delivery confirmations while a local write is waiting."
+      },
+      {
+        "title": "Install a downloaded update sooner",
+        "description": "Starting with this version, Install now can use the Windows service without a separate administrator prompt when your client is the only active session. Changing update settings or interrupting other sessions still requires approval. Save your work before installing."
+      }
+    ]
+  },
+  {
+    "version": "3.1.15",
+    "changes": [
+      {
+        "title": "Faster network services over longer links",
+        "description": "TCP transfers can keep more data in flight when the receiving device confirms delivery and memory is available. This helps high-bandwidth connections with longer round trips. No settings need to change."
+      },
+      {
+        "title": "Less memory held by idle connections",
+        "description": "The relay releases confirmed data even while a connection is idle. Small messages use smaller buffers, and busy devices limit how much each stream can hold."
+      },
+      {
+        "title": "Less work on the server",
+        "description": "Published services reuse permission checks while the rules and publisher stay the same. Update the server and both endpoints to get all the improvements."
+      }
+    ]
+  },
+  {
+    "version": "3.1.14",
+    "changes": [
+      {
+        "title": "More reliable two-way connections",
+        "description": "Fixes a stall when both ends send large bursts at once. Programs can finish sending a request and still receive the full reply while the encrypted connection renews."
+      },
+      {
+        "title": "Clearer interruptions and fewer dropped sessions",
+        "description": "An interrupted TCP upload now reports a connection error to the receiving service. Renewing streams keep their connection slots, and an error from one UDP sender no longer stops the listener for everyone else. Update the server first, then the publishing and receiving devices."
+      }
+    ]
+  },
+  {
+    "version": "3.1.13",
+    "changes": [
+      {
+        "title": "More reliable camera streams",
+        "description": "Fixes a server issue that could interrupt RTSP playback when encrypted connections renewed. Update the server first, then the publishing and viewing devices."
+      },
+      {
+        "title": "Smoother playback over longer connections",
+        "description": "Network services can send more small packets before waiting for delivery confirmation. Each connection keeps the same memory budget for retransmissions."
+      }
+    ]
+  },
+  {
+    "version": "3.1.12",
+    "changes": [
+      {
+        "title": "More simultaneous connections",
+        "description": "The updated server allows 128 relay connections per device by default, up from 16. Update the server and both devices to use the higher limit for shared services."
+      },
+      {
+        "title": "Smoother recovery for busy services",
+        "description": "Connections renew in small batches. When many transfers are waiting for delivery, the client temporarily reduces how much data it buffers for each one."
+      }
+    ]
+  },
+  {
+    "version": "3.1.11",
+    "changes": [
+      {
+        "title": "Load web pages shared by another device",
+        "description": "Fixes missing styles, scripts and connection resets when web pages open several HTTP or HTTPS connections. Update the server and both clients for the full fix."
+      },
+      {
+        "title": "Keep other connections running",
+        "description": "A browser cancelling one connection no longer stops the entire listener. New connections are paced while they start. Existing transfers keep running."
+      }
+    ]
+  },
+  {
+    "version": "3.1.10",
+    "changes": [
+      {
+        "title": "Use the server's port for shared network services",
+        "description": "When a server sets a listener port for a service shared by another device, the client suggests that port. Refreshing the list updates the suggestion without interrupting active connections or replacing your local port."
+      }
+    ]
+  },
+  {
+    "version": "3.1.9",
+    "changes": [
+      {
+        "title": "Check each shared item",
+        "description": "Shared by me shows when the server has accepted each item. Check whether sharing will continue after sign-out, see connection problems and identify an unavailable printer."
+      },
+      {
+        "title": "Keep background shares connected",
+        "description": "If a saved address is unreachable, the background publisher can try another verified address for the same server. Renaming a drive no longer interrupts shared files."
+      },
+      {
+        "title": "Review changes before disconnecting or updating",
+        "description": "The client explains what disconnecting will remove. After a Windows upgrade, automatic updates pause if you need a different installer edition."
+      }
+    ]
+  },
+  {
+    "version": "3.1.8",
+    "changes": [
+      {
+        "title": "Keep shared items available after signing out",
+        "description": "The installed Windows client can publish files, folders, printers and network services at startup under your Windows account. Open Shared by me to check availability. Stop sharing the last item to turn off background publishing."
+      }
+    ]
+  },
+  {
+    "version": "3.1.7",
+    "changes": [
+      {
+        "title": "Choose the installer for your Windows version",
+        "description": "Use win10 for Windows 10 and win11 for an up-to-date Windows 11 24H2 or later. Setup checks your system before making changes. Both editions use the same encrypted connections and device identities."
+      },
+      {
+        "title": "Get the matching client update",
+        "description": "Both server editions now distribute signed client updates for Windows 10 and Windows 11. Your client checks that the update matches its edition before installing it."
+      }
+    ]
+  },
+  {
     "version": "3.1.6",
     "changes": [
       {

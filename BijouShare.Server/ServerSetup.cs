@@ -1,11 +1,46 @@
 using System.Net;
 using System.Security.Cryptography;
 using BijouShare.Shared;
+#if BIJOU_WIN10
+using Org.BouncyCastle.Crypto.Digests;
+using Org.BouncyCastle.Crypto.Generators;
+using Org.BouncyCastle.Crypto.Parameters;
+#endif
 
 namespace BijouShare.Server;
 
 public sealed partial class StateStore
 {
+    // Preserve the existing PBKDF2-HMAC-SHA3-256 credential format across editions.
+    internal static byte[] AdminHash(string password, byte[] salt)
+    {
+        const int iterations = 600_000, size = 32;
+#if BIJOU_WIN10
+        var encoded = new System.Text.UTF8Encoding(false, true).GetBytes(password);
+        var generator = new PasswordDeriver();
+        try
+        {
+            generator.Init(encoded, salt, iterations);
+            return ((KeyParameter)generator.GenerateDerivedMacParameters(size * 8)).GetKey();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(encoded);
+            generator.ClearPassword();
+        }
+#else
+        return Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA3_256, size);
+#endif
+    }
+
+#if BIJOU_WIN10
+    // Init copies the password into its own buffer.
+    private sealed class PasswordDeriver() : Pkcs5S2ParametersGenerator(new Sha3Digest(256))
+    {
+        internal void ClearPassword() => CryptographicOperations.ZeroMemory(mPassword);
+    }
+#endif
+
     internal static string NormalizeLinkHost(string? host) => ServerSetupData.NormalizeLinkHost(host ?? "");
 
     internal void CompleteInstallerSetup(Stream data)
@@ -34,7 +69,7 @@ public sealed partial class StateStore
             throw new ArgumentException("Enter the same password in both password fields.");
         var salt = RandomNumberGenerator.GetBytes(32);
         // Hashing must not block file authorization or another setup request's state inspection.
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA3_256, 32);
+        var hash = AdminHash(password, salt);
         var committed = false;
         try
         {

@@ -7,7 +7,7 @@
     <PlatformTarget>AnyCPU</PlatformTarget>
     <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <ApplicationId>com.tizzyt.bijoushare</ApplicationId>
-    <ApplicationVersion>30019</ApplicationVersion>
+    <ApplicationVersion>30031</ApplicationVersion>
     <ApplicationDisplayVersion>$(Version)</ApplicationDisplayVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <AndroidUseAapt2>true</AndroidUseAapt2>

@@ -16,7 +16,7 @@ internal sealed class PublishedServiceListener
     private readonly CancellationToken stop;
     private readonly Lock gate = new();
     private readonly HashSet<Task> connections = [];
-    private readonly Dictionary<IPEndPoint, DatagramPeer> peers = [];
+    private readonly Dictionary<IPEndPoint, RelayDatagramPeer> peers = [];
     private int stopped;
     private bool started;
     internal Task Completion { get; private set; } = Task.CompletedTask;
@@ -33,7 +33,7 @@ internal sealed class PublishedServiceListener
         {
             if (protocol.HasFlag(NetworkServiceProtocol.Tcp)) tcp = Bind(ProtocolType.Tcp);
             if (protocol.HasFlag(NetworkServiceProtocol.Udp)) udp = Bind(ProtocolType.Udp);
-            tcp?.Listen(32);
+            tcp?.Listen(RelaySockets.MaximumPerDevice);
         }
         catch { Stop(); throw; }
 
@@ -96,10 +96,22 @@ internal sealed class PublishedServiceListener
         }
     }
 
-    private void Demand(NetworkServiceProtocol protocol)
+    private PublisherHub.RoutePolicy? LocalPolicy(NetworkServiceProtocol protocol, PublisherHub.RoutePolicy? existing = null)
+    {
+        if (existing == null || !existing.IsCurrent)
+        {
+            var owner = store.Publishers.Find(share);
+            if (owner == null) return null;
+            existing = new(store, owner, share, protocol, null, NetworkServiceAccess.Both);
+        }
+        try { existing.Demand(); return existing; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    private void Demand(PublisherHub.RoutePolicy policy)
     {
         stop.ThrowIfCancellationRequested();
-        if (!store.CanUseLocalListener(share, protocol)) throw new UnauthorizedAccessException();
+        policy.Demand();
     }
 
     // Each accepted socket or UDP source owns one bounded slot, including
@@ -122,57 +134,36 @@ internal sealed class PublishedServiceListener
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    internal static bool IsClientAbort(SocketError error) =>
-        error is SocketError.ConnectionAborted or SocketError.ConnectionReset;
-
-    // Match the two-hour idle limit on ordinary network service TCP leases.
-    // The channel clock survives key renewal and advances on data in either direction.
-    internal static long TcpIdleRemaining(long lastActive, long now) =>
-        Math.Max(0, 7_200_000 - (now - lastActive));
-
     private async Task AcceptTcpAsync()
     {
         while (!stop.IsCancellationRequested)
         {
-            Socket? socket = null;
-            try
+            var socket = await RelaySockets.AcceptLoopbackAsync(tcp!, stop);
+            if (LocalPolicy(NetworkServiceProtocol.Tcp) is not { } policy || !slots.Wait(0))
             {
-                socket = await tcp!.AcceptAsync(stop);
-                if (socket.RemoteEndPoint is not IPEndPoint remote || !IPAddress.IsLoopback(remote.Address) ||
-                    !store.CanUseLocalListener(share, NetworkServiceProtocol.Tcp) || !slots.Wait(0))
-                {
-                    socket.Dispose();
-                    continue;
-                }
-            }
-            catch (SocketException ex) when (IsClientAbort(ex.SocketErrorCode) ||
-                socket != null && ex.SocketErrorCode == SocketError.NotConnected)
-            {
-                // A client may disconnect before AcceptAsync or the endpoint
-                // query completes. Keep all other connections and UDP peers.
-                socket?.Dispose();
+                socket.Dispose();
                 continue;
             }
-            Track(() => ServeTcpAsync(socket));
+            Track(() => ServeTcpAsync(socket, policy));
         }
     }
 
-    private async Task ServeTcpAsync(Socket socket)
+    private async Task ServeTcpAsync(Socket socket, PublisherHub.RoutePolicy policy)
     {
         using (socket)
         {
             socket.NoDelay = true;
             using var channel = new RelayChannel(socket, NetworkServiceProtocol.Tcp, NetworkServiceAccess.Both,
-                server: false, () => Demand(NetworkServiceProtocol.Tcp));
+                server: false, () => Demand(policy));
             using var connection = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            var relay = store.Publishers.ServeLocalAsync(store, share, NetworkServiceProtocol.Tcp, channel, connection.Token);
+            var relay = store.Publishers.ServeLocalAsync(policy, channel, connection.Token);
             try
             {
                 // Recheck only when the previous deadline arrives. Active streams
                 // need no periodic polling or per-packet timer updates.
                 while (!relay.IsCompleted)
                 {
-                    var remaining = TcpIdleRemaining(channel.LastActive, Environment.TickCount64);
+                    var remaining = NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Tcp, channel.LastActive, Environment.TickCount64);
                     if (remaining == 0)
                     {
                         await connection.CancelAsync();
@@ -186,41 +177,34 @@ internal sealed class PublishedServiceListener
             catch
             {
                 // A truncated stream must not look like a clean end of file.
-                try { socket.LingerState = new LingerOption(true, 0); }
-                catch (SocketException) { /* The peer has already closed the socket. */ }
+                RelaySockets.Abort(socket);
                 throw;
             }
         }
-    }
-
-    private sealed class DatagramPeer : IDisposable
-    {
-        internal readonly RelayDatagramQueue Queue = new();
-        internal readonly CancellationTokenSource Idle = new();
-        internal void Touch() => Idle.CancelAfter(TimeSpan.FromMinutes(2));
-        public void Dispose() { Queue.Dispose(); Idle.Dispose(); }
     }
 
     private async Task AcceptUdpAsync()
     {
         var buffer = new byte[RelayFrame.MaxDatagramPayload];
         var any = new IPEndPoint(IPAddress.Loopback, 0);
+        PublisherHub.RoutePolicy? current = null;
         try
         {
             while (!stop.IsCancellationRequested)
             {
                 SocketReceiveFromResult packet;
                 try { packet = await udp!.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, any, stop); }
-                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset) { continue; }
-                if (packet.RemoteEndPoint is not IPEndPoint source || !IPAddress.IsLoopback(source.Address) ||
-                    !store.CanUseLocalListener(share, NetworkServiceProtocol.Udp)) continue;
+                catch (SocketException ex) when (RelayDatagramPeer.IsPacketError(ex)) { continue; }
+                if (packet.RemoteEndPoint is not IPEndPoint source || !IPAddress.IsLoopback(source.Address)) continue;
+                current = LocalPolicy(NetworkServiceProtocol.Udp, current);
+                if (current is not { } policy) continue;
                 lock (gate)
                 {
-                    if (!peers.TryGetValue(source, out var peer))
+                    if (!peers.TryGetValue(source, out var peer) || peer.Idle.IsCancellationRequested)
                     {
                         if (!slots.Wait(0)) continue;
                         peers[source] = peer = new();
-                        Track(() => ServeUdpAsync(source, peer));
+                        Track(() => ServeUdpAsync(source, peer, policy));
                     }
                     peer.Touch();
                     peer.Queue.TryWrite(buffer.AsSpan(0, packet.ReceivedBytes));
@@ -230,11 +214,11 @@ internal sealed class PublishedServiceListener
         finally { CryptographicOperations.ZeroMemory(buffer); }
     }
 
-    private async Task ServeUdpAsync(IPEndPoint source, DatagramPeer peer)
+    private async Task ServeUdpAsync(IPEndPoint source, RelayDatagramPeer peer, PublisherHub.RoutePolicy policy)
     {
         try
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, peer.Idle.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, peer.Idle);
             async ValueTask Deliver(ReadOnlyMemory<byte> packet, CancellationToken token)
             {
                 if (await udp!.SendToAsync(packet, SocketFlags.None, source, token) != packet.Length)
@@ -242,12 +226,12 @@ internal sealed class PublishedServiceListener
                 peer.Touch();
             }
             using var channel = new RelayChannel(peer.Queue.ReadAsync, Deliver, NetworkServiceAccess.Both,
-                () => Demand(NetworkServiceProtocol.Udp));
-            await store.Publishers.ServeLocalAsync(store, share, NetworkServiceProtocol.Udp, channel, linked.Token);
+                () => Demand(policy));
+            await store.Publishers.ServeLocalAsync(policy, channel, linked.Token);
         }
         finally
         {
-            lock (gate) peers.Remove(source);
+            lock (gate) peer.RemoveFrom(peers, source);
             peer.Dispose();
         }
     }

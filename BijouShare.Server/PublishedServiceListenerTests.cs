@@ -43,16 +43,19 @@ internal static class PublishedServiceListenerTests
 
     internal static async Task RunAsync(string root, Action<bool, string> check)
     {
-        check(PublishedServiceListener.IsClientAbort(SocketError.ConnectionAborted) &&
-            PublishedServiceListener.IsClientAbort(SocketError.ConnectionReset) &&
-            !PublishedServiceListener.IsClientAbort(SocketError.NotSocket),
+        check(RelaySockets.IsClientAbort(SocketError.ConnectionAborted) &&
+            RelaySockets.IsClientAbort(SocketError.ConnectionReset) &&
+            !RelaySockets.IsClientAbort(SocketError.NotSocket),
             "Aborted TCP accepts are isolated from listener failures");
         const long twoHours = 7_200_000;
-        check(PublishedServiceListener.TcpIdleRemaining(0, twoHours - 1) == 1 &&
-            PublishedServiceListener.TcpIdleRemaining(0, twoHours) == 0 &&
-            PublishedServiceListener.TcpIdleRemaining(twoHours - 1, twoHours) == twoHours - 1 &&
-            PublishedServiceListener.TcpIdleRemaining(3 * twoHours, 3 * twoHours + 10) == twoHours - 10,
-            "A TCP listener expires only after two hours without traffic, regardless of total stream lifetime");
+        const long twoMinutes = 120_000;
+        check(NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Tcp, 0, twoHours - 1) == 1 &&
+            NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Tcp, 0, twoHours) == 0 &&
+            NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Tcp, twoHours - 1, twoHours) == twoHours - 1 &&
+            NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Tcp, 3 * twoHours, 3 * twoHours + 10) == twoHours - 10 &&
+            NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Udp, 0, twoMinutes) == 0 &&
+            NetworkRelayServer.IdleRemaining(NetworkServiceProtocol.Udp, twoMinutes - 1, twoMinutes) == twoMinutes - 1,
+            "Direct and published services expire after two idle hours for TCP and two idle minutes for UDP");
         var (store, options, owner, _, _) = ServerSelfTests.CreateFixture(Path.Combine(root, "local-listeners"));
         var original = Available(options.Port);
         var source = new PublishedShare(Guid.NewGuid(), "Service", "Network")
