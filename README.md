@@ -8,18 +8,27 @@ One **Web Attached Data** (`wad://`) link connects a device to a server. The ser
 
 ## Screenshots
 
-The consoles and Android app are shown with sample devices and shares.
+### Server console
 
-| Server console | Windows client |
-| --- | --- |
-| [![Server overview with live transfers, connected devices and recent activity](docs/screenshots/server.png)](docs/screenshots/server.png) | [![Windows drive with a connected server and shortcuts to its services](docs/screenshots/client.png)](docs/screenshots/client.png) |
+See which devices are online, compare transfer speeds and review recent activity. Create an invite or add a share directly from **Overview**.
 
-<p>
-  <img src="docs/screenshots/android-overview.png" width="23%" alt="Android overview">
-  <img src="docs/screenshots/android-drives.png" width="23%" alt="Drives on Android">
-  <img src="docs/screenshots/android-files.png" width="23%" alt="Browsing shared files">
-  <img src="docs/screenshots/android-services.png" width="23%" alt="Network services and printers">
-</p>
+[![Server overview showing live file transfers, connected devices and recent activity](docs/screenshots/server.png)](docs/screenshots/server.png)
+
+### Windows client console
+
+Select a drive to connect another server, copy its path or open the controls for network services, VPNs and printers.
+
+[![Windows client showing the Studio drive mounted as W, its connected server and connection latency](docs/screenshots/client.png)](docs/screenshots/client.png)
+
+### Android app
+
+Monitor transfers, browse shared folders and enable network services. Shared drives also appear in the Android file picker.
+
+| Overview | Shared files | Services |
+| :---: | :---: | :---: |
+| [![Android overview with transfer history and quick actions](docs/screenshots/android-overview.png)](docs/screenshots/android-overview.png) | [![Media folder with file sizes, upload and new folder actions](docs/screenshots/android-files.png)](docs/screenshots/android-files.png) | [![Network services with suggested local ports and printer settings](docs/screenshots/android-services.png)](docs/screenshots/android-services.png) |
+
+[Drives](docs/screenshots/android-drives.png) · [Private networks](docs/screenshots/android-vpn.png) · [Android guide](docs/android.md)
 
 ## Get started
 
